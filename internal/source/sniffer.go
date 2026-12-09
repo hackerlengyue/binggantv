@@ -83,8 +83,10 @@ type SniffOutcome struct {
 }
 
 type sniffCacheEntry struct {
-	outcome SniffOutcome
-	expires time.Time
+	key        string
+	outcome    SniffOutcome
+	expires    time.Time
+	prev, next *sniffCacheEntry
 }
 
 // PlaylistSniffer probes candidate playlist/stream URLs with a bounded HTTP
@@ -101,7 +103,9 @@ type PlaylistSniffer struct {
 	cacheValid func(rawURL string) bool
 
 	mu      sync.Mutex
-	entries map[string]sniffCacheEntry
+	entries map[string]*sniffCacheEntry
+	head    *sniffCacheEntry // newest / latest expiry
+	tail    *sniffCacheEntry // oldest / earliest expiry
 }
 
 // SetCacheValidator installs an optional predicate that must return true for a
@@ -131,7 +135,7 @@ func NewPlaylistSniffer(client *http.Client) *PlaylistSniffer {
 	return &PlaylistSniffer{
 		client:  client,
 		nowFn:   time.Now,
-		entries: make(map[string]sniffCacheEntry),
+		entries: make(map[string]*sniffCacheEntry),
 	}
 }
 
@@ -179,7 +183,40 @@ func (s *PlaylistSniffer) ClearCache() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries = make(map[string]sniffCacheEntry)
+	s.entries = make(map[string]*sniffCacheEntry)
+	s.head = nil
+	s.tail = nil
+}
+
+func (s *PlaylistSniffer) pushFrontLocked(e *sniffCacheEntry) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+func (s *PlaylistSniffer) unlinkLocked(e *sniffCacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (s *PlaylistSniffer) removeEntryLocked(e *sniffCacheEntry) {
+	s.unlinkLocked(e)
+	delete(s.entries, e.key)
 }
 
 func (s *PlaylistSniffer) cacheLoad(key string) (SniffOutcome, bool) {
@@ -194,7 +231,7 @@ func (s *PlaylistSniffer) cacheLoad(key string) (SniffOutcome, bool) {
 		return SniffOutcome{}, false
 	}
 	if !now.Before(entry.expires) {
-		delete(s.entries, key)
+		s.removeEntryLocked(entry)
 		return SniffOutcome{}, false
 	}
 	return entry.outcome, true
@@ -208,35 +245,33 @@ func (s *PlaylistSniffer) cacheStore(key string, out SniffOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
-		s.entries = make(map[string]sniffCacheEntry)
+		s.entries = make(map[string]*sniffCacheEntry)
 	}
-	if _, exists := s.entries[key]; !exists && len(s.entries) >= sniffCacheMaxEntries {
-		s.evictLocked(now)
-	}
-	s.entries[key] = sniffCacheEntry{outcome: out, expires: now.Add(sniffCacheTTL)}
-}
-
-// evictLocked removes expired entries and, when the cache is still full, the
-// entry that expires first (ties broken by key for deterministic behavior).
-func (s *PlaylistSniffer) evictLocked(now time.Time) {
-	for k, entry := range s.entries {
-		if !now.Before(entry.expires) {
-			delete(s.entries, k)
+	if existing, exists := s.entries[key]; exists {
+		existing.outcome = out
+		existing.expires = now.Add(sniffCacheTTL)
+		if s.head != existing {
+			s.unlinkLocked(existing)
+			s.pushFrontLocked(existing)
 		}
-	}
-	if len(s.entries) < sniffCacheMaxEntries {
 		return
 	}
-	var oldestKey string
-	var oldestExpiry time.Time
-	for k, entry := range s.entries {
-		if oldestKey == "" || entry.expires.Before(oldestExpiry) ||
-			(entry.expires.Equal(oldestExpiry) && k < oldestKey) {
-			oldestKey, oldestExpiry = k, entry.expires
-		}
+	if len(s.entries) >= sniffCacheMaxEntries {
+		s.evictLocked(now)
 	}
-	if oldestKey != "" {
-		delete(s.entries, oldestKey)
+	e := &sniffCacheEntry{key: key, outcome: out, expires: now.Add(sniffCacheTTL)}
+	s.entries[key] = e
+	s.pushFrontLocked(e)
+}
+
+// evictLocked drops expired oldest entries in O(1) amortized time and, when the
+// cache is still at capacity, evicts the least-recently-stored entry in O(1).
+func (s *PlaylistSniffer) evictLocked(now time.Time) {
+	for s.tail != nil && !now.Before(s.tail.expires) {
+		s.removeEntryLocked(s.tail)
+	}
+	for len(s.entries) >= sniffCacheMaxEntries && s.tail != nil {
+		s.removeEntryLocked(s.tail)
 	}
 }
 

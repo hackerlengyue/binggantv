@@ -208,12 +208,8 @@ class DecompressionSession {
             nalLengthSize = 0
             parameterSets = []
         }
-        #if os(macOS)
         VTRegisterProfessionalVideoWorkflowVideoDecoders()
-        if #available(macOS 11.0, *) {
-            VTRegisterSupplementalVideoDecoderIfAvailable(formatDescription.mediaSubType.rawValue)
-        }
-        #endif
+        VTRegisterSupplementalVideoDecoderIfAvailable(formatDescription.mediaSubType.rawValue)
 //        VTDecompressionSessionCanAcceptFormatDescription(<#T##session: VTDecompressionSession##VTDecompressionSession#>, formatDescription: <#T##CMFormatDescription#>)
         let attributes: NSMutableDictionary = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormatType,
@@ -242,14 +238,10 @@ class DecompressionSession {
                                  value: pixelTransferProperties as CFDictionary)
         }
         self.decompressionSession = decompressionSession
-        #if os(macOS)
         var usingHardware: Unmanaged<CFBoolean>?
         VTSessionCopyProperty(decompressionSession, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                               allocator: kCFAllocatorDefault, valueOut: &usingHardware)
         isHardwareDecoding = usingHardware.map { CFBooleanGetValue($0.takeRetainedValue()) } ?? false
-        #else
-        isHardwareDecoding = true
-        #endif
     }
 
     fileprivate func configurationChanged(in packet: UnsafeMutablePointer<AVPacket>) -> Bool {

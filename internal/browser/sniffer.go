@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 
 	"github.com/MoeForge/moego/json"
 	"golang.org/x/net/idna"
@@ -283,16 +284,23 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 		// who parses it. No reading of such a URL is safe, so it is never a stream.
 		return "", "", false
 	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", false
+	}
+	return classifyParsedStreamURL(u, mimeType)
+}
+
+func classifyParsedStreamURL(u *url.URL, mimeType string) (string, StreamKind, bool) {
+	if u == nil {
+		return "", "", false
+	}
 	mime := strings.ToLower(strings.TrimSpace(mimeType))
 	if idx := strings.IndexByte(mime, ';'); idx >= 0 {
 		mime = strings.TrimSpace(mime[:idx])
 	}
 	mimeFormat, mimeIsMedia := mediaMIMEFormat[mime]
 
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return "", "", false
-	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "http", "https", "rtmp", "rtmps", "rtsp", "rtsps":
@@ -409,13 +417,25 @@ func isAdURL(u *url.URL, host string) bool {
 			return true
 		}
 	}
-	for segment := range strings.SplitSeq(strings.ToLower(u.Path), "/") {
+	for rest := u.Path; ; {
+		segment, after, more := strings.Cut(rest, "/")
 		segment, _, _ = strings.Cut(segment, ";")
-		stem := strings.TrimSuffix(segment, pathExtension(segment))
-		switch stem {
-		case "ads", "preroll", "beacon", "vast", "vmap":
-			return true
+		if idx := strings.LastIndexByte(segment, '.'); idx > 0 {
+			segment = segment[:idx]
 		}
+		if len(segment) >= 3 && len(segment) <= 7 {
+			if equalLowerSegment(segment, "ads") ||
+				equalLowerSegment(segment, "preroll") ||
+				equalLowerSegment(segment, "beacon") ||
+				equalLowerSegment(segment, "vast") ||
+				equalLowerSegment(segment, "vmap") {
+				return true
+			}
+		}
+		if !more {
+			break
+		}
+		rest = after
 	}
 	return strings.HasPrefix(host, "stat.") || strings.HasPrefix(host, "log.")
 }
@@ -1094,59 +1114,85 @@ func splitFrameEpochKey(key string) (string, uint64, bool) {
 	if idx <= 0 || idx == len(key)-1 {
 		return key, 0, false
 	}
-	reg, err := strconv.ParseUint(key[idx+1:], 10, 64)
-	if err != nil || reg == 0 {
+	const maxU64 = ^uint64(0)
+	tail := key[idx+1:]
+	var reg uint64
+	for i := 0; i < len(tail); i++ {
+		c := tail[i]
+		if c < '0' || c > '9' {
+			return key, 0, false
+		}
+		d := uint64(c - '0')
+		if reg > (maxU64-d)/10 {
+			return key, 0, false
+		}
+		reg = reg*10 + d
+	}
+	if reg == 0 {
 		return key, 0, false
 	}
 	return key[:idx], reg, true
 }
 
-// frameEpochRetirement is one registration-scoped retirement. reg 0 is a legacy key: it only
-// retires unregistered captures of that frame ID.
-type frameEpochRetirement struct {
+// frameEpochMapKey indexes frame epoch retirements by (frame, reg) with zero
+// string allocation under StreamCollector.mu. reg 0 is a legacy unregistered key.
+type frameEpochMapKey struct {
 	frame string
-	epoch uint64
 	reg   uint64
 }
 
-func frameEpochRetirements(epochs map[string]uint64) []frameEpochRetirement {
-	out := make([]frameEpochRetirement, 0, len(epochs))
+type frameEpochEntry struct {
+	epoch     uint64
+	canonical bool
+}
+
+var frameEpochMapPool = sync.Pool{
+	New: func() any {
+		m := make(map[frameEpochMapKey]frameEpochEntry, 128)
+		return &m
+	},
+}
+
+func acquireFrameEpochMap(epochs map[string]uint64) *map[frameEpochMapKey]frameEpochEntry {
+	mp := frameEpochMapPool.Get().(*map[frameEpochMapKey]frameEpochEntry)
+	out := *mp
 	for key, epoch := range epochs {
 		// The full-sync sentinel is not a frame.
 		if key == frameRetireSyncKey {
 			continue
 		}
 		frame, reg, registered := splitFrameEpochKey(key)
+		canonical := false
 		if !registered {
 			frame = key
+		} else {
+			// A positive uint64 parsed without leading zero matches frameEpochKey(frame, reg).
+			canonical = key[len(frame)+1] != '0'
 		}
-		out = append(out, frameEpochRetirement{frame: frame, epoch: epoch, reg: reg})
+		mk := frameEpochMapKey{frame: frame, reg: reg}
+		if prev, exists := out[mk]; exists {
+			if epoch > prev.epoch {
+				prev.epoch = epoch
+			}
+			prev.canonical = prev.canonical || canonical
+			out[mk] = prev
+		} else {
+			out[mk] = frameEpochEntry{epoch: epoch, canonical: canonical}
+		}
 	}
-	return out
+	return mp
 }
 
-// frameEpochRetired reports whether a capture with this frame, registration and epoch is stale
-// for one of the retirements. A registration-scoped retirement never touches another
-// registration of the same frame ID, and a legacy plain key only retires unregistered captures.
-func frameEpochRetired(frame string, reg, epoch uint64, retirements []frameEpochRetirement) bool {
-	if frame == "" {
-		return false
+func releaseFrameEpochMap(mp *map[frameEpochMapKey]frameEpochEntry) {
+	if mp == nil {
+		return
 	}
-	for _, retirement := range retirements {
-		if retirement.frame != frame || epoch >= retirement.epoch {
-			continue
-		}
-		if retirement.reg != 0 {
-			if reg == retirement.reg {
-				return true
-			}
-			continue
-		}
-		if reg == 0 {
-			return true
-		}
+	m := *mp
+	if len(m) > maxDrainFrameEpochs*2 {
+		return
 	}
-	return false
+	clear(m)
+	frameEpochMapPool.Put(mp)
 }
 
 // RetireFrameEpochs drops captures from iframe routes that have since changed. Epochs order
@@ -1165,18 +1211,22 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 		return false
 	}
 	_, fullSync := epochs[frameRetireSyncKey]
-	retirements := frameEpochRetirements(epochs)
-	// retired reports whether one owner identity is stale. The full-sync branch never touches a
-	// registration the table still names, so a live frame's capture survives untouched.
+	retireMapPtr := acquireFrameEpochMap(epochs)
+	defer releaseFrameEpochMap(retireMapPtr)
+	retireMap := *retireMapPtr
+	// retired reports whether one owner identity is stale using O(1) map lookups
+	// and zero string allocations under c.mu.
 	retired := func(frame string, reg, epoch uint64) bool {
-		if frameEpochRetired(frame, reg, epoch, retirements) {
-			return true
-		}
-		if !fullSync || frame == "" || reg == 0 {
+		if frame == "" {
 			return false
 		}
-		_, live := epochs[frameEpochKey(frame, reg)]
-		return !live
+		if entry, ok := retireMap[frameEpochMapKey{frame: frame, reg: reg}]; ok {
+			if epoch < entry.epoch {
+				return true
+			}
+			return fullSync && reg != 0 && !entry.canonical
+		}
+		return fullSync && reg != 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1187,32 +1237,51 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 	}
 	before := len(c.streams)
 	changed := false
-	keptStreams := c.streams[:0]
-	keptKeys := c.keys[:0]
-	keptOwners := c.owners[:0]
-	for i, stream := range c.streams {
-		owners := slices.DeleteFunc(c.owners[i], func(owner SniffedStream) bool {
+	kept := 0
+	for i := range c.streams {
+		owners := c.owners[i]
+		anyRetired := false
+		for j := range owners {
+			o := &owners[j]
+			if retired(o.frame, o.frameReg, o.frameEpoch) {
+				anyRetired = true
+				break
+			}
+		}
+		if !anyRetired {
+			if kept != i {
+				c.streams[kept] = c.streams[i]
+				c.keys[kept] = c.keys[i]
+				c.owners[kept] = owners
+			}
+			kept++
+			continue
+		}
+		owners = slices.DeleteFunc(owners, func(owner SniffedStream) bool {
 			return retired(owner.frame, owner.frameReg, owner.frameEpoch)
 		})
 		if len(owners) == 0 {
 			continue
 		}
+		stream := c.streams[i]
 		if !slices.ContainsFunc(owners, func(owner SniffedStream) bool { return sameStreamOwner(owner, stream) }) {
 			stream = chooseStreamOwner(owners)
 			changed = true
 		}
-		keptStreams = append(keptStreams, stream)
-		keptKeys = append(keptKeys, c.keys[i])
-		keptOwners = append(keptOwners, owners)
+		c.streams[kept] = stream
+		c.keys[kept] = c.keys[i]
+		c.owners[kept] = owners
+		kept++
 	}
-	c.owners = keptOwners
-	if len(keptStreams) == before {
+	if kept == before {
 		return changed
 	}
-	clear(c.streams[len(keptStreams):])
-	clear(c.keys[len(keptKeys):])
-	clear(c.owners[len(keptOwners):before])
-	c.streams, c.keys = keptStreams, keptKeys
+	clear(c.streams[kept:before])
+	clear(c.keys[kept:before])
+	clear(c.owners[kept:before])
+	c.streams = c.streams[:kept]
+	c.keys = c.keys[:kept]
+	c.owners = c.owners[:kept]
 	// Stream order survives, so the index rebuilds in one pass over the stored keys: no URL is
 	// re-normalized and keys, streams and index stay aligned.
 	clear(c.index)
@@ -1319,32 +1388,14 @@ func (b *SnifferBridge) PreloadScript() string {
 // DrainScript applies a pending Clear and acknowledges the previous batch. Until it is
 // acknowledged, a batch is returned again with the same trailing __kankanBatch marker.
 func (b *SnifferBridge) DrainScript(manual bool, ackID, resetID string) string {
-	return drainSniffedScript(b, manual, true, ackID, resetID)
-}
-
-// ManualDrainScript forces a DOM and resource scan while retaining the delivery handshake.
-func (b *SnifferBridge) ManualDrainScript(ackID, resetID string) string {
-	return b.DrainScript(true, ackID, resetID)
-}
-
-// PendingScript re-reads the batch that is waiting for acknowledgement, if any.
-func (b *SnifferBridge) PendingScript() string {
-	return snifferBridgeCallScript(b, "pending")
-}
-
-// AckScript acknowledges one batch by ID without draining anything.
-func (b *SnifferBridge) AckScript(ackID string) string {
-	return snifferBridgeCallScript(b, "ack", jsStringLiteral(ackID))
-}
-
-// ScanNowScript rescans the DOM and resource entries without touching the delivery handshake.
-func (b *SnifferBridge) ScanNowScript() string {
-	return snifferBridgeCallScript(b, "scan", "true")
+	return b.callScript("drain",
+		strconv.FormatBool(manual), "true",
+		jsStringLiteral(ackID), jsStringLiteral(resetID))
 }
 
 // ResetScript discards queued, delivered and retained captures when the user clears results.
 func (b *SnifferBridge) ResetScript(resetID string) string {
-	return snifferBridgeCallScript(b, "reset", jsStringLiteral(resetID))
+	return b.callScript("reset", jsStringLiteral(resetID))
 }
 
 // Validate reports whether the bridge has a usable property ID and authentication secret.
@@ -1381,11 +1432,6 @@ func DrainSniffedJSWithAck(ackID string) string {
 	return NewSnifferBridge().DrainScript(false, ackID, "")
 }
 
-// DrainSniffedManualJS rescans DOM and resource entries and replays captures retained for this route.
-func DrainSniffedManualJS() string {
-	return NewSnifferBridge().DrainScript(true, "", "")
-}
-
 // DrainSniffedManualJSWithAck forces a scan while retaining the delivery handshake.
 func DrainSniffedManualJSWithAck(ackID string) string {
 	return NewSnifferBridge().DrainScript(true, ackID, "")
@@ -1401,9 +1447,9 @@ func ResetSnifferEmittedJS() string {
 	return NewSnifferBridge().ResetScript("")
 }
 
-// snifferBridgeCallScript wraps one authenticated bridge call: the secret is passed as the first
-// argument and the closure returns "[]" or "" to a caller that cannot present it.
-func snifferBridgeCallScript(b *SnifferBridge, op string, args ...string) string {
+// callScript wraps one authenticated bridge call: the secret is passed as the first
+// argument and the closure returns "[]" to a caller that cannot present it.
+func (b *SnifferBridge) callScript(op string, args ...string) string {
 	if !b.Validate() {
 		return `"[]"`
 	}
@@ -1422,13 +1468,6 @@ func snifferBridgeCallScript(b *SnifferBridge, op string, args ...string) string
 	call.WriteString(strconv.Itoa(262144 + 4096))
 	call.WriteString(") { return out; }\n    }\n  } catch (e) {}\n  return \"[]\";\n})(this)")
 	return call.String()
-}
-
-// drainSniffedScript renders the internal drain call for one bridge.
-func drainSniffedScript(b *SnifferBridge, force, ackMode bool, ackID, resetID string) string {
-	return snifferBridgeCallScript(b, "drain",
-		strconv.FormatBool(force), strconv.FormatBool(ackMode),
-		jsStringLiteral(ackID), jsStringLiteral(resetID))
 }
 
 // jsStringLiteral uses the standard JSON encoder's escaping for inline scripts, including HTML
@@ -1662,22 +1701,6 @@ func validFrameEpochOwner(frame string) bool {
 		frame == strings.TrimSpace(stripControlBytes(frame))
 }
 
-// frameEpoch reports the epoch the drain recorded for a capture's own owner identity. A
-// token-tagged capture looks up only its registration-scoped key: the plain frame entry may
-// describe a different registration of the same reused frame ID. A legacy capture without a
-// token keeps the plain frame lookup.
-func (drain SnifferDrain) frameEpoch(item sniffedItem) (uint64, bool) {
-	if item.Frame == "" {
-		return 0, false
-	}
-	if item.FrameReg != 0 {
-		epoch, ok := drain.FrameEpochs[frameEpochKey(item.Frame, item.FrameReg)]
-		return epoch, ok
-	}
-	epoch, ok := drain.FrameEpochs[item.Frame]
-	return epoch, ok
-}
-
 // ParseDrainBatchID returns the batch ID carried by a DrainSniffedJSWithAck answer.
 func ParseDrainBatchID(rawJSON string) string {
 	return ParseSnifferDrain(rawJSON).BatchID
@@ -1741,6 +1764,163 @@ func mediaReferer(raw string) string {
 	}
 	u.User, u.Fragment, u.RawFragment = nil, "", ""
 	return u.String()
+}
+
+type originParts struct {
+	scheme string
+	host   string
+	port   string
+	valid  bool
+}
+
+type cachedReferer struct {
+	parts       originParts
+	originSlash string
+	beforeQuery string
+	valid       bool
+}
+
+func normalizedDefaultPort(scheme, port string) string {
+	if port == "" {
+		return ""
+	}
+	trimmed := strings.TrimLeft(port, "0")
+	if (scheme == "http" && trimmed == "80") || (scheme == "https" && trimmed == "443") {
+		return ""
+	}
+	return port
+}
+
+func parseOriginParts(u *url.URL) originParts {
+	if u == nil {
+		return originParts{}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return originParts{}
+	}
+	host, ok := canonicalHost(u.Hostname())
+	if !ok {
+		return originParts{}
+	}
+	return originParts{
+		scheme: scheme,
+		host:   host,
+		port:   normalizedDefaultPort(scheme, u.Port()),
+		valid:  true,
+	}
+}
+
+func formatOrigin(scheme, host, port string) string {
+	if strings.ContainsRune(host, ':') {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+func webOriginFromParsed(u *url.URL, preserveTrailingDot bool) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host, ok := canonicalHostWithDot(u.Hostname(), preserveTrailingDot)
+	if !ok {
+		return "", false
+	}
+	return formatOrigin(scheme, host, normalizedDefaultPort(scheme, u.Port())), true
+}
+
+func buildCachedReferer(raw string, parsed *url.URL, parsedErr error) cachedReferer {
+	if raw == "" || strings.ContainsRune(raw, '\\') {
+		return cachedReferer{}
+	}
+	ref := ""
+	var refURL *url.URL
+	if parsed != nil && parsedErr == nil && !hasControlBytes(raw) && raw == strings.TrimSpace(raw) {
+		if parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return cachedReferer{}
+		}
+		if parsed.User == nil && !strings.ContainsRune(raw, '#') {
+			ref = raw
+			refURL = parsed
+		} else {
+			uCopy := *parsed
+			uCopy.User, uCopy.Fragment, uCopy.RawFragment = nil, "", ""
+			ref = uCopy.String()
+			refURL = &uCopy
+		}
+	} else {
+		ref = mediaReferer(raw)
+		if ref == "" {
+			return cachedReferer{}
+		}
+		var err error
+		refURL, err = url.Parse(ref)
+		if err != nil {
+			return cachedReferer{}
+		}
+	}
+	parts := parseOriginParts(refURL)
+	if !parts.valid {
+		return cachedReferer{}
+	}
+	beforeQuery, _, _ := strings.Cut(ref, "?")
+	return cachedReferer{
+		parts:       parts,
+		originSlash: formatOrigin(parts.scheme, parts.host, parts.port) + "/",
+		beforeQuery: beforeQuery,
+		valid:       true,
+	}
+}
+
+func mediaRefererForParsed(ref cachedReferer, policy string, targetURL *url.URL, targetCanonHost string, targetCanonOK bool, audioURL *url.URL, audioCanonHost string, audioCanonOK bool) string {
+	if !ref.valid || policy == "no-referrer" {
+		return ""
+	}
+	crossOrigin, downgrade := false, false
+	checkTarget := func(u *url.URL, canonHost string, canonOK bool) bool {
+		if u == nil {
+			return true
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || !canonOK {
+			return false
+		}
+		port := normalizedDefaultPort(scheme, u.Port())
+		if scheme != ref.parts.scheme || canonHost != ref.parts.host || port != ref.parts.port {
+			crossOrigin = true
+		}
+		if ref.parts.scheme == "https" && scheme == "http" {
+			downgrade = true
+		}
+		return true
+	}
+	if !checkTarget(targetURL, targetCanonHost, targetCanonOK) ||
+		!checkTarget(audioURL, audioCanonHost, audioCanonOK) {
+		return ""
+	}
+	switch policy {
+	case "same-origin":
+		if crossOrigin {
+			return ""
+		}
+	case "origin", "origin-when-cross-origin", "unsafe-url":
+		// These policies allow an origin on downgrade.
+	default:
+		if downgrade {
+			return ""
+		}
+	}
+	if crossOrigin || policy == "origin" || policy == "strict-origin" {
+		return ref.originSlash
+	}
+	return ref.beforeQuery
 }
 
 func mediaRefererForTargets(raw, policy string, targets ...string) string {
@@ -1823,22 +2003,12 @@ func webOriginWithDot(raw string, preserveTrailingDot bool) (string, bool) {
 		// browser and net/url disagree about which host a URL names, so it is never an origin.
 		return "", false
 	}
-	u, err := url.Parse(normalizeStreamKey(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	trimmed := strings.TrimSpace(stripControlBytes(raw))
+	u, err := url.Parse(trimmed)
+	if err != nil {
 		return "", false
 	}
-	host, ok := canonicalHostWithDot(u.Hostname(), preserveTrailingDot)
-	if !ok {
-		return "", false
-	}
-	if strings.Contains(host, ":") {
-		// Hostname() drops the brackets an IPv6 literal needs to stay parseable.
-		host = "[" + host + "]"
-	}
-	if port := u.Port(); port != "" {
-		host += ":" + port
-	}
-	return u.Scheme + "://" + host, true
+	return webOriginFromParsed(u, preserveTrailingDot)
 }
 
 // canonicalHost validates an IP literal or normalizes a DNS name to lowercase ASCII with mapped
@@ -1847,13 +2017,66 @@ func canonicalHost(host string) (string, bool) {
 	return canonicalHostWithDot(host, false)
 }
 
+// fastCanonicalASCIIHost handles strictly valid lowercase NR-LDH ASCII hostnames
+// (no uppercase, no ':', no '\', no non-ASCII, no leading/trailing hyphen, no
+// "--" at label positions 2..3 such as punycode "xn--", labels 1..63, total 1..253).
+// Every host accepted here is returned verbatim by idna.Lookup.ToASCII.
+func fastCanonicalASCIIHost(host string, preserveTrailingDot bool) (string, bool) {
+	if host == "" {
+		return "", false
+	}
+	trailingDot := host[len(host)-1] == '.'
+	trimmed := host
+	if trailingDot {
+		trimmed = host[:len(host)-1]
+	}
+	if len(trimmed) == 0 || len(trimmed) > 253 {
+		return "", false
+	}
+	labelStart := 0
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b == '.' {
+			labelLen := i - labelStart
+			if labelLen == 0 || labelLen > 63 || trimmed[labelStart] == '-' || trimmed[i-1] == '-' {
+				return "", false
+			}
+			if labelLen >= 4 && trimmed[labelStart+2] == '-' && trimmed[labelStart+3] == '-' {
+				return "", false
+			}
+			labelStart = i + 1
+			continue
+		}
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+			return "", false
+		}
+	}
+	labelLen := len(trimmed) - labelStart
+	if labelLen == 0 || labelLen > 63 || trimmed[labelStart] == '-' || trimmed[len(trimmed)-1] == '-' {
+		return "", false
+	}
+	if labelLen >= 4 && trimmed[labelStart+2] == '-' && trimmed[labelStart+3] == '-' {
+		return "", false
+	}
+	if preserveTrailingDot && trailingDot {
+		return host, true
+	}
+	return trimmed, true
+}
+
 func canonicalHostWithDot(host string, preserveTrailingDot bool) (string, bool) {
+	if fast, ok := fastCanonicalASCIIHost(host, preserveTrailingDot); ok {
+		return fast, true
+	}
 	if strings.IndexFunc(host, func(r rune) bool {
 		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
 	}) >= 0 {
 		return "", false
 	}
 	host = strings.ToLower(host)
+	if fast, ok := fastCanonicalASCIIHost(host, preserveTrailingDot); ok {
+		return fast, true
+	}
 	if strings.ContainsRune(host, ':') {
 		// IPv6 literals and their interface zones are outside the DNS IDNA rules.
 		if _, err := netip.ParseAddr(host); err != nil {
@@ -1901,26 +2124,8 @@ var (
 )
 
 var (
-	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
-	nat64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
-	sixToFour      = netip.MustParsePrefix("2002::/16")
-	teredo         = netip.MustParsePrefix("2001::/32")
-	ipv4Compatible = netip.MustParsePrefix("::/96")
-	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 SIIT
+	nat64Local = netip.MustParsePrefix("64:ff9b:1::/48")
 )
-
-// cloudMetadataHosts are the well-known instance-metadata names. They resolve to a link-local
-// address on the platform that defines them, so a public page must never point playback at one.
-// The list matches the app's other metadata guards, including the bare "metadata" name and the
-// AWS internal name that only resolves inside EC2.
-var cloudMetadataHosts = map[string]struct{}{
-	"metadata":                   {},
-	"metadata.google.internal":   {},
-	"metadata.goog":              {},
-	"metadata.azure.internal":    {},
-	"instance-data":              {},
-	"instance-data.ec2.internal": {},
-}
 
 // hostTierOf classifies the literal host of a parsed URL and reports whether the host is valid.
 func hostTierOf(u *url.URL) (hostTier, bool) {
@@ -1941,23 +2146,35 @@ func hostTierFor(u *url.URL, conservativeTarget bool) (hostTier, bool) {
 	if !ok {
 		return tierPublic, false
 	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		// canonicalHost already rejects malformed IPv6 literals. Apply DNS
-		// suffix rules here so an IPv6 zone cannot match them.
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-			return tierLoopback, true
+	return hostTierForCanonicalHost(host, conservativeTarget), true
+}
+
+func hostTierForCanonicalHost(host string, conservativeTarget bool) hostTier {
+	var addr netip.Addr
+	// A DNS hostname starting with an ASCII letter and containing no ':' cannot be
+	// an IPv4, IPv6, or legacy IPv4 literal, avoiding netip/strconv work on every domain.
+	if len(host) > 0 && (host[0] < 'a' || host[0] > 'z' || strings.IndexByte(host, ':') >= 0) {
+		var err error
+		addr, err = netip.ParseAddr(host)
+		if err != nil {
+			addr = parseLegacyIPv4(host)
 		}
-		if _, metadata := cloudMetadataHosts[host]; metadata {
-			return tierLinkLocal, true
-		}
-		if host == "local" || strings.HasSuffix(host, ".local") {
-			return tierPrivate, true
-		}
-		addr = parseLegacyIPv4(host)
 	}
 	if !addr.IsValid() {
-		return tierPublic, true
+		// canonicalHost already rejects malformed IPv6 literals. Apply DNS
+		// suffix rules here so an IPv6 zone cannot match them.
+		if strings.IndexByte(host, ':') < 0 {
+			if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+				return tierLoopback
+			}
+			if netx.IsCloudMetadataHost(host) {
+				return tierLinkLocal
+			}
+			if host == "local" || strings.HasSuffix(host, ".local") {
+				return tierPrivate
+			}
+		}
+		return tierPublic
 	}
 	// An IPv4-mapped IPv6 address (::ffff:127.0.0.1) is the same host as its IPv4 form.
 	addr = addr.Unmap().WithZone("")
@@ -1972,7 +2189,7 @@ func hostTierFor(u *url.URL, conservativeTarget bool) (hostTier, bool) {
 			}
 		}
 	}
-	return tier, true
+	return tier
 }
 
 func addressHostTier(addr netip.Addr) hostTier {
@@ -1993,95 +2210,18 @@ func addressHostTier(addr netip.Addr) hostTier {
 }
 
 // embeddedIPv4 extracts the IPv4 endpoints carried by a transition address.
-// ISATAP lives in embedded[5] so the RFC 6052 prefix-length layouts of the
-// local-use NAT64 prefix have room for their own slots.
 func embeddedIPv4(addr netip.Addr, includeAmbiguousNAT64 bool) [6]netip.Addr {
-	var embedded [6]netip.Addr
-	b := addr.As16()
-	switch {
-	case nat64Local.Contains(addr):
-		// 64:ff9b:1::/48 is the local-use prefix. RFC 8215 allows it to be
-		// subdivided into a /48, /56, /64 or /96 network, each of which places
-		// the IPv4 address at a different offset (RFC 6052 section 2.2).
-		// Bytes 6-11 all zero identify the canonical /96 layout
-		// (64:ff9b:1::a.b.c.d). Keep the /96 interpretation when bytes 6-11 are
-		// all zero: otherwise every /96 address would trivially decode 0.0.0.0
-		// (/48) and 0.0.0.b[12] (/64) in 0/8 as loopback, breaking legitimate
-		// RFC 8215 /96 LAN/link-local classification (e.g. 64:ff9b:1::192.0.2.1
-		// and 64:ff9b:1::169.254.169.254). Only inspect the trailing 32 bits for
-		// an initiating page when canonical96 holds, so suffix bytes in a /48,
-		// /56, or /64 layout cannot elevate page privileges.
-		canonical96 := b[6]|b[7]|b[8]|b[9]|b[10]|b[11] == 0
-		if includeAmbiguousNAT64 || canonical96 {
-			embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-		}
-		if includeAmbiguousNAT64 && !canonical96 && b[8] == 0 {
-			// The translator's configured prefix length cannot be recovered
-			// from the address, and RFC 6052 permits a suffix after every
-			// layout. Read all three narrower layouts instead of guessing from
-			// suffix bytes: the u octet (b[8]) is the only mandatory zero, and
-			// an embedded loopback such as 0.0.1.0 must not slip through just
-			// because a later byte happens to be set.
-			embedded[1] = netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]})
-			embedded[2] = netip.AddrFrom4([4]byte{b[7], b[9], b[10], b[11]})
-			embedded[3] = netip.AddrFrom4([4]byte{b[9], b[10], b[11], b[12]})
-		}
-	case nat64WellKnown.Contains(addr), ipv4Translated.Contains(addr),
-		ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
-		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-	case sixToFour.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
-	case teredo.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
-		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+	mode := netx.EmbeddedIPv4NAT64LocalCanonical96
+	if includeAmbiguousNAT64 {
+		mode = netx.EmbeddedIPv4NAT64LocalAmbiguous
 	}
-	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
-	// Skip ISATAP reinterpretation for initiating pages under local-use NAT64
-	// so suffix bytes matching 0:5efe:<loopback> cannot elevate page privileges.
-	if (includeAmbiguousNAT64 || !nat64Local.Contains(addr)) && (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
-		embedded[5] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-	}
-	return embedded
+	return netx.UnwrapEmbeddedIPv4s(addr, mode)
 }
 
 // parseLegacyIPv4 handles the short, integer, octal and hexadecimal forms recognized by the
 // browser's URL parser. netip.ParseAddr intentionally accepts only canonical dotted decimal.
 func parseLegacyIPv4(host string) netip.Addr {
-	parts := strings.SplitN(host, ".", 5)
-	if len(parts) > 4 {
-		return netip.Addr{}
-	}
-	var address uint64
-	for i, part := range parts {
-		if part == "" {
-			return netip.Addr{}
-		}
-		base := 10
-		if strings.HasPrefix(part, "0x") {
-			base, part = 16, part[2:]
-		} else if len(part) > 1 && part[0] == '0' {
-			base, part = 8, part[1:]
-		}
-		if part == "" {
-			part = "0"
-		}
-		value, err := strconv.ParseUint(part, base, 32)
-		if err != nil {
-			return netip.Addr{}
-		}
-		if i == len(parts)-1 {
-			if value >= 1<<(8*(5-len(parts))) {
-				return netip.Addr{}
-			}
-			address += value
-		} else {
-			if value > 255 {
-				return netip.Addr{}
-			}
-			address += value << (8 * (3 - i))
-		}
-	}
-	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)})
+	return netx.ParseLegacyIPv4(host, true)
 }
 
 // tierRank orders how local a tier is, so a page and a capture can be compared.
@@ -2130,6 +2270,293 @@ func SniffTargetAllowed(pageURL, streamURL string) bool {
 	return ok && tierRank(target) <= tierRank(pageTier)
 }
 
+func sniffParsedTargetAllowed(pageTier hostTier, pageTierOK, pageHasBackslash bool, targetTier hostTier, targetOK bool) bool {
+	if pageHasBackslash || !targetOK {
+		return false
+	}
+	if targetTier == tierPublic {
+		return true
+	}
+	return pageTierOK && tierRank(targetTier) <= tierRank(pageTier)
+}
+
+var (
+	simpleHostByte = func() [256]bool {
+		var t [256]bool
+		for c := 'a'; c <= 'z'; c++ {
+			t[c] = true
+		}
+		for c := '0'; c <= '9'; c++ {
+			t[c] = true
+		}
+		t['.'] = true
+		t['-'] = true
+		return t
+	}()
+	simplePathByte = func() [256]bool {
+		var t [256]bool
+		for c := 0x21; c < 0x7f; c++ {
+			t[c] = true
+		}
+		for _, bad := range []byte{'%', '#', '?', '[', ']', '"', '<', '>', '^', '`', '{', '|', '}', '\\'} {
+			t[bad] = false
+		}
+		return t
+	}()
+	simpleQueryByte = func() [256]bool {
+		var t [256]bool
+		for c := 0x21; c < 0x7f; c++ {
+			t[c] = true
+		}
+		t['#'] = false
+		t['\\'] = false
+		return t
+	}()
+)
+
+// parseSimpleHTTPURL parses a clean lowercase absolute http/https URL directly
+// into a caller-supplied url.URL without heap allocation. It rejects all leading/
+// trailing whitespace, control bytes, backslashes, userinfo, IPv6 brackets,
+// percent escapes, fragments, dot-segments, empty queries, uppercase scheme/host,
+// and non-ASCII bytes so any such input falls back to the full pipeline + url.Parse.
+func parseSimpleHTTPURL(raw string, dst *url.URL) bool {
+	var schemeLen int
+	if len(raw) > 8 && raw[0] == 'h' && raw[1] == 't' && raw[2] == 't' && raw[3] == 'p' {
+		if raw[4] == 's' && raw[5] == ':' && raw[6] == '/' && raw[7] == '/' {
+			schemeLen = 5
+		} else if raw[4] == ':' && raw[5] == '/' && raw[6] == '/' {
+			schemeLen = 4
+		} else {
+			return false
+		}
+	} else {
+		return false
+	}
+	scheme := raw[:schemeLen]
+	rest := raw[schemeLen+3:]
+	if rest == "" {
+		return false
+	}
+	// Scan authority (host[:port]): strictly lowercase [a-z0-9.-], optional :digits.
+	hostEnd := 0
+	colonPos := -1
+	for hostEnd < len(rest) {
+		b := rest[hostEnd]
+		if b == '/' || b == '?' {
+			break
+		}
+		if b == ':' {
+			if colonPos >= 0 || hostEnd == 0 {
+				return false
+			}
+			colonPos = hostEnd
+			hostEnd++
+			continue
+		}
+		if colonPos >= 0 {
+			if b < '0' || b > '9' {
+				return false
+			}
+		} else if !simpleHostByte[b] {
+			return false
+		}
+		hostEnd++
+	}
+	if hostEnd == 0 || (colonPos >= 0 && colonPos == hostEnd-1) {
+		return false
+	}
+	host := rest[:hostEnd]
+	rem := rest[hostEnd:]
+
+	var path, rawQuery string
+	if len(rem) > 0 && rem[0] == '/' {
+		pathEnd := 1
+		for pathEnd < len(rem) {
+			b := rem[pathEnd]
+			if !simplePathByte[b] {
+				if b == '?' {
+					break
+				}
+				return false
+			}
+			if b == '.' && rem[pathEnd-1] == '/' {
+				return false
+			}
+			pathEnd++
+		}
+		path = rem[:pathEnd]
+		rem = rem[pathEnd:]
+	}
+	if len(rem) > 0 {
+		if rem[0] != '?' || len(rem) == 1 {
+			return false
+		}
+		q := rem[1:]
+		for i := 0; i < len(q); i++ {
+			if !simpleQueryByte[q[i]] {
+				return false
+			}
+		}
+		rawQuery = q
+	}
+	*dst = url.URL{
+		Scheme:   scheme,
+		Host:     host,
+		Path:     path,
+		RawQuery: rawQuery,
+	}
+	return true
+}
+
+func safeAudioParsed(pageTier hostTier, pageTierOK, pageHasBackslash bool, frameTier hostTier, frameTierOK, frameHasBackslash bool, raw string, dst *url.URL) (string, *url.URL, string, bool) {
+	if raw == "" || len(raw) > 8192 || pageHasBackslash || frameHasBackslash {
+		return "", nil, "", false
+	}
+	var (
+		trimmed string
+		u       *url.URL
+	)
+	if parseSimpleHTTPURL(raw, dst) {
+		trimmed = raw
+		u = dst
+	} else {
+		if hasControlBytes(raw) {
+			return "", nil, "", false
+		}
+		trimmed = strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsRune(trimmed, '\\') {
+			return "", nil, "", false
+		}
+		var err error
+		u, err = url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return "", nil, "", false
+		}
+	}
+	canonHost, canonOK := canonicalHost(u.Hostname())
+	if !canonOK {
+		return "", nil, "", false
+	}
+	tier := hostTierForCanonicalHost(canonHost, true)
+	if !sniffParsedTargetAllowed(pageTier, pageTierOK, pageHasBackslash, tier, true) ||
+		!sniffParsedTargetAllowed(frameTier, frameTierOK, frameHasBackslash, tier, true) {
+		return "", nil, "", false
+	}
+	return trimmed, u, canonHost, true
+}
+
+func canSkipResolveReference(rawURL string, u *url.URL) bool {
+	if u.Scheme == "" || u.Opaque != "" || u.User != nil || u.RawPath != "" ||
+		u.Fragment != "" || u.RawFragment != "" || u.OmitHost || u.ForceQuery || u.Host == "" {
+		return false
+	}
+	// Verify rawURL has exact lowercase scheme + "://" + u.Host + u.Path [+ "?" + u.RawQuery].
+	wantLen := len(u.Scheme) + 3 + len(u.Host) + len(u.Path)
+	if u.RawQuery != "" {
+		wantLen += 1 + len(u.RawQuery)
+	}
+	if len(rawURL) != wantLen {
+		return false
+	}
+	if !strings.HasPrefix(rawURL, u.Scheme) || rawURL[len(u.Scheme):len(u.Scheme)+3] != "://" {
+		return false
+	}
+	hostOff := len(u.Scheme) + 3
+	if rawURL[hostOff:hostOff+len(u.Host)] != u.Host {
+		return false
+	}
+	pathOff := hostOff + len(u.Host)
+	if rawURL[pathOff:pathOff+len(u.Path)] != u.Path {
+		return false
+	}
+	if u.RawQuery != "" && (rawURL[pathOff+len(u.Path)] != '?' || rawURL[pathOff+len(u.Path)+1:] != u.RawQuery) {
+		return false
+	}
+	if u.Path != "" {
+		if u.Path[0] != '/' || strings.Contains(u.Path, "/.") {
+			return false
+		}
+		for i := 0; i < len(u.Path); i++ {
+			b := u.Path[i]
+			// Reject bytes that net/url.EscapedPath would percent-encode or reinterpret.
+			if b <= 0x20 || b >= 0x7f || b == '%' || b == '?' || b == '#' || b == '[' || b == ']' || b == '"' || b == '<' || b == '>' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' || b == '\\' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hostAlreadyNormalized(scheme, host string) bool {
+	if host == "" {
+		return false
+	}
+	colonIdx := -1
+	if host[0] == '[' {
+		closeIdx := strings.IndexByte(host, ']')
+		if closeIdx < 0 {
+			return false
+		}
+		// Lowercase check inside IPv6 address (before any zone '%').
+		zoneEnd := closeIdx
+		if z := strings.IndexByte(host[:closeIdx], '%'); z >= 0 {
+			zoneEnd = z
+		}
+		for i := 1; i < zoneEnd; i++ {
+			if host[i] >= 'A' && host[i] <= 'Z' {
+				return false
+			}
+		}
+		if closeIdx+1 < len(host) && host[closeIdx+1] == ':' {
+			colonIdx = closeIdx + 1
+		}
+	} else {
+		for i := 0; i < len(host); i++ {
+			b := host[i]
+			if b >= 'A' && b <= 'Z' {
+				return false
+			}
+			if b == ':' {
+				colonIdx = i
+			}
+		}
+	}
+	if colonIdx >= 0 {
+		port := host[colonIdx+1:]
+		trimmed := strings.TrimLeft(port, "0")
+		if (scheme == "http" && trimmed == "80") || (scheme == "https" && trimmed == "443") {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalStreamKeyFromParsed(rawURL string, u *url.URL, cleanRaw bool) string {
+	if cleanRaw && hostAlreadyNormalized(u.Scheme, u.Host) {
+		return rawURL
+	}
+	uCopy := *u
+	model.NormalizeURLSchemeHost(&uCopy)
+	return uCopy.String()
+}
+
+type cachedFrameScope struct {
+	tier         hostTier
+	tierOK       bool
+	hasBackslash bool
+	origin       string
+	parts        originParts
+	bareValid    bool
+}
+
+type cachedHrefEntry struct {
+	href string
+	base *url.URL
+	rule *siteRule
+	mode string
+	ref  cachedReferer
+}
+
 // ParseSniffedJSON takes the JSON string returned by DrainSniffedJS and turns it into
 // classified SniffedStream values. Relative URLs are resolved against the requesting frame,
 // with pageURL as a fallback. Non-media and tracking-only entries are dropped, and
@@ -2150,15 +2577,126 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 	pageURL = strings.TrimSpace(stripControlBytes(pageURL))
 	pageTitle = strings.TrimSpace(stripControlBytes(pageTitle))
 	userAgent = strings.TrimSpace(stripControlBytes(userAgent))
+	pageHasBackslash := strings.ContainsRune(pageURL, '\\')
 	base, baseErr := url.Parse(pageURL)
-	pageOrigin, _ := serializedOrigin(pageURL)
+	baseWeb := !pageHasBackslash && baseErr == nil && base != nil && (base.Scheme == "http" || base.Scheme == "https")
+	var (
+		pageOrigin    string
+		pageTier      hostTier
+		pageTierOK    bool
+		pageParts     originParts
+		pageCachedRef cachedReferer
+	)
+	if baseWeb {
+		pageOrigin, _ = webOriginFromParsed(base, true)
+		pageTier, pageTierOK = pageHostTierOf(base)
+		pageParts = parseOriginParts(base)
+		pageCachedRef = buildCachedReferer(pageURL, base, baseErr)
+	}
+	baseRule, baseMode := siteForPage(base)
 	now := time.Now()
 	seen := make(map[streamCaptureKey]int, len(drain.items))
 	// A full-sync table is the complete statement about live registrations: the host applies
 	// RetireFrameEpochs before adding these streams, and that call retires every
 	// registration-tagged capture whose exact owner the table omits.
 	_, fullSync := drain.FrameEpochs[frameRetireSyncKey]
-	for _, item := range drain.items {
+	var epochMap map[frameEpochMapKey]frameEpochEntry
+	if len(drain.FrameEpochs) > 0 {
+		epochMapPtr := acquireFrameEpochMap(drain.FrameEpochs)
+		defer releaseFrameEpochMap(epochMapPtr)
+		epochMap = *epochMapPtr
+	}
+	var (
+		scopeCache map[string]cachedFrameScope
+		hrefCache  map[string]cachedHrefEntry
+		// Lazily populated only if an iframe item carries FrameAncestors.
+		pageSchemefulDone   bool
+		pageSchemefulScheme string
+		pageSchemefulSite   string
+		pageSchemefulOK     bool
+	)
+	resolveScope := func(scope string) cachedFrameScope {
+		if scope == "" {
+			return cachedFrameScope{}
+		}
+		if scope == pageURL {
+			return cachedFrameScope{
+				tier:         pageTier,
+				tierOK:       pageTierOK,
+				hasBackslash: pageHasBackslash,
+				origin:       pageOrigin,
+				parts:        pageParts,
+				bareValid:    baseWeb && base.Hostname() != "" && pageURL == base.Scheme+"://"+base.Host,
+			}
+		}
+		if sc, ok := scopeCache[scope]; ok {
+			return sc
+		}
+		var sc cachedFrameScope
+		sc.hasBackslash = strings.ContainsRune(scope, '\\')
+		if !sc.hasBackslash {
+			if su, err := url.Parse(strings.TrimSpace(scope)); err == nil && (su.Scheme == "http" || su.Scheme == "https") {
+				sc.tier, sc.tierOK = pageHostTierOf(su)
+				sc.origin, _ = webOriginFromParsed(su, true)
+				sc.parts = parseOriginParts(su)
+				sc.bareValid = su.Hostname() != "" && scope == su.Scheme+"://"+su.Host
+			}
+		}
+		if scopeCache == nil {
+			scopeCache = make(map[string]cachedFrameScope, 4)
+		}
+		scopeCache[scope] = sc
+		return sc
+	}
+	resolveHref := func(rawHref string) (cachedHrefEntry, bool) {
+		if rawHref == "" {
+			return cachedHrefEntry{}, false
+		}
+		if rawHref == pageURL && baseWeb && base.Hostname() != "" {
+			return cachedHrefEntry{
+				href: pageURL,
+				base: base,
+				rule: baseRule,
+				mode: baseMode,
+				ref:  pageCachedRef,
+			}, true
+		}
+		if entry, ok := hrefCache[rawHref]; ok {
+			return entry, entry.base != nil
+		}
+		href := webFrameURL(rawHref)
+		if href == "" {
+			if hrefCache == nil {
+				hrefCache = make(map[string]cachedHrefEntry, 4)
+			}
+			hrefCache[rawHref] = cachedHrefEntry{}
+			return cachedHrefEntry{}, false
+		}
+		parsed, err := url.Parse(href)
+		if err != nil {
+			if hrefCache == nil {
+				hrefCache = make(map[string]cachedHrefEntry, 4)
+			}
+			hrefCache[rawHref] = cachedHrefEntry{}
+			return cachedHrefEntry{}, false
+		}
+		r, m := siteForPage(parsed)
+		entry := cachedHrefEntry{
+			href: href,
+			base: parsed,
+			rule: r,
+			mode: m,
+			ref:  buildCachedReferer(href, parsed, nil),
+		}
+		if hrefCache == nil {
+			hrefCache = make(map[string]cachedHrefEntry, 4)
+		}
+		hrefCache[rawHref] = entry
+		return entry, true
+	}
+
+	for i := range drain.items {
+		item := &drain.items[i]
 		// The preload never tags a capture both top-frame and inside an iframe, so conflicting
 		// metadata can only be forged. Treating it as a top-frame capture would hand it the
 		// page's reach over local and LAN targets, so drop it outright.
@@ -2170,53 +2708,117 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		// resurrect the registration RetireFrameEpochs just retired, so mirror that call exactly:
 		// a registration tag is live only when its own key is in the complete table (a present
 		// key also lets the epoch check below drop an observation the table orders behind).
-		if fullSync && item.Frame != "" && item.FrameReg != 0 {
-			if _, live := drain.FrameEpochs[frameEpochKey(item.Frame, item.FrameReg)]; !live {
+		var reportedEpoch uint64
+		var hasReportedEpoch bool
+		if item.Frame != "" {
+			if entry, ok := epochMap[frameEpochMapKey{frame: item.Frame, reg: item.FrameReg}]; ok &&
+				(item.FrameReg == 0 || entry.canonical) {
+				reportedEpoch = entry.epoch
+				hasReportedEpoch = true
+			}
+			if fullSync && item.FrameReg != 0 && !hasReportedEpoch {
 				continue
 			}
 		}
-		reportedEpoch, hasReportedEpoch := drain.frameEpoch(item)
 		if (top && drain.Page.Href != "" && item.Epoch != drain.Page.Epoch) ||
 			(hasReportedEpoch && reportedEpoch > item.Epoch) {
 			continue
 		}
-		rawURL := strings.TrimSpace(stripControlBytes(item.URL))
-		// A backslash URL names one host to the browser and another to net/url, so it is never a
-		// capture, whatever the item's other fields claim.
-		if rawURL == "" || strings.ContainsRune(rawURL, '\\') {
-			continue
+		// Fast path: clean absolute http/https URLs carry no control bytes,
+		// backslashes, or leading/trailing whitespace and parse directly onto the stack.
+		var targetURLBuf url.URL
+		var targetURL *url.URL
+		var rawURL string
+		var cleanRaw bool
+		if parseSimpleHTTPURL(item.URL, &targetURLBuf) {
+			rawURL = item.URL
+			targetURL = &targetURLBuf
+			cleanRaw = true
+		} else {
+			rawURL = strings.TrimSpace(stripControlBytes(item.URL))
+			// A backslash URL names one host to the browser and another to net/url, so it is never a
+			// capture, whatever the item's other fields claim.
+			if rawURL == "" || strings.ContainsRune(rawURL, '\\') {
+				continue
+			}
 		}
-		referer, itemBase, itemBaseErr := drain.itemContext(item, pageURL, base, baseErr)
-		// The frame's own security scope, kept separate from the HTTP Referer fallback above.
+		// The frame's own security scope, kept separate from the HTTP Referer fallback below.
 		// A top-frame capture belongs to the page the user opened. An iframe may only claim the
 		// origin the browser itself reported for its message; an opaque (sandboxed) or unverified
 		// frame, including one whose origin trimFrames shed, has no local reach of its own.
 		frameScope := pageURL
-		if !top {
+		frameRecorded := false
+		var scopeInfo cachedFrameScope
+		if top {
+			scopeInfo = resolveScope(pageURL)
+		} else {
 			frameScope = ""
 			if item.Frame != "" {
-				if origin, recorded := drain.capturedFrameOrigin(item); recorded {
+				if item.FrameOrigin != nil || item.FrameReg != 0 {
+					frameRecorded = true
+					if item.FrameOrigin != nil && *item.FrameOrigin != "" {
+						cand := *item.FrameOrigin
+						sc := resolveScope(cand)
+						if sc.bareValid {
+							frameScope = cand
+							scopeInfo = sc
+						}
+					}
+				} else if origin, recorded := drain.VerifiedFrameOrigins[item.Frame]; recorded {
 					frameScope = origin
+					frameRecorded = true
+					scopeInfo = resolveScope(frameScope)
 				}
 			}
 		}
-		if itemBaseErr == nil && itemBase != nil {
-			if ref, err := url.Parse(rawURL); err == nil {
-				rawURL = itemBase.ResolveReference(ref).String()
+
+		itemBase := base
+		itemBaseErr := baseErr
+		rule, mode := baseRule, baseMode
+		refCache := pageCachedRef
+		if item.Href != "" {
+			if entry, ok := resolveHref(item.Href); ok {
+				vouched := false
+				if !item.TopFrame && item.Frame != "" && frameRecorded {
+					vouched = scopeInfo.bareValid && scopeInfo.parts.valid && entry.ref.parts.valid && scopeInfo.parts == entry.ref.parts
+				} else {
+					vouched = pageParts.valid && entry.ref.parts.valid && pageParts == entry.ref.parts
+				}
+				if vouched {
+					itemBase = entry.base
+					itemBaseErr = nil
+					rule, mode = entry.rule, entry.mode
+					refCache = entry.ref
+				}
 			}
 		}
-		format, kind, ok := ClassifyStreamURL(rawURL, item.mime())
-		rule, mode := siteForPage(itemBase)
+
+		// Parse targetURL ONCE per drained item (fallback path for relative or non-simple URLs).
+		if targetURL == nil {
+			var targetErr error
+			targetURL, targetErr = url.Parse(rawURL)
+			if targetErr != nil {
+				continue
+			}
+			cleanRaw = canSkipResolveReference(rawURL, targetURL)
+			if itemBaseErr == nil && itemBase != nil && !cleanRaw {
+				targetURL = itemBase.ResolveReference(targetURL)
+				rawURL = targetURL.String()
+				cleanRaw = canSkipResolveReference(rawURL, targetURL)
+			}
+		}
+
+		itemMime := item.mime()
+		format, kind, ok := classifyParsedStreamURL(targetURL, itemMime)
 		var siteID string
 		suppressed := item.Source == "site.suppressed"
 		if rule != nil {
 			siteID = rule.ID
-			target, err := url.Parse(rawURL)
-			if err != nil || rule.exclude(target, item.mime()) {
+			if rule.exclude(targetURL, itemMime) {
 				continue
 			}
-			if !ok && opaqueResponseType(item.mime()) && rule.directMedia(target) {
-				format, kind, ok = ClassifyStreamURL(rawURL, "video/mp4")
+			if !ok && opaqueResponseType(itemMime) && rule.directMedia(targetURL) {
+				format, kind, ok = classifyParsedStreamURL(targetURL, "video/mp4")
 			}
 		}
 		if suppressed {
@@ -2225,8 +2827,7 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			default:
 				continue
 			}
-			target, err := url.Parse(rawURL)
-			if err != nil || !rule.mediaHost(target.Hostname()) {
+			if !rule.mediaHost(targetURL.Hostname()) {
 				continue
 			}
 		} else if !ok {
@@ -2235,16 +2836,35 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		// A public page must not be able to steer playback at the viewer's own machine or LAN,
 		// and neither may a cross-origin or opaque iframe borrow the top page's reach: the
 		// requesting frame's own verified origin has to reach the target too.
-		if !SniffTargetAllowed(pageURL, rawURL) || !SniffTargetAllowed(frameScope, rawURL) {
+		targetCanonHost, targetCanonOK := canonicalHost(targetURL.Hostname())
+		var targetTier hostTier
+		if targetCanonOK {
+			targetTier = hostTierForCanonicalHost(targetCanonHost, true)
+		}
+		if !sniffParsedTargetAllowed(pageTier, pageTierOK, pageHasBackslash, targetTier, targetCanonOK) ||
+			!sniffParsedTargetAllowed(scopeInfo.tier, scopeInfo.tierOK, scopeInfo.hasBackslash, targetTier, targetCanonOK) {
 			continue
 		}
 		hint := item.Source == "media.hint"
 		if hint && kind == StreamPrimary {
 			kind = StreamBackup
 		}
-		audio := SafeAudioURL(pageURL, frameScope, item.AudioURL)
-		if audio == rawURL {
-			audio = ""
+		var (
+			audio          string
+			audioURLBuf    url.URL
+			audioURL       *url.URL
+			audioCanonHost string
+			audioCanonOK   bool
+		)
+		if item.AudioURL != "" {
+			audio, audioURL, audioCanonHost, audioCanonOK = safeAudioParsed(
+				pageTier, pageTierOK, pageHasBackslash,
+				scopeInfo.tier, scopeInfo.tierOK, scopeInfo.hasBackslash,
+				item.AudioURL, &audioURLBuf,
+			)
+			if audio == rawURL {
+				audio, audioURL, audioCanonHost, audioCanonOK = "", nil, "", false
+			}
 		}
 		if kind != StreamAd && item.Source == "site.dash" && (siteID == "bilibili" || siteID == "ixigua") {
 			kind = StreamPrimary
@@ -2268,10 +2888,10 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			quality = ""
 		}
 		mediaID := siteMediaID(siteID, item.MediaID)
-		safeReferer := mediaRefererForTargets(referer, item.RefPolicy, rawURL, audio)
+		safeReferer := mediaRefererForParsed(refCache, item.RefPolicy, targetURL, targetCanonHost, targetCanonOK, audioURL, audioCanonHost, audioCanonOK)
 		// The stored frame scope is the verified origin, never the Referer: PlaybackContext
 		// re-checks it and must not be able to promote an opaque frame back to the page.
-		frameOrigin, _ := serializedOrigin(frameScope)
+		frameOrigin := scopeInfo.origin
 		// Only a capture the preload explicitly confirmed with a matching request or
 		// response episode ID may lift an episode-mismatch block. A site.playurl item
 		// whose episode ID fell back to the page route is display-only: Go used to treat
@@ -2280,15 +2900,18 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		confirmed := false
 		if !suppressed && item.Confirmed && rule != nil &&
 			(item.Source == "site.playurl" || item.Source == "site.dash" || item.Source == "site.chapter") {
-			if target, err := url.Parse(rawURL); err == nil && rule.mediaHost(target.Hostname()) {
+			if rule.mediaHost(targetURL.Hostname()) {
 				confirmed = true
 			}
 		}
 		opaqueAncestor := false
 		crossSiteAncestor := false
 		if !top && len(item.FrameAncestors) > 0 {
-			pageScheme, pageSite, pageOK := cookieSchemefulSite(pageOrigin)
-			if !pageOK || len(item.FrameAncestors) > 32 {
+			if !pageSchemefulDone {
+				pageSchemefulScheme, pageSchemefulSite, pageSchemefulOK = cookieSchemefulSite(pageOrigin)
+				pageSchemefulDone = true
+			}
+			if !pageSchemefulOK || len(item.FrameAncestors) > 32 {
 				opaqueAncestor = true
 			} else {
 				for _, rawAnc := range item.FrameAncestors {
@@ -2302,50 +2925,50 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 						opaqueAncestor = true
 						break
 					}
-					if ancScheme != pageScheme || ancSite != pageSite {
+					if ancScheme != pageSchemefulScheme || ancSite != pageSchemefulSite {
 						crossSiteAncestor = true
 					}
 				}
 			}
 		}
 		stream := SniffedStream{
-			MediaMode:       mode,
-			DurationSec:     duration,
-			SiteID:          siteID,
-			MediaID:         mediaID,
-			AudioURL:        audio,
-			Quality:         quality,
-			URL:             rawURL,
-			Referer:         safeReferer,
-			UserAgent:       userAgent,
-			PageTitle:       pageTitle,
-			Format:          format,
-			Kind:            kind,
-			DetectedAt:      now,
-			frame:           item.Frame,
-			frameEpoch:      item.Epoch,
-			frameReg:        item.FrameReg,
-			topFrame:        top,
-			hint:            hint,
-			domTimeline:     item.DOMTimeline,
-			suppressed:      suppressed,
-			episodeMismatch: suppressed && item.EpisodeMismatch,
-			episodeStale:    suppressed && item.EpisodeStale,
-			confirmed:       confirmed,
-			omitReferer:     safeReferer == "",
-			refPolicy:       item.RefPolicy,
-			pageOrigin:      pageOrigin,
-			frameOrigin:     frameOrigin,
+			MediaMode:         mode,
+			DurationSec:       duration,
+			SiteID:            siteID,
+			MediaID:           mediaID,
+			AudioURL:          audio,
+			Quality:           quality,
+			URL:               rawURL,
+			Referer:           safeReferer,
+			UserAgent:         userAgent,
+			PageTitle:         pageTitle,
+			Format:            format,
+			Kind:              kind,
+			DetectedAt:        now,
+			frame:             item.Frame,
+			frameEpoch:        item.Epoch,
+			frameReg:          item.FrameReg,
+			topFrame:          top,
+			hint:              hint,
+			domTimeline:       item.DOMTimeline,
+			suppressed:        suppressed,
+			episodeMismatch:   suppressed && item.EpisodeMismatch,
+			episodeStale:      suppressed && item.EpisodeStale,
+			confirmed:         confirmed,
+			omitReferer:       safeReferer == "",
+			refPolicy:         item.RefPolicy,
+			pageOrigin:        pageOrigin,
+			frameOrigin:       frameOrigin,
 			unverifiedFrame:   !top && frameOrigin == "",
 			opaqueAncestor:    opaqueAncestor,
 			crossSiteAncestor: crossSiteAncestor,
-			chapter:         item.Source == "site.chapter" && siteID == "cctv",
+			chapter:           item.Source == "site.chapter" && siteID == "cctv",
 		}
 		if suppressed {
 			out = append(out, stream)
 			continue
 		}
-		key := streamCaptureKey{url: normalizeStreamKey(rawURL)}
+		key := streamCaptureKey{url: canonicalStreamKeyFromParsed(rawURL, targetURL, cleanRaw)}
 		if perFrame {
 			// Mirror the preload's capture key: a frame ID re-registered under a new token is a
 			// different capture even at the same URL and epoch, and an untagged observation never
@@ -2393,78 +3016,39 @@ func siteMediaID(site, raw string) string {
 	return raw
 }
 
-// itemContext resolves the Referer and URL base for one capture. The Referer and the base a
-// capture inherits are attacker-controlled whenever a page script writes an arbitrary "href", so a
-// top-frame item may only claim the address Go's own WebView already observed; an iframe capture
-// may claim its own frame address, but only the one the browser reported for its message, and a
-// claim that disagrees with that reported origin falls back to the observed page URL. This is what
-// stops an iframe (or a script) from forging another site as the Referer of a stream kankan plays.
-func (drain SnifferDrain) itemContext(item sniffedItem, pageURL string, base *url.URL, baseErr error) (string, *url.URL, error) {
-	href := webFrameURL(item.Href)
-	if href == "" {
-		return pageURL, base, baseErr
-	}
-	if !drain.frameHrefVouched(item, href, pageURL) {
-		return pageURL, base, baseErr
-	}
-	parsed, err := url.Parse(href)
-	if err != nil {
-		return pageURL, base, baseErr
-	}
-	return href, parsed, nil
-}
-
-// frameHrefVouched requires a browser-reported frame origin for a cross-origin claim.
-func (drain SnifferDrain) frameHrefVouched(item sniffedItem, href, pageURL string) bool {
-	// The preload never tags a capture both top-frame and inside an iframe, so conflicting
-	// metadata vouches for nothing at all. A capture that names only a frame is judged by that
-	// frame's verified origin, never by the page's.
-	if item.TopFrame && item.Frame != "" {
-		return false
-	}
-	if !item.TopFrame && item.Frame != "" {
-		if origin, recorded := drain.capturedFrameOrigin(item); recorded {
-			return SameOriginOriginString(origin, href)
-		}
-	}
-	return SameOrigin(href, pageURL)
-}
-
-// capturedFrameOrigin resolves the browser-reported origin that owns one capture. A new payload
-// binds the origin on the capture itself, so a retained capture from an earlier registration keeps
-// its own scope even after the frame ID has been evicted from the top window's table and
-// registered again under a different origin. Only a legacy payload, which carries neither field,
-// falls back to the per-frame origin map.
-func (drain SnifferDrain) capturedFrameOrigin(item sniffedItem) (string, bool) {
-	if item.FrameOrigin != nil || item.FrameReg != 0 {
-		if item.FrameOrigin != nil && bareWebOrigin(*item.FrameOrigin) {
-			return *item.FrameOrigin, true
-		}
-		return "", true
-	}
-	origin, recorded := drain.VerifiedFrameOrigins[item.Frame]
-	return origin, recorded
-}
-
 // SameOriginOriginString compares a bare origin (scheme://host[:port], as event.origin reports
 // it) with a full address.
 func SameOriginOriginString(origin, href string) bool {
 	return bareWebOrigin(origin) && SameOrigin(origin, href)
 }
 
+func isControlByteRune(r rune) bool {
+	return r < 0x20 || r >= 0x7f && r <= 0x9f || r == 0x061c ||
+		r == 0x200e || r == 0x200f || r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x206f
+}
+
+func hasControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+		if b >= 0x80 {
+			return strings.IndexFunc(s[i:], isControlByteRune) >= 0
+		}
+	}
+	return false
+}
+
 // stripControlBytes removes header and log control characters and Unicode bidi controls
 // from page-provided URLs, titles and request context.
 func stripControlBytes(s string) string {
-	control := func(r rune) bool {
-		return r < 0x20 || r >= 0x7f && r <= 0x9f || r == 0x061c ||
-			r == 0x200e || r == 0x200f || r >= 0x202a && r <= 0x202e ||
-			r >= 0x2066 && r <= 0x206f
-	}
-	if strings.IndexFunc(s, control) < 0 {
+	if !hasControlBytes(s) {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
-		if control(r) {
+		if isControlByteRune(r) {
 			return -1
 		}
 		return r

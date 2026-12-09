@@ -3107,47 +3107,6 @@ func unquotePlaylistOption(value string) string {
 	return v
 }
 
-// splitHeaderKV splits a single header assignment at the earliest valid '=' or ':' delimiter.
-// Returns key, value, delimiter ('=' or ':'), ok.
-func splitHeaderKV(seg string) (string, string, byte, bool) {
-	eqIdx := strings.IndexByte(seg, '=')
-	colIdx := strings.IndexByte(seg, ':')
-	var delim byte
-	idx := -1
-	switch {
-	case eqIdx >= 0 && (colIdx < 0 || eqIdx < colIdx):
-		idx = eqIdx
-		delim = '='
-	case colIdx >= 0:
-		idx = colIdx
-		delim = ':'
-	default:
-		return "", "", 0, false
-	}
-	k := strings.Trim(seg[:idx], " \t")
-	v := strings.Trim(seg[idx+1:], " \t")
-	if k == "" || strings.ContainsAny(k, " \t") {
-		return "", "", 0, false
-	}
-	return k, v, delim, true
-}
-
-// semicolonValueHeaders are HTTP headers whose standard syntax natively uses ';' inside a single
-// header value (cookie pairs, media-type parameters, link params, etc.).
-var semicolonValueHeaders = map[string]struct{}{
-	"cookie":                     {},
-	"content-type":               {},
-	"content-disposition":        {},
-	"accept":                     {},
-	"accept-language":            {},
-	"accept-encoding":            {},
-	"cache-control":              {},
-	"link":                       {},
-	"forwarded":                  {},
-	"prefer":                     {},
-	"strict-transport-security":  {},
-}
-
 // isHeaderParamContinuation reports whether a ';'-delimited key=value segment
 // is a parameter of the currently active header (e.g. Sec-CH-UA's `v="..."` or
 // Alt-Svc's `ma=...` / `persist=...`) rather than the start of a new header.
@@ -3230,7 +3189,7 @@ func isHeaderValueOpeningQuote(line string, openIdx, quoteIdx, lastSemi int) boo
 	if name == "" {
 		return false
 	}
-	if _, _, delim, ok := splitHeaderKV(name + "=x"); !ok || delim != '=' {
+	if _, _, delim, ok := model.SplitCustomHeaderKV(name + "=x"); !ok || delim != '=' {
 		return false
 	}
 	return hasLaterUnescapedQuote(line, quoteIdx)
@@ -3342,71 +3301,11 @@ func cutCustomHeaderSegment(line string) (segment, rest string, found bool) {
 }
 
 func visitCustomHeaderLine(line string, visit func(name, value string)) {
-	line = strings.Trim(line, " \t")
-	if line == "" {
-		return
-	}
-	// A colon assignment treats the remainder of the line as its value.
-	if name, value, delim, ok := splitHeaderKV(line); ok && delim == ':' {
-		visit(name, value)
-		return
-	}
-	var name, value string
-	var continuation strings.Builder
-	emit := func() {
-		if continuation.Len() != 0 {
-			value = continuation.String()
-			continuation.Reset()
-		}
-		visit(name, value)
-	}
-	for line != "" {
-		rawSegment, rawRest, _ := cutCustomHeaderSegment(line)
-		line = rawRest
-		segment := strings.Trim(rawSegment, " \t")
-		if segment == "" {
-			continue
-		}
-		key, val, delim, ok := splitHeaderKV(segment)
-		if ok && name != "" && isHeaderParamContinuation(name, key, delim) {
-			if continuation.Len() == 0 {
-				continuation.WriteString(value)
-			}
-			continuation.WriteByte(';')
-			continuation.WriteString(strings.TrimRight(rawSegment, " \t"))
-			continue
-		}
-		if !ok && name != "" {
-			if continuation.Len() == 0 {
-				continuation.WriteString(value)
-			}
-			continuation.WriteString("; ")
-			continuation.WriteString(segment)
-			continue
-		}
-		if name != "" {
-			emit()
-		}
-		if !ok {
-			visit("", segment)
-			continue
-		}
-		name, value = key, val
-		if _, wholeLine := semicolonValueHeaders[strings.ToLower(key)]; wholeLine {
-			trimmedRest := strings.Trim(rawRest, " \t")
-			if trimmedRest != "" {
-				if value != "" {
-					value += ";" + strings.TrimRight(rawRest, " \t")
-				} else {
-					value = trimmedRest
-				}
-			}
-			break
-		}
-	}
-	if name != "" {
-		emit()
-	}
+	model.VisitCustomHeaderLine(line, model.CustomHeaderLineOptions{
+		CutSegment:          cutCustomHeaderSegment,
+		IsParamContinuation: isHeaderParamContinuation,
+		PreserveRestSpacing: true,
+	}, visit)
 }
 
 // IsBlockedRequestHeader identifies routing, framing and hop-by-hop headers.
@@ -4415,7 +4314,7 @@ func hasSupportedStreamSchemePrefix(s string) bool {
 	return false
 }
 
-func hasStreamSchemePrefix(s string) bool {
+func streamSchemePrefixLen(s string) int {
 	probe := s
 	if len(probe) > maxSchemeProbeLen {
 		probe = probe[:maxSchemeProbeLen]
@@ -4423,18 +4322,23 @@ func hasStreamSchemePrefix(s string) bool {
 	for _, prefix := range supportedStreamSchemes {
 		// The length guard intentionally measures the full string, not the
 		// capped probe, so scheme-only inputs such as "http://" keep returning
-		// false exactly as before.
+		// 0 exactly as before.
 		if hasASCIIPrefixFold(probe, prefix) && len(s) > len(prefix) {
-			return true
+			return len(prefix)
 		}
 	}
-	return false
+	return 0
 }
 
-// IsSupportedStreamURL validates that s is a well-formed live stream URL with a supported scheme and host.
-func IsSupportedStreamURL(s string) bool {
-	raw := strings.TrimSpace(s)
-	if raw == "" || strings.ContainsAny(raw, " \t\r\n") || !hasStreamSchemePrefix(raw) {
+func hasStreamSchemePrefix(s string) bool {
+	return streamSchemePrefixLen(s) > 0
+}
+
+// isSupportedStreamURLSlow preserves exact url.Parse validation for inputs
+// containing IPv6 brackets, percent-escapes, userinfo, non-ASCII, or uncommon
+// host punctuation.
+func isSupportedStreamURLSlow(raw string) bool {
+	if strings.ContainsAny(raw, " \t\r\n") {
 		return false
 	}
 	u, err := url.Parse(raw)
@@ -4458,14 +4362,141 @@ func IsSupportedStreamURL(s string) bool {
 	return true
 }
 
-// IsValidHTTPURL validates that s is a well-formed http:// or https:// URL with a valid host.
-func IsValidHTTPURL(s string) bool {
-	raw := strings.TrimSpace(s)
-	lower := strings.ToLower(raw)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+// urlFastCharClass classifies bytes for the zero-alloc ASCII URL validator:
+// 0 = control/whitespace (reject), 1 = valid host LDH/underscore, 2 = valid tail ASCII,
+// 3 = '/', '?', '#', 4 = ':', 5 = slow fallback ('%', non-ASCII, brackets, '@', etc.).
+var urlFastCharClass = func() [256]uint8 {
+	var t [256]uint8
+	for c := 0x21; c < 0x7f; c++ {
+		t[c] = 2
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = 1
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = 1
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = 1
+	}
+	t['.'] = 1
+	t['-'] = 1
+	t['_'] = 1
+	t['/'] = 3
+	t['?'] = 3
+	t['#'] = 3
+	t[':'] = 4
+	t['%'] = 5
+	for c := 0x80; c < 256; c++ {
+		t[c] = 5
+	}
+	return t
+}()
+
+func fastTrimURL(s string) string {
+	n := len(s)
+	if n > 0 && s[0] > ' ' && s[0] < 0x80 && s[n-1] > ' ' && s[n-1] < 0x80 {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
+// isValidStreamURLAfterScheme validates raw[schemeLen:] using a zero-alloc ASCII
+// fast path for standard host[:port][path][?query][#frag] URLs, falling back to
+// isSupportedStreamURLSlow whenever brackets, userinfo, percent escapes, non-ASCII,
+// or uncommon host punctuation appear.
+func isValidStreamURLAfterScheme(raw string, schemeLen int) bool {
+	rest := raw[schemeLen:]
+	n := len(rest)
+	if n == 0 {
 		return false
 	}
-	return IsSupportedStreamURL(raw)
+	// Scan authority up to '/', '?', or '#'.
+	authEnd := n
+	colonIdx := -1
+	for i := 0; i < n; i++ {
+		cls := urlFastCharClass[rest[i]]
+		if cls == 1 {
+			continue
+		}
+		if cls == 3 {
+			authEnd = i
+			break
+		}
+		if cls == 0 {
+			return false
+		}
+		if cls == 4 {
+			if colonIdx >= 0 {
+				return isSupportedStreamURLSlow(raw)
+			}
+			colonIdx = i
+			continue
+		}
+		return isSupportedStreamURLSlow(raw)
+	}
+	if authEnd == 0 {
+		return false
+	}
+	if colonIdx >= 0 {
+		if colonIdx == 0 || colonIdx+1 == authEnd {
+			return false
+		}
+		port := 0
+		for i := colonIdx + 1; i < authEnd; i++ {
+			c := rest[i]
+			if c < '0' || c > '9' {
+				return false
+			}
+			port = port*10 + int(c-'0')
+			if port > 65535 {
+				return false
+			}
+		}
+		if port == 0 {
+			return false
+		}
+	}
+	// Validate tail (path, query, fragment) for ASCII whitespace/CTLs, percent escapes, or non-ASCII.
+	for i := authEnd; i < n; i++ {
+		cls := urlFastCharClass[rest[i]]
+		if cls == 0 {
+			return false
+		}
+		if cls == 5 {
+			return isSupportedStreamURLSlow(raw)
+		}
+	}
+	return true
+}
+
+// IsSupportedStreamURL validates that s is a well-formed live stream URL with a supported scheme and host.
+func IsSupportedStreamURL(s string) bool {
+	raw := fastTrimURL(s)
+	schemeLen := streamSchemePrefixLen(raw)
+	if schemeLen == 0 {
+		return false
+	}
+	return isValidStreamURLAfterScheme(raw, schemeLen)
+}
+
+// IsValidHTTPURL validates that s is a well-formed http:// or https:// URL with a valid host.
+func IsValidHTTPURL(s string) bool {
+	raw := fastTrimURL(s)
+	var schemeLen int
+	switch {
+	case len(raw) > 8 &&
+		(raw[0]|0x20) == 'h' && (raw[1]|0x20) == 't' && (raw[2]|0x20) == 't' && (raw[3]|0x20) == 'p' && (raw[4]|0x20) == 's' &&
+		raw[5] == ':' && raw[6] == '/' && raw[7] == '/':
+		schemeLen = 8
+	case len(raw) > 7 &&
+		(raw[0]|0x20) == 'h' && (raw[1]|0x20) == 't' && (raw[2]|0x20) == 't' && (raw[3]|0x20) == 'p' &&
+		raw[4] == ':' && raw[5] == '/' && raw[6] == '/':
+		schemeLen = 7
+	default:
+		return false
+	}
+	return isValidStreamURLAfterScheme(raw, schemeLen)
 }
 
 var singleLineTitleReplacer = strings.NewReplacer(

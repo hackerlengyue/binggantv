@@ -19,18 +19,30 @@ const (
 	darwinMaxPathLen = 1024
 )
 
+var darwinPathconfFn = unix.Pathconf
+
 func dirIsCaseInsensitive(dir string) bool {
 	for cur := dir; ; {
-		val, err := unix.Pathconf(cur, darwinPCCaseSensitive)
+		val, err := darwinPathconfFn(cur, darwinPCCaseSensitive)
 		if err == nil {
-			return val == 0
+			switch {
+			case val == 1:
+				return false
+			case val == 0:
+				return true
+			default:
+				// POSIX pathconf returns -1 with errno=0 when _PC_CASE_SENSITIVE
+				// is unsupported/indeterminate on the mount (e.g., SMB, exFAT, FUSE).
+				// Never interpret -1 as case-sensitive; probe the directory safely.
+				return probeDirCaseInsensitive(cur, true)
+			}
 		}
 		if !errors.Is(err, unix.ENOENT) {
-			return false
+			return probeDirCaseInsensitive(cur, true)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return false
+			return probeDirCaseInsensitive(cur, true)
 		}
 		cur = parent
 	}

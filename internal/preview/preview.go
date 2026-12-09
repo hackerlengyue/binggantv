@@ -37,6 +37,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"binggantv/internal/model"
 	"binggantv/internal/netx"
 	"binggantv/internal/source"
 	"binggantv/internal/store/fileops"
@@ -194,38 +195,6 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-func isWindowsDrivePrefix(s string) bool {
-	return len(s) == 2 && isASCIIAlpha(s[0]) && s[1] == ':'
-}
-
-func isWindowsDrivePath(p string) bool {
-	if len(p) < 3 || !isASCIIAlpha(p[0]) || p[1] != ':' {
-		return false
-	}
-	if p[2] != '\\' && p[2] != '/' {
-		return false
-	}
-	// Reject hypothetical single-letter URL schemes such as "a://host".
-	return !strings.HasPrefix(p[1:], "://")
-}
-
-func stripWindowsExtendedPrefix(p string) string {
-	if len(p) >= 8 && (strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`)) &&
-		strings.EqualFold(p[4:7], "UNC") && (p[7] == '\\' || p[7] == '/') {
-		if p[0] == '/' {
-			return "//" + p[8:]
-		}
-		return `\\` + p[8:]
-	}
-	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`) {
-		rest := p[4:]
-		if isWindowsDrivePath(rest) {
-			return rest
-		}
-	}
-	return p
-}
-
 // previewFFmpegProtocol returns the token FFmpeg would treat as the protocol of
 // raw: the prefix before the first colon, excluding Windows drive letters.
 // FFmpeg also recognizes comma-decorated subfile options before the colon.
@@ -307,130 +276,8 @@ func previewFirstControlByte(s string) int {
 	return -1
 }
 
-func parseWindowsExtendedFileURL(rest, goos string) (string, bool) {
-	s := rest
-	if len(s) > len("localhost") && strings.EqualFold(s[:len("localhost")], "localhost") &&
-		(s[len("localhost")] == '/' || s[len("localhost")] == '\\') {
-		s = s[len("localhost"):]
-	}
-	var after string
-	switch {
-	case strings.HasPrefix(s, `/\\?\`):
-		after = s[len(`/\\?\`):]
-	case strings.HasPrefix(s, `\\?\`):
-		after = s[len(`\\?\`):]
-	case strings.HasPrefix(s, `/?/`):
-		after = s[len(`/?/`):]
-	case strings.HasPrefix(s, `?/`):
-		after = s[len(`?/`):]
-	case len(s) >= 5 && strings.EqualFold(s[:5], `/%3F/`):
-		after = s[5:]
-	case len(s) >= 4 && strings.EqualFold(s[:4], `%3F/`):
-		after = s[4:]
-	default:
-		return "", false
-	}
-	if len(after) > 4 && strings.EqualFold(after[:3], "UNC") && (after[3] == '/' || after[3] == '\\') {
-		tail := after[4:]
-		if decoded, err := url.PathUnescape(tail); err == nil {
-			tail = decoded
-		}
-		if tail == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + strings.ReplaceAll(tail, "/", `\`), true
-		}
-		return "//" + strings.ReplaceAll(tail, `\`, "/"), true
-	}
-	if isWindowsDrivePath(after) {
-		decoded := after
-		if d, err := url.PathUnescape(after); err == nil {
-			decoded = d
-		}
-		if goos == "windows" {
-			return strings.ReplaceAll(decoded, "/", `\`), true
-		}
-		return strings.ReplaceAll(decoded, `\`, "/"), true
-	}
-	return "", false
-}
-
-func fileURLToLocalPathForOS(rawURL, goos string) (string, bool) {
-	// Trim only leading whitespace and trailing line breaks so trailing spaces in filenames survive.
-	trimmed := strings.TrimRight(strings.TrimLeft(rawURL, " \t\r\n"), "\r\n")
-	if len(trimmed) < len("file://") || !strings.EqualFold(trimmed[:len("file://")], "file://") {
-		return "", false
-	}
-	rest := trimmed[len("file://"):]
-
-	if extPath, ok := parseWindowsExtendedFileURL(rest, goos); ok {
-		return extPath, true
-	}
-
-	parseTarget := trimmed
-	if isWindowsDrivePath(rest) && strings.Contains(rest, `\`) {
-		parseTarget = "file://" + strings.ReplaceAll(rest, `\`, "/")
-	}
-
-	u, err := url.Parse(parseTarget)
-	if err != nil || !strings.EqualFold(u.Scheme, "file") {
-		return "", false
-	}
-
-	p := u.Path
-	if isWindowsDrivePrefix(u.Host) {
-		if p == "" {
-			return "", false
-		}
-		drivePath := u.Host + p
-		if goos == "windows" {
-			return strings.ReplaceAll(drivePath, "/", `\`), true
-		}
-		return drivePath, true
-	}
-	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-		if p == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + u.Host + strings.ReplaceAll(p, "/", `\`), true
-		}
-		return "//" + u.Host + p, true
-	}
-	if p == "" {
-		return "", false
-	}
-	if len(p) > 1 && p[0] == '/' && (strings.HasPrefix(p[1:], `\\?\`) || strings.HasPrefix(p[1:], `//?/`)) {
-		stripped := stripWindowsExtendedPrefix(p[1:])
-		if goos == "windows" {
-			return strings.ReplaceAll(stripped, "/", `\`), true
-		}
-		return strings.ReplaceAll(stripped, `\`, "/"), true
-	}
-	if len(p) >= 4 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
-		if goos == "windows" {
-			return strings.ReplaceAll(p[1:], "/", `\`), true
-		}
-	}
-	if goos == "windows" {
-		return strings.ReplaceAll(p, "/", `\`), true
-	}
-	return p, true
-}
-
-func normalizeMediaInputForOS(raw, goos string) string {
-	if strings.TrimSpace(raw) == "" {
-		return raw
-	}
-	if localPath, ok := fileURLToLocalPathForOS(raw, goos); ok {
-		return localPath
-	}
-	return stripWindowsExtendedPrefix(raw)
-}
-
 func normalizeMediaInput(raw string) string {
-	return normalizeMediaInputForOS(raw, runtime.GOOS)
+	return model.NormalizeMediaInputForOS(raw, runtime.GOOS)
 }
 
 const (
@@ -844,7 +691,7 @@ func previewNormalizedMediaInput(target string) (string, error) {
 }
 
 func previewLocalFileURLPath(raw string) (string, error) {
-	path, ok := fileURLToLocalPathForOS(raw, runtime.GOOS)
+	path, ok := model.FileURLToLocalPathForOS(raw, runtime.GOOS)
 	if !ok {
 		return "", errors.New("file: 媒体地址无法解析为本地路径")
 	}
@@ -977,32 +824,23 @@ func previewUserAgent(headers map[string]string, fallback string) (ua string, ok
 	return source.DefaultUserAgent(), true
 }
 
-// previewSanitizedProxyHeaders returns the header map the loopback preview
-// proxy replays upstream. It applies the same normalization as the direct
-// FFmpeg argv path (writePreviewHeaderBlock): names and values are trimmed to
-// strict HTTP OWS, an invalid entry is dropped, hop-by-hop and framing
-// fields are removed, and every field a Connection header nominates for this
-// hop (RFC 9110 §7.6.1) is removed with it. Duplicate spellings resolve
-// case-insensitively in sorted key order exactly like the sorted Set calls
-// source.ApplyHeaders makes on the proxied request: the last usable value
-// wins, and a later valid-but-empty spelling clears the field as ApplyHeaders
-// would, so the sanitizer never routes a cleared credential upstream. A
-// malformed spelling is skipped instead, so it cannot shadow or erase an
-// earlier usable value. User-Agent is never kept here: it is resolved once by
-// previewUserAgent and attached by previewProxyOptions.
-func previewSanitizedProxyHeaders(headers map[string]string) map[string]string {
+// resolvePreviewHeaderMap normalizes headers in sorted key order with last-usable
+// winner precedence per lowercased name, dropping forbidden and Connection-nominated
+// hop-by-hop fields. When splitReferer is true, Referer is extracted into
+// (referer, hasReferer) instead of out and empty non-User-Agent values are retained
+// so downstream canonicalization observes explicit clears; when false (proxy replay),
+// User-Agent is omitted and empty values clear earlier winners except Accept.
+func resolvePreviewHeaderMap(headers map[string]string, splitReferer bool) (referer string, hasReferer bool, out map[string]string, suppressReferer, suppressUserAgent bool) {
 	if len(headers) == 0 {
-		return nil
+		return "", false, nil, false, false
 	}
 	nominated := previewConnectionNominatedHeaders(headers)
+	_, suppressReferer = nominated["referer"]
+	_, suppressUserAgent = nominated["user-agent"]
 	type winner struct {
 		name  string
 		value string
 	}
-	// One winner per lowercased field name: later usable spellings overwrite
-	// earlier ones (last-usable precedence), and only the last usable
-	// spelling's value survives. The original spelling is kept so the map
-	// stays human-readable; ApplyHeaders canonicalizes it anyway.
 	winners := make(map[string]winner, len(headers))
 	for _, key := range slices.Sorted(maps.Keys(headers)) {
 		name, ok := sanitizePreviewHeaderName(key)
@@ -1010,46 +848,54 @@ func previewSanitizedProxyHeaders(headers map[string]string) map[string]string {
 			continue
 		}
 		lk := strings.ToLower(name)
+		if _, forbidden := previewForbiddenHeaders[lk]; forbidden {
+			continue
+		}
 		if _, hopByHop := nominated[lk]; hopByHop {
 			continue
 		}
-		if lk == "user-agent" {
-			continue
-		}
-		if _, forbidden := previewForbiddenHeaders[lk]; forbidden {
+		if !splitReferer && lk == "user-agent" {
 			continue
 		}
 		value, ok := sanitizePreviewHeaderValue(headers[key])
 		if !ok {
-			// A malformed value must not erase the last usable value of the
-			// same field: a later invalid duplicate is simply skipped.
 			continue
 		}
-		if value == "" {
-			if lk == "accept" {
-				// ApplyHeaders initializes Accept to "*/*" and only replaces it
-				// when the map explicitly carries an Accept key. Preserve an
-				// explicitly empty Accept winner instead of deleting it so the
-				// proxy does not silently restore "*/*".
-				winners[lk] = winner{name: name, value: ""}
+		if splitReferer {
+			if lk == "referer" {
+				if suppressReferer {
+					continue
+				}
+				referer = value
+				hasReferer = true
 				continue
 			}
-			// ApplyHeaders applies the map in sorted key order, so a later
-			// spelling with a valid-but-empty value clears the field. Dropping
-			// the duplicate instead would restore the earlier credential on
-			// the proxied request.
+			if lk == "user-agent" && value == "" {
+				continue
+			}
+			winners[lk] = winner{name: name, value: value}
+			continue
+		}
+		if value == "" && lk != "accept" {
 			delete(winners, lk)
 			continue
 		}
 		winners[lk] = winner{name: name, value: value}
 	}
 	if len(winners) == 0 {
-		return nil
+		return referer, hasReferer, nil, suppressReferer, suppressUserAgent
 	}
-	out := make(map[string]string, len(winners))
+	out = make(map[string]string, len(winners))
 	for _, w := range winners {
 		out[w.name] = w.value
 	}
+	return referer, hasReferer, out, suppressReferer, suppressUserAgent
+}
+
+// previewSanitizedProxyHeaders returns the header map the loopback preview
+// proxy replays upstream, matching writePreviewHeaderBlock normalization.
+func previewSanitizedProxyHeaders(headers map[string]string) map[string]string {
+	_, _, out, _, _ := resolvePreviewHeaderMap(headers, false)
 	return out
 }
 
@@ -1184,6 +1030,120 @@ type thumbJob struct {
 	onDone     func(ThumbnailResult)
 }
 
+type keyOrderNode struct {
+	key  string
+	prev *keyOrderNode
+	next *keyOrderNode
+}
+
+// keyOrderList maintains insertion/access order for bounded maps in O(1) time
+// with single-node recycling so steady-state eviction+insert performs zero heap
+// allocations. Caller must hold Manager.mu.
+type keyOrderList struct {
+	nodes map[string]*keyOrderNode
+	head  *keyOrderNode // oldest
+	tail  *keyOrderNode // newest
+	free  *keyOrderNode // single recycled node to avoid alloc on pop+touch
+}
+
+func (l *keyOrderList) touch(key string) {
+	if l.nodes == nil {
+		l.nodes = make(map[string]*keyOrderNode)
+	}
+	if n := l.nodes[key]; n != nil {
+		if l.tail == n {
+			return
+		}
+		l.unlink(n)
+		l.appendTail(n)
+		return
+	}
+	var n *keyOrderNode
+	if l.free != nil {
+		n = l.free
+		l.free = nil
+		n.key = key
+	} else {
+		n = &keyOrderNode{key: key}
+	}
+	l.nodes[key] = n
+	l.appendTail(n)
+}
+
+func (l *keyOrderList) remove(key string) {
+	n := l.nodes[key]
+	if n == nil {
+		return
+	}
+	delete(l.nodes, key)
+	l.unlink(n)
+	n.key = ""
+	if l.free == nil {
+		l.free = n
+	}
+}
+
+func (l *keyOrderList) popOldest() (string, bool) {
+	n := l.head
+	if n == nil {
+		return "", false
+	}
+	key := n.key
+	delete(l.nodes, key)
+	l.unlink(n)
+	n.key = ""
+	if l.free == nil {
+		l.free = n
+	}
+	return key, true
+}
+
+func (l *keyOrderList) clear() {
+	clear(l.nodes)
+	l.head, l.tail, l.free = nil, nil, nil
+}
+
+func (l *keyOrderList) appendTail(n *keyOrderNode) {
+	n.prev = l.tail
+	n.next = nil
+	if l.tail == nil {
+		l.head = n
+	} else {
+		l.tail.next = n
+	}
+	l.tail = n
+}
+
+func (l *keyOrderList) unlink(n *keyOrderNode) {
+	if n.prev == nil {
+		l.head = n.next
+	} else {
+		n.prev.next = n.next
+	}
+	if n.next == nil {
+		l.tail = n.prev
+	} else {
+		n.next.prev = n.prev
+	}
+	n.prev, n.next = nil, nil
+}
+
+type latencyNode struct {
+	key   string
+	entry LatencyEntry
+	prev  *latencyNode
+	next  *latencyNode
+}
+
+type staleNode struct {
+	key       string
+	diskName  string
+	hasDisk   bool
+	protected bool
+	prev      *staleNode
+	next      *staleNode
+}
+
 // Manager manages bounded concurrent FFmpeg thumbnail grabs, disk/memory caching, and latency probes.
 type Manager struct {
 	cacheDir   string
@@ -1211,9 +1171,16 @@ type Manager struct {
 	thumbRecoveryEpoch uint64
 	thumbInvalidVer    map[string]uint64 // keyed by channel key; bumped only by explicit invalidation
 	thumbInvalidEpoch  uint64
-	capturedAt         map[string]time.Time
-	stale              map[string]struct{}
-	resolutions        map[string]string
+	capturedAt            map[string]time.Time
+	stale                 map[string]*staleNode
+	staleEvictHead        *staleNode
+	staleEvictTail        *staleNode
+	staleProtHead         *staleNode
+	staleProtTail         *staleNode
+	staleFree             *staleNode
+	staleProtectEpoch     uint64
+	staleProtCheckedEpoch uint64
+	resolutions           map[string]string
 	// streamMeta caches the raw capture metadata (dimensions and frame rate)
 	// behind the resolution label, so channel cards can show the APTV FPS badge
 	// (25fps/50fps/60fps) without another FFmpeg process (APTV Ch. 7.5/12.3).
@@ -1224,7 +1191,11 @@ type Manager struct {
 	metaProbed     map[string]struct{}
 	inFlight       map[string]*thumbJob
 	failedAt       map[string]time.Time
-	latencies      map[string]LatencyEntry
+	failedOrder    keyOrderList
+	latencies      map[string]*latencyNode
+	latHead        *latencyNode
+	latTail        *latencyNode
+	latFree        *latencyNode
 	latInFlight    map[string]*latencyProbeJob
 	latPending     []*latencyProbeJob
 	latDispatching bool
@@ -1487,13 +1458,13 @@ func newManagerWithHooks(
 		thumbVer:                  make(map[string]uint64),
 		thumbInvalidVer:           make(map[string]uint64),
 		capturedAt:                make(map[string]time.Time),
-		stale:                     make(map[string]struct{}),
+		stale:                     make(map[string]*staleNode),
 		resolutions:               make(map[string]string),
 		streamMeta:                make(map[string]StreamMeta),
 		metaProbed:                make(map[string]struct{}),
 		inFlight:                  make(map[string]*thumbJob),
 		failedAt:                  make(map[string]time.Time),
-		latencies:                 make(map[string]LatencyEntry),
+		latencies:                 make(map[string]*latencyNode),
 		latInFlight:               make(map[string]*latencyProbeJob),
 		activeRun:                 make(map[*thumbJob]context.CancelFunc),
 		runCtx:                    runCtx,
@@ -1631,31 +1602,56 @@ func (m *Manager) ensureReadOnlyStartupRecoveryLocked() bool {
 	return ok
 }
 
+func (m *Manager) readRecoveryDir(cacheDir string) ([]os.DirEntry, error) {
+	if m.testRecoveryReadDir != nil {
+		return m.testRecoveryReadDir(cacheDir)
+	}
+	return os.ReadDir(cacheDir)
+}
+
+func (m *Manager) applyRecoveryTombstones(cacheDir string, blocked []string, bumpEpoch bool) {
+	if !bumpEpoch && len(blocked) == 0 {
+		return
+	}
+	stamps := make(map[string]thumbFileStamp, len(blocked))
+	for _, name := range blocked {
+		if stamp, ok := thumbStampForPath(filepath.Join(cacheDir, name)); ok {
+			stamps[name] = stamp
+		}
+	}
+	m.mu.Lock()
+	m.thumbRecoveryEpoch++
+	if len(blocked) > 0 && m.diskRejected == nil {
+		m.diskRejected = make(map[string]struct{}, len(blocked))
+	}
+	for _, name := range blocked {
+		m.diskRejected[name] = struct{}{}
+		if stamp, ok := stamps[name]; ok {
+			if m.diskRejectedIdent == nil {
+				m.diskRejectedIdent = make(map[string]thumbFileStamp, len(blocked))
+			}
+			m.diskRejectedIdent[name] = stamp
+		}
+		m.deleteDiskKeyLocked(name)
+	}
+	m.mu.Unlock()
+}
+
 // scanThumbTransactions is the unlocked read-only startup fallback: it inspects
 // transaction markers and tombstones the live names they guard, without
-// deleting, restoring, or rewriting anything. A cache that cannot host the lock
-// file has no cooperating writer to race, so reading it without the lock cannot
-// observe an in-flight publication; markers stay on disk for a later writable
-// start to resolve. It returns whether cacheDir could be inspected.
+// deleting, restoring, or rewriting anything.
 // Caller must hold m.diskMu (write).
 func (m *Manager) scanThumbTransactions() bool {
 	cacheDir := m.cacheDir
 	if cacheDir == "" {
 		return true
 	}
-	var (
-		entries []os.DirEntry
-		err     error
-	)
-	if m.testRecoveryReadDir != nil {
-		entries, err = m.testRecoveryReadDir(cacheDir)
-	} else {
-		entries, err = os.ReadDir(cacheDir)
-	}
+	entries, err := m.readRecoveryDir(cacheDir)
 	if err != nil {
 		return os.IsNotExist(err)
 	}
-	blocked := make(map[string]struct{})
+	seen := make(map[string]struct{})
+	var blocked []string
 	for _, e := range entries {
 		name := e.Name()
 		live, ok := thumbTxnLiveName(name, thumbPendingPrefix)
@@ -1682,35 +1678,13 @@ func (m *Manager) scanThumbTransactions() bool {
 			return false
 		}
 		if liveInfo.Mode().IsRegular() {
-			blocked[live] = struct{}{}
-		}
-	}
-	if len(blocked) == 0 {
-		return true
-	}
-	stamps := make(map[string]thumbFileStamp, len(blocked))
-	for name := range blocked {
-		if stamp, ok := thumbStampForPath(filepath.Join(cacheDir, name)); ok {
-			stamps[name] = stamp
-		}
-	}
-	m.mu.Lock()
-	// Reads that already snapshotted the pre-recovery state are stale.
-	m.thumbRecoveryEpoch++
-	if m.diskRejected == nil {
-		m.diskRejected = make(map[string]struct{}, len(blocked))
-	}
-	for name := range blocked {
-		m.diskRejected[name] = struct{}{}
-		if stamp, ok := stamps[name]; ok {
-			if m.diskRejectedIdent == nil {
-				m.diskRejectedIdent = make(map[string]thumbFileStamp, len(blocked))
+			if _, dup := seen[live]; !dup {
+				seen[live] = struct{}{}
+				blocked = append(blocked, live)
 			}
-			m.diskRejectedIdent[name] = stamp
 		}
-		delete(m.diskKeys, name)
 	}
-	m.mu.Unlock()
+	m.applyRecoveryTombstones(cacheDir, blocked, false)
 	return true
 }
 
@@ -1888,6 +1862,7 @@ func (m *Manager) installDiskIndexModeLocked(merge, allowEvict bool) bool {
 			delete(names, name)
 		}
 		m.diskKeys = names
+		m.staleProtectEpoch++
 		m.diskOrder = order
 		m.diskEntries, m.diskBytes, m.diskSinceReconcile = entries, totalBytes, 0
 		evicted := false
@@ -2096,16 +2071,6 @@ type StreamMeta struct {
 	FPS    float64
 }
 
-// GetFPS returns the cached frame rate for key, or 0 when none is known.
-func (m *Manager) GetFPS(key string) float64 {
-	if key == "" {
-		return 0
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.streamMeta[key].FPS
-}
-
 // GetStreamMeta returns the cached capture metadata for key.
 func (m *Manager) GetStreamMeta(key string) (StreamMeta, bool) {
 	if key == "" {
@@ -2118,31 +2083,6 @@ func (m *Manager) GetStreamMeta(key string) (StreamMeta, bool) {
 		return StreamMeta{}, false
 	}
 	return meta, true
-}
-
-// SetFPS records a frame rate for key when it is a sane positive value,
-// preserving any cached dimensions.
-func (m *Manager) SetFPS(key string, fps float64) {
-	if key == "" {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	meta := m.streamMeta[key]
-	meta.FPS = sanitizeFrameRate(fps)
-	m.storeStreamMetaLocked(key, meta)
-}
-
-// SetStreamMeta records raw dimensions and a frame rate for key, merging with
-// whatever is already cached and refreshing the formatted resolution label.
-func (m *Manager) SetStreamMeta(key string, width, height int, fps float64) {
-	if key == "" {
-		return
-	}
-	meta := StreamMeta{Width: width, Height: height, FPS: sanitizeFrameRate(fps)}
-	m.mu.Lock()
-	m.storeStreamMetaLocked(key, meta)
-	m.mu.Unlock()
 }
 
 // sanitizeFrameRate drops non-finite and out-of-range rates (FFmpeg prints 0.00
@@ -2251,7 +2191,7 @@ func (m *Manager) Configure(concurrency int, timeout time.Duration) {
 	if concurrency == 0 {
 		m.concurrency = 0
 		m.gen++
-		m.clearPendingLocked()
+		latCancels := m.clearPendingLocked()
 		staleWarmups := m.invalidateStaleWarmupsLocked()
 		oldCancel := m.runCancel
 		m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -2259,6 +2199,7 @@ func (m *Manager) Configure(concurrency int, timeout time.Duration) {
 		for _, fn := range m.activeRun {
 			cancels = append(cancels, fn)
 		}
+		slotWake := m.takeLatencySlotWakeLocked()
 		m.mu.Unlock()
 		for _, cb := range staleWarmups {
 			cb(nil, false, thumbDiskSnapshot{})
@@ -2268,6 +2209,12 @@ func (m *Manager) Configure(concurrency int, timeout time.Duration) {
 		}
 		for _, fn := range cancels {
 			fn()
+		}
+		for _, fn := range latCancels {
+			fn()
+		}
+		if slotWake != nil {
+			slotWake()
 		}
 		return
 	}
@@ -2294,6 +2241,118 @@ func (m *Manager) GetMemoryThumbnail(key string) (image.Image, bool) {
 	return ct.img, true
 }
 
+// FilterStateSnapshot captures per-channel latency, resolution/stream metadata,
+// in-memory thumbnail presence, and probe busy/cooldown state under a single
+// Manager.mu acquisition so callers rebuilding large channel lists avoid O(N)
+// per-field lock acquisitions.
+type FilterStateSnapshot struct {
+	Latency        LatencyEntry
+	StreamMeta     StreamMeta
+	Resolution     string
+	HasLatency     bool
+	HasStreamMeta  bool
+	HasMemoryThumb bool
+	NeedsMetaProbe bool
+	ThumbBusy      bool
+	LatencyBusy    bool
+}
+
+// SnapshotFilterStates captures filter-relevant state for all keys under one
+// Manager.mu acquisition.
+func (m *Manager) SnapshotFilterStates(keys []string, now time.Time) []FilterStateSnapshot {
+	if len(keys) == 0 {
+		return nil
+	}
+	return m.SnapshotFilterStatesInto(make([]FilterStateSnapshot, len(keys)), keys, now)
+}
+
+// SnapshotFilterStatesInto fills dst (growing it if needed) with filter states
+// for all keys under one Manager.mu acquisition.
+func (m *Manager) SnapshotFilterStatesInto(dst []FilterStateSnapshot, keys []string, now time.Time) []FilterStateSnapshot {
+	n := len(keys)
+	if cap(dst) < n {
+		dst = make([]FilterStateSnapshot, n)
+	} else {
+		dst = dst[:n]
+		clear(dst)
+	}
+	if m == nil || n == 0 {
+		return dst
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	m.mu.Lock()
+	hasLat := len(m.latencies) > 0
+	hasMeta := len(m.streamMeta) > 0
+	hasRes := len(m.resolutions) > 0
+	hasThumbs := len(m.thumbs) > 0
+	hasInFlight := len(m.inFlight) > 0
+	hasFailed := len(m.failedAt) > 0
+	hasLatInFlight := len(m.latInFlight) > 0
+	expiredAny := false
+
+	for i, key := range keys {
+		if key == "" {
+			continue
+		}
+		s := &dst[i]
+		if hasLat {
+			if node := m.latencies[key]; node != nil {
+				if now.Before(node.entry.ExpiresAt()) {
+					s.Latency = node.entry
+					s.HasLatency = true
+					s.LatencyBusy = true
+				} else {
+					m.deleteLatencyNodeLocked(node)
+					expiredAny = true
+				}
+			}
+		}
+		if !s.LatencyBusy && hasLatInFlight {
+			if job := m.latInFlight[key]; job != nil && job.hasLiveWaiterLocked() {
+				s.LatencyBusy = true
+			}
+		}
+		if hasMeta {
+			if meta, ok := m.streamMeta[key]; ok && (meta.Width > 0 || meta.Height > 0 || meta.FPS > 0) {
+				s.StreamMeta = meta
+				s.HasStreamMeta = true
+			}
+		}
+		if hasRes {
+			if label, ok := m.resolutions[key]; ok && label != "" {
+				s.Resolution = label
+			}
+		}
+		if hasThumbs {
+			if ct, ok := m.thumbs[key]; ok {
+				s.HasMemoryThumb = true
+				if ct.fromDisk && s.StreamMeta.Height <= 0 && strings.TrimSpace(s.Resolution) == "" {
+					if _, probed := m.metaProbed[key]; !probed {
+						s.NeedsMetaProbe = true
+					}
+				}
+			}
+		}
+		if hasInFlight {
+			if _, busy := m.inFlight[key]; busy {
+				s.ThumbBusy = true
+			}
+		}
+		if !s.ThumbBusy && hasFailed {
+			if failedAt, cooling := m.failedAt[key]; cooling && now.Sub(failedAt) < thumbnailFailCooldown {
+				s.ThumbBusy = true
+			}
+		}
+	}
+	if expiredAny {
+		m.probeRev.Add(1)
+	}
+	m.mu.Unlock()
+	return dst
+}
+
 // IsPendingOrCooling reports whether work for key is already under way or
 // recently failed, letting render passes skip re-resolving headers and proxy
 // settings every frame. thumbBusy means a thumbnail capture is queued or
@@ -2311,7 +2370,7 @@ func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) 
 	} else if failedAt, cooling := m.failedAt[key]; cooling && time.Since(failedAt) < thumbnailFailCooldown {
 		thumbBusy = true
 	}
-	if job := m.latInFlight[key]; job != nil && job.parentCtx.Err() == nil {
+	if job := m.latInFlight[key]; job != nil && job.hasLiveWaiterLocked() {
 		latBusy = true
 	} else if _, cached := m.getLatencyLocked(key); cached {
 		latBusy = true
@@ -2355,7 +2414,7 @@ func (m *Manager) LatencyPending(key string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	job := m.latInFlight[key]
-	return job != nil && job.parentCtx.Err() == nil
+	return job != nil && job.hasLiveWaiterLocked()
 }
 
 // GetThumbnail returns an already-cached decoded image from memory or disk.
@@ -2690,12 +2749,19 @@ func (m *Manager) PrepareThumbnailInvalidation(keys []string) func() {
 	// directory scan must never happen while the render-path lock is held.
 	m.refreshDiskKeys()
 	// Prehash outside m.mu so a playlist refresh cannot stall lookups behind
-	// thousands of hashes while the render-path lock is held.
-	diskNames := make([]string, len(keys))
+	// thousands of hashes while the render-path lock is held. Short-circuit
+	// when the disk-cache mirror is empty to skip 20k SHA-256 hashes altogether.
+	var diskNames []string
 	if m.cacheDir != "" {
-		for i, key := range keys {
-			if key != "" {
-				diskNames[i] = thumbDiskName(key)
+		m.mu.Lock()
+		hasDiskKeys := len(m.diskKeys) > 0
+		m.mu.Unlock()
+		if hasDiskKeys {
+			diskNames = make([]string, len(keys))
+			for i, key := range keys {
+				if key != "" {
+					diskNames[i] = thumbDiskName(key)
+				}
 			}
 		}
 	}
@@ -2717,19 +2783,39 @@ func (m *Manager) invalidateThumbnails(keys, diskNames []string) {
 		clear(m.thumbVer)
 		m.thumbVerEpoch++
 		m.rebuildStaleForBatchLocked(keys, diskNames)
+	} else if m.cacheDir != "" && len(diskNames) == 0 && len(m.diskKeys) == 0 {
+		// Disk mirror was empty (no precomputed diskNames): advance the disk
+		// version epoch once so any concurrent disk read snapshot is invalidated
+		// without hashing every key under m.mu.
+		clear(m.thumbVer)
+		m.thumbVerEpoch++
 	}
+	hasPrehashed := len(diskNames) == len(keys)
+	hasDiskKeys := len(m.diskKeys) > 0
 	for i, key := range keys {
 		if key == "" {
 			continue
 		}
 		if !oversized {
-			m.markStaleLocked(key)
+			var dn string
+			hasDN := false
+			if hasPrehashed {
+				dn = diskNames[i]
+				hasDN = dn != ""
+			} else if hasDiskKeys {
+				dn = thumbDiskName(key)
+				hasDN = true
+			}
+			m.markStaleWithDiskNameLocked(key, dn, hasDN)
 			m.bumpThumbInvalidVerLocked(key)
-			if m.cacheDir != "" {
-				m.bumpThumbVerLocked(diskNames[i])
+			if m.cacheDir != "" && hasDN {
+				m.bumpThumbVerLocked(dn)
 			}
 		}
-		delete(m.failedAt, key)
+		if _, ok := m.failedAt[key]; ok {
+			delete(m.failedAt, key)
+			m.failedOrder.remove(key)
+		}
 		delete(m.metaProbed, key)
 		if job := m.inFlight[key]; job != nil {
 			delete(m.inFlight, key)
@@ -2742,44 +2828,61 @@ func (m *Manager) invalidateThumbnails(keys, diskNames []string) {
 }
 
 // rebuildStaleForBatchLocked replaces the stale-mark set for an invalidation
-// batch larger than the stale-map bound. Calling markStaleLocked per key would
-// scan a full map for every insert, turning a whole-playlist invalidation into
-// O(n²) work under m.mu; rebuilding once is linear. Every mark that still
-// matters survives: a thumbnail resident in memory (currently displayed) or
-// present in the mirrored disk cache (reloadable). Marks for keys that are
-// neither are dropped, exactly as the bounded eviction would have dropped them.
-// diskNames holds pre-hashed names computed outside m.mu.
+// batch larger than the stale-map bound. Every mark that still matters survives
+// (resident in memory or present in the mirrored disk cache) using precomputed
+// diskName values so ZERO SHA-256 hashes execute under m.mu.
 func (m *Manager) rebuildStaleForBatchLocked(keys, diskNames []string) {
-	keep := func(key, diskName string) bool {
-		if _, inMem := m.thumbs[key]; inMem {
-			return true
+	hasDiskKeys := len(m.diskKeys) > 0
+	hasPrehashed := len(diskNames) == len(keys)
+	oldStale := m.stale
+	m.stale = make(map[string]*staleNode, min(len(oldStale)+len(keys), maxStaleEntries+len(m.thumbs)+len(m.diskKeys)))
+	m.staleEvictHead, m.staleEvictTail = nil, nil
+	m.staleProtHead, m.staleProtTail = nil, nil
+	m.staleFree = nil
+
+	for key, node := range oldStale {
+		if node == nil {
+			continue
 		}
-		if diskName == "" {
-			return false
+		dn := node.diskName
+		hasDN := node.hasDisk
+		if !hasDN && hasDiskKeys {
+			dn = thumbDiskName(key)
+			hasDN = true
 		}
-		_, onDisk := m.diskKeys[diskName]
-		return onDisk
-	}
-	next := make(map[string]struct{}, maxStaleEntries)
-	for key := range m.stale {
-		if keep(key, thumbDiskName(key)) {
-			next[key] = struct{}{}
+		if m.staleIsProtectedLocked(key, dn, hasDN) {
+			node.diskName = dn
+			node.hasDisk = hasDN
+			node.prev, node.next = nil, nil
+			m.staleLinkLocked(node, true)
+			m.stale[key] = node
 		}
 	}
 	for i, key := range keys {
 		if key == "" {
 			continue
 		}
-		if _, marked := next[key]; marked {
+		if _, marked := m.stale[key]; marked {
 			continue
 		}
-		// Protected keys are bounded by the memory and disk caches; other batch
-		// keys only fill the remaining bounded capacity.
-		if keep(key, diskNames[i]) || len(next) < maxStaleEntries {
-			next[key] = struct{}{}
+		var dn string
+		hasDN := false
+		if hasPrehashed {
+			dn = diskNames[i]
+			hasDN = dn != ""
+		} else if hasDiskKeys {
+			dn = thumbDiskName(key)
+			hasDN = true
 		}
+		protected := m.staleIsProtectedLocked(key, dn, hasDN)
+		if !protected && len(m.stale) >= maxStaleEntries {
+			continue
+		}
+		node := &staleNode{key: key, diskName: dn, hasDisk: hasDN}
+		m.staleLinkLocked(node, protected)
+		m.stale[key] = node
 	}
-	m.stale = next
+	m.staleProtCheckedEpoch = m.staleProtectEpoch
 }
 
 // InvalidateLatencies removes cached latency results for keys so subsequent
@@ -2789,28 +2892,37 @@ func (m *Manager) InvalidateLatencies(keys []string) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	invalidated := false
+	var cancels []context.CancelFunc
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
-		if _, exists := m.latencies[key]; exists {
-			delete(m.latencies, key)
+		if node := m.latencies[key]; node != nil {
+			m.deleteLatencyNodeLocked(node)
 			invalidated = true
 		}
 		if job := m.latInFlight[key]; job != nil {
 			delete(m.latInFlight, key)
+			job.stopWaitersLocked()
 			invalidated = true
-			if job.cancel != nil {
-				job.cancel()
+			if job.probeCancel != nil {
+				cancels = append(cancels, job.probeCancel)
 			}
 		}
 	}
 	if invalidated {
 		m.probeRev.Add(1)
 	}
-	m.prunePendingLatencyLocked()
+	cancels = append(cancels, m.prunePendingLatencyLocked()...)
+	slotWake := m.takeLatencySlotWakeLocked()
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if slotWake != nil {
+		slotWake()
+	}
 }
 
 // refreshDiskKeys rebuilds the in-memory mirror of the on-disk thumbnail cache
@@ -2994,15 +3106,7 @@ func (m *Manager) recoverThumbTransactions() bool {
 	if cacheDir == "" {
 		return true
 	}
-	var (
-		entries []os.DirEntry
-		err     error
-	)
-	if m.testRecoveryReadDir != nil {
-		entries, err = m.testRecoveryReadDir(cacheDir)
-	} else {
-		entries, err = os.ReadDir(cacheDir)
-	}
+	entries, err := m.readRecoveryDir(cacheDir)
 	if err != nil {
 		return os.IsNotExist(err)
 	}
@@ -3058,35 +3162,7 @@ func (m *Manager) recoverThumbTransactions() bool {
 			blocked = append(blocked, t.live)
 		}
 	}
-	if changed || len(blocked) > 0 {
-		// Capture the identity of any frame still stuck at a live name before
-		// taking m.mu, so eviction can tell it apart from a later replacement
-		// another manager commits.
-		stamps := make(map[string]thumbFileStamp, len(blocked))
-		for _, name := range blocked {
-			if stamp, ok := thumbStampForPath(filepath.Join(cacheDir, name)); ok {
-				stamps[name] = stamp
-			}
-		}
-		m.mu.Lock()
-		// Disk reads taken before recovery are stale. Capture requests track
-		// invalidation independently so undoing a transaction cannot drop them.
-		m.thumbRecoveryEpoch++
-		if len(blocked) > 0 && m.diskRejected == nil {
-			m.diskRejected = make(map[string]struct{}, len(blocked))
-		}
-		for _, name := range blocked {
-			m.diskRejected[name] = struct{}{}
-			if stamp, ok := stamps[name]; ok {
-				if m.diskRejectedIdent == nil {
-					m.diskRejectedIdent = make(map[string]thumbFileStamp, len(blocked))
-				}
-				m.diskRejectedIdent[name] = stamp
-			}
-			delete(m.diskKeys, name)
-		}
-		m.mu.Unlock()
-	}
+	m.applyRecoveryTombstones(cacheDir, blocked, changed)
 	if changed {
 		// Recovery restored or removed cache files. Publish that mutation to the
 		// shared generation and lock-file stamp so a manager that already
@@ -3538,7 +3614,7 @@ func (m *Manager) noteDiskCommitLocked(path string, protect bool, maxFiles int, 
 		delete(m.diskEntries, name)
 		if os.IsNotExist(err) {
 			m.mu.Lock()
-			delete(m.diskKeys, name)
+			m.deleteDiskKeyLocked(name)
 			m.bumpThumbVerLocked(name)
 			m.mu.Unlock()
 		}
@@ -3708,7 +3784,7 @@ func (m *Manager) evictDiskCacheToCeilingLocked(keepBase string, maxFiles int, m
 			delete(m.diskEntries, name)
 			markers := thumbMarkersMayExist(path)
 			m.mu.Lock()
-			delete(m.diskKeys, name)
+			m.deleteDiskKeyLocked(name)
 			if !markers {
 				m.clearDiskRejectedLocked(name)
 			}
@@ -3807,7 +3883,7 @@ func (m *Manager) retryRejectedDiskThumbsLocked(keepBase string) bool {
 			delete(m.diskEntries, name)
 		}
 		m.mu.Lock()
-		delete(m.diskKeys, name)
+		m.deleteDiskKeyLocked(name)
 		if retired {
 			m.clearDiskRejectedLocked(name)
 		}
@@ -3940,96 +4016,281 @@ func (m *Manager) bumpThumbVerLocked(name string) {
 	m.thumbVer[name]++
 }
 
-// markStaleLocked bounds the stale invalidation map against unbounded growth
-// under playlist/URL churn. Eviction is purely in-memory: m.mu guards every
-// render-path thumbnail lookup, so scanning cacheDir (os.ReadDir/os.Stat) here
-// would stall the UI behind disk I/O. When the map reaches maxStaleEntries it
-// first drops keys that can be neither displayed nor reloaded — no in-memory
-// thumbnail and no file in the mirrored disk cache — then falls back to one
-// arbitrary key.
-func (m *Manager) markStaleLocked(key string) {
-	if m.stale == nil {
-		m.stale = make(map[string]struct{})
+func (m *Manager) deleteDiskKeyLocked(name string) {
+	if _, ok := m.diskKeys[name]; ok {
+		delete(m.diskKeys, name)
+		m.staleProtectEpoch++
 	}
-	if _, exists := m.stale[key]; !exists && len(m.stale) >= maxStaleEntries {
-		for k := range m.stale {
-			if _, inMem := m.thumbs[k]; inMem {
+}
+
+func (m *Manager) staleIsProtectedLocked(key, diskName string, hasDisk bool) bool {
+	if _, inMem := m.thumbs[key]; inMem {
+		return true
+	}
+	if !hasDisk || diskName == "" || len(m.diskKeys) == 0 {
+		return false
+	}
+	_, onDisk := m.diskKeys[diskName]
+	return onDisk
+}
+
+func (m *Manager) staleLinkLocked(n *staleNode, protected bool) {
+	n.protected = protected
+	n.next = nil
+	if protected {
+		n.prev = m.staleProtTail
+		if m.staleProtTail == nil {
+			m.staleProtHead = n
+		} else {
+			m.staleProtTail.next = n
+		}
+		m.staleProtTail = n
+		return
+	}
+	n.prev = m.staleEvictTail
+	if m.staleEvictTail == nil {
+		m.staleEvictHead = n
+	} else {
+		m.staleEvictTail.next = n
+	}
+	m.staleEvictTail = n
+}
+
+func (m *Manager) staleUnlinkLocked(n *staleNode) {
+	if n.protected {
+		if n.prev == nil {
+			m.staleProtHead = n.next
+		} else {
+			n.prev.next = n.next
+		}
+		if n.next == nil {
+			m.staleProtTail = n.prev
+		} else {
+			n.next.prev = n.prev
+		}
+	} else {
+		if n.prev == nil {
+			m.staleEvictHead = n.next
+		} else {
+			n.prev.next = n.next
+		}
+		if n.next == nil {
+			m.staleEvictTail = n.prev
+		} else {
+			n.next.prev = n.prev
+		}
+	}
+	n.prev, n.next = nil, nil
+}
+
+func (m *Manager) deleteStaleLocked(key string) {
+	n := m.stale[key]
+	if n == nil {
+		return
+	}
+	delete(m.stale, key)
+	m.staleUnlinkLocked(n)
+	n.key, n.diskName, n.hasDisk, n.protected = "", "", false, false
+	if m.staleFree == nil {
+		m.staleFree = n
+	}
+}
+
+func (m *Manager) clearStaleLocked() {
+	clear(m.stale)
+	m.staleEvictHead, m.staleEvictTail = nil, nil
+	m.staleProtHead, m.staleProtTail = nil, nil
+	m.staleFree = nil
+	m.staleProtCheckedEpoch = m.staleProtectEpoch
+}
+
+// markStaleLocked bounds the stale invalidation map against unbounded growth
+// under playlist/URL churn using O(1) FIFO eviction and precomputed diskName
+// hashes stored on each staleNode.
+func (m *Manager) markStaleLocked(key string) {
+	m.markStaleWithDiskNameLocked(key, "", false)
+}
+
+func (m *Manager) markStaleWithDiskNameLocked(key, diskName string, hasDisk bool) {
+	if m.stale == nil {
+		m.stale = make(map[string]*staleNode)
+	}
+	if existing := m.stale[key]; existing != nil {
+		if !existing.hasDisk && hasDisk {
+			existing.diskName = diskName
+			existing.hasDisk = true
+		}
+		return
+	}
+	if !hasDisk && len(m.diskKeys) > 0 {
+		diskName = thumbDiskName(key)
+		hasDisk = true
+	}
+	if len(m.stale) >= maxStaleEntries {
+		// Fast path: pop from unprotected FIFO in O(1) without hashing.
+		for m.staleEvictHead != nil && len(m.stale) >= maxStaleEntries {
+			n := m.staleEvictHead
+			m.staleUnlinkLocked(n)
+			if m.staleIsProtectedLocked(n.key, n.diskName, n.hasDisk) {
+				m.staleLinkLocked(n, true)
 				continue
 			}
-			if _, onDisk := m.diskKeys[thumbDiskName(k)]; onDisk {
-				continue
-			}
-			delete(m.stale, k)
-			if len(m.stale) < maxStaleEntries {
-				break
+			delete(m.stale, n.key)
+			n.key, n.diskName, n.hasDisk, n.protected = "", "", false, false
+			if m.staleFree == nil {
+				m.staleFree = n
 			}
 		}
-		// If every remaining mark is still needed — a thumbnail resident in
-		// memory or reloadable from the disk cache — keep them rather than drop
-		// a displayed thumbnail's invalidation. Both protected sets are bounded
-		// (maxMemoryThumbs and maxDiskCacheFiles), so the map cannot grow
-		// without limit.
+		// Only rescan protected entries when a memory or disk eviction has
+		// happened since the last full protected-set verification. Uses stored
+		// diskName values (zero SHA-256 hashes).
+		if len(m.stale) >= maxStaleEntries && m.staleProtCheckedEpoch != m.staleProtectEpoch {
+			for n := m.staleProtHead; n != nil; {
+				next := n.next
+				if !m.staleIsProtectedLocked(n.key, n.diskName, n.hasDisk) {
+					m.staleUnlinkLocked(n)
+					if len(m.stale) >= maxStaleEntries {
+						delete(m.stale, n.key)
+						n.key, n.diskName, n.hasDisk, n.protected = "", "", false, false
+						if m.staleFree == nil {
+							m.staleFree = n
+						}
+					} else {
+						m.staleLinkLocked(n, false)
+					}
+				}
+				n = next
+			}
+			m.staleProtCheckedEpoch = m.staleProtectEpoch
+		}
 	}
-	m.stale[key] = struct{}{}
+	var node *staleNode
+	if m.staleFree != nil {
+		node = m.staleFree
+		m.staleFree = nil
+		node.key = key
+		node.diskName = diskName
+		node.hasDisk = hasDisk
+	} else {
+		node = &staleNode{key: key, diskName: diskName, hasDisk: hasDisk}
+	}
+	m.staleLinkLocked(node, m.staleIsProtectedLocked(key, diskName, hasDisk))
+	m.stale[key] = node
 }
 
 // recordFailedLocked records a failed capture cooldown while pruning expired
-// entries and capping total size to maxFailedEntries.
+// entries and capping total size to maxFailedEntries in O(1) amortized time.
 func (m *Manager) recordFailedLocked(key string, now time.Time) {
 	if m.failedAt == nil {
 		m.failedAt = make(map[string]time.Time)
 	}
 	if _, exists := m.failedAt[key]; !exists && len(m.failedAt) >= maxFailedEntries {
-		for k, ts := range m.failedAt {
-			if now.Sub(ts) >= thumbnailFailCooldown {
-				delete(m.failedAt, k)
-			}
-		}
-		if len(m.failedAt) >= maxFailedEntries {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, ts := range m.failedAt {
-				if oldestKey == "" || ts.Before(oldestAt) {
-					oldestKey = k
-					oldestAt = ts
-				}
-			}
-			if oldestKey != "" {
+		for m.failedOrder.head != nil {
+			oldestKey := m.failedOrder.head.key
+			ts, ok := m.failedAt[oldestKey]
+			if !ok || now.Sub(ts) >= thumbnailFailCooldown {
+				m.failedOrder.popOldest()
 				delete(m.failedAt, oldestKey)
+				continue
+			}
+			break
+		}
+		for len(m.failedAt) >= maxFailedEntries {
+			if oldestKey, ok := m.failedOrder.popOldest(); ok {
+				delete(m.failedAt, oldestKey)
+				continue
+			}
+			for k := range m.failedAt {
+				delete(m.failedAt, k)
+				break
 			}
 		}
 	}
 	m.failedAt[key] = now
+	m.failedOrder.touch(key)
+}
+
+func (m *Manager) unlinkLatencyNodeLocked(n *latencyNode) {
+	if n.prev == nil {
+		m.latHead = n.next
+	} else {
+		n.prev.next = n.next
+	}
+	if n.next == nil {
+		m.latTail = n.prev
+	} else {
+		n.next.prev = n.prev
+	}
+	n.prev, n.next = nil, nil
+}
+
+func (m *Manager) appendLatencyNodeLocked(n *latencyNode) {
+	n.prev = m.latTail
+	n.next = nil
+	if m.latTail == nil {
+		m.latHead = n
+	} else {
+		m.latTail.next = n
+	}
+	m.latTail = n
+}
+
+func (m *Manager) deleteLatencyNodeLocked(n *latencyNode) {
+	delete(m.latencies, n.key)
+	m.unlinkLatencyNodeLocked(n)
+	n.key = ""
+	n.entry = LatencyEntry{}
+	if m.latFree == nil {
+		m.latFree = n
+	}
+}
+
+func (m *Manager) clearLatenciesLocked() {
+	clear(m.latencies)
+	m.latHead, m.latTail, m.latFree = nil, nil, nil
 }
 
 // storeLatencyLocked records a latency probe while pruning expired entries and
-// capping total size to maxLatencyEntries.
+// capping total size to maxLatencyEntries in O(1) amortized time with single-map
+// intrusive FIFO storage and node recycling.
 func (m *Manager) storeLatencyLocked(key string, entry LatencyEntry) {
 	if m.latencies == nil {
-		m.latencies = make(map[string]LatencyEntry)
+		m.latencies = make(map[string]*latencyNode)
 	}
-	if _, exists := m.latencies[key]; !exists && len(m.latencies) >= maxLatencyEntries {
-		now := time.Now()
-		for k, e := range m.latencies {
-			if now.Sub(e.ProbedAt) > latencyCacheTTL {
-				delete(m.latencies, k)
-			}
+	if existing := m.latencies[key]; existing != nil {
+		existing.entry = entry
+		if m.latTail != existing {
+			m.unlinkLatencyNodeLocked(existing)
+			m.appendLatencyNodeLocked(existing)
 		}
-		if len(m.latencies) >= maxLatencyEntries {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, e := range m.latencies {
-				if oldestKey == "" || e.ProbedAt.Before(oldestAt) {
-					oldestKey = k
-					oldestAt = e.ProbedAt
-				}
-			}
-			if oldestKey != "" {
-				delete(m.latencies, oldestKey)
-			}
+		m.probeRev.Add(1)
+		return
+	}
+	if len(m.latencies) >= maxLatencyEntries {
+		// Evict expired entries from the oldest end of the FIFO first. Use
+		// entry.ProbedAt when set to avoid an extra clock syscall on every insert.
+		now := entry.ProbedAt
+		if now.IsZero() {
+			now = time.Now()
+		}
+		for m.latHead != nil && now.Sub(m.latHead.entry.ProbedAt) > latencyCacheTTL {
+			m.deleteLatencyNodeLocked(m.latHead)
+		}
+		if len(m.latencies) >= maxLatencyEntries && m.latHead != nil {
+			m.deleteLatencyNodeLocked(m.latHead)
 		}
 	}
-	m.latencies[key] = entry
+	var node *latencyNode
+	if m.latFree != nil {
+		node = m.latFree
+		m.latFree = nil
+		node.key = key
+		node.entry = entry
+	} else {
+		node = &latencyNode{key: key, entry: entry}
+	}
+	m.latencies[key] = node
+	m.appendLatencyNodeLocked(node)
 	m.probeRev.Add(1)
 }
 
@@ -4038,18 +4299,6 @@ func (m *Manager) ensureLatencySemLocked() chan struct{} {
 		m.latencySem = make(chan struct{}, maxLatencyConcurrency)
 	}
 	return m.latencySem
-}
-
-// finishDiskThumbLoad publishes a decoded thumbnail read without the cache
-// locks. It runs the test hook before acquiring diskMu so the hook can call
-// back into the manager, then delegates to finishDiskThumbLoadLocked.
-func (m *Manager) finishDiskThumbLoad(key string, img image.Image, path string, captured time.Time, snap thumbDiskSnapshot) (image.Image, bool) {
-	if img != nil && m.testBeforeDiskCommit != nil {
-		m.testBeforeDiskCommit()
-	}
-	m.diskMu.RLock()
-	defer m.diskMu.RUnlock()
-	return m.finishDiskThumbLoadLocked(key, img, path, captured, snap)
 }
 
 // finishDiskThumbLoadLocked publishes a decoded thumbnail or, for a failed
@@ -4094,7 +4343,7 @@ func (m *Manager) finishDiskThumbLoadMetaLocked(key string, img image.Image, met
 		return ct.img, true
 	}
 	if img == nil {
-		delete(m.diskKeys, thumbDiskName(key))
+		m.deleteDiskKeyLocked(thumbDiskName(key))
 		return nil, true // A completed warmup verified the miss.
 	}
 	// A successful disk load proves the file exists, so record it in the mirror
@@ -5004,7 +5253,7 @@ func (m *Manager) tombstoneDiskThumb(dest string) {
 	} else {
 		delete(m.diskRejectedIdent, name)
 	}
-	delete(m.diskKeys, name)
+	m.deleteDiskKeyLocked(name)
 	m.bumpThumbVerLocked(name)
 	maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
 	m.mu.Unlock()
@@ -5074,7 +5323,7 @@ func (m *Manager) forgetDiskThumbLocked(name string) {
 		}
 		delete(m.diskEntries, name)
 	}
-	delete(m.diskKeys, name)
+	m.deleteDiskKeyLocked(name)
 	m.bumpThumbVerLocked(name)
 }
 
@@ -5088,6 +5337,7 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, captured time
 		if ct != nil {
 			m.unlinkThumbLocked(ct)
 			delete(m.thumbs, key)
+			m.staleProtectEpoch++
 		}
 		delete(m.capturedAt, key)
 		return
@@ -5111,9 +5361,12 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, captured time
 	}
 	m.capturedAt[key] = captured
 	if !fromDisk {
-		delete(m.stale, key)
+		m.deleteStaleLocked(key)
 	}
-	delete(m.failedAt, key)
+	if _, ok := m.failedAt[key]; ok {
+		delete(m.failedAt, key)
+		m.failedOrder.remove(key)
+	}
 	// Evict the least recently accessed thumbnails until both the entry-count
 	// bound and the decoded-byte budget hold. Tracking bytes as well as entries
 	// keeps a few large cached images from holding far more memory than the
@@ -5124,6 +5377,7 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, captured time
 		m.memThumbBytes -= thumbEstimateBytes(oldest.img)
 		delete(m.thumbs, oldest.key)
 		delete(m.capturedAt, oldest.key)
+		m.staleProtectEpoch++
 	}
 	if m.memThumbBytes < 0 {
 		m.memThumbBytes = 0
@@ -5162,6 +5416,9 @@ func (m *Manager) unlinkThumbLocked(ct *cachedThumb) {
 }
 
 func (m *Manager) clearMemThumbsLocked() {
+	if len(m.thumbs) > 0 {
+		m.staleProtectEpoch++
+	}
 	clear(m.thumbs)
 	m.oldestThumb, m.newestThumb = nil, nil
 	m.memThumbBytes = 0
@@ -5195,90 +5452,10 @@ func (m *Manager) RequestThumbnail(parentCtx context.Context, req ThumbnailReque
 	m.requestThumbnail(parentCtx, req, !req.Force, onDone)
 }
 
-// splitPreviewRefererHeaders normalizes a refresh request's header map before it
-// becomes a ThumbnailRequest: names are trimmed to strict HTTP OWS and
-// validated, every Referer spelling is removed from the map and resolved with
-// the same precedence previewSanitizedProxyHeaders applies to duplicate
-// fields — sorted key order, so identical maps resolve identically however Go
-// iterates them; a later usable spelling wins; a later valid-but-empty spelling
-// clears the value (a cleared Referer must not be resurrected); and a malformed
-// spelling is skipped so it can neither shadow nor erase an earlier usable one.
-//
-// Every other field is resolved to ONE winner per case-insensitive name in
-// sorted original-key order, with the value validated before it can become the
-// winner. Reducing duplicates here is what keeps trimming a name from changing
-// their precedence: emitting both "\tauthorization" and "Authorization" would
-// let the downstream sorted canonicalization pick the earlier spelling again
-// and resurrect a credential the later empty spelling cleared.
-//
-// Hop-by-hop nominations are collected from EVERY Connection spelling in the
-// original map before any name is normalized or copied, so duplicate spellings
-// that sanitize to the same output key cannot erase each other's nominations.
-// Standard hop-by-hop and framing fields, and every field any Connection header
-// nominates, are then dropped from the output. A nominated Referer is cleared
-// and reported through suppressReferer (and a nominated User-Agent through
-// suppressUserAgent), so the dedicated ThumbnailRequest fields cannot
-// reintroduce a field the nomination removed.
+// splitPreviewRefererHeaders normalizes a refresh request's header map,
+// extracting Referer and Connection-nominated suppressions via resolvePreviewHeaderMap.
 func splitPreviewRefererHeaders(headers map[string]string) (referer string, hasReferer bool, out map[string]string, suppressReferer, suppressUserAgent bool) {
-	if len(headers) == 0 {
-		return "", false, nil, false, false
-	}
-	nominated := previewConnectionNominatedHeaders(headers)
-	_, suppressReferer = nominated["referer"]
-	_, suppressUserAgent = nominated["user-agent"]
-	type winner struct {
-		name  string
-		value string
-	}
-	winners := make(map[string]winner, len(headers))
-	for _, key := range slices.Sorted(maps.Keys(headers)) {
-		name, ok := sanitizePreviewHeaderName(key)
-		if !ok {
-			continue
-		}
-		lk := strings.ToLower(name)
-		if _, forbidden := previewForbiddenHeaders[lk]; forbidden {
-			continue
-		}
-		if _, hopByHop := nominated[lk]; hopByHop {
-			continue
-		}
-		if lk == "referer" {
-			if suppressReferer {
-				// The nomination applies to the whole hop: no spelling of the
-				// field may survive, in the map or in the dedicated option.
-				continue
-			}
-			value, ok := sanitizePreviewHeaderValue(headers[key])
-			if !ok {
-				continue
-			}
-			referer = value
-			hasReferer = true
-			continue
-		}
-		// Validate before selecting the winner so a malformed duplicate cannot
-		// erase an earlier usable value, while a valid-but-empty one can still
-		// clear it. User-Agent matches previewUserAgent's non-empty precedence:
-		// a later empty or whitespace-only spelling is skipped instead of
-		// erasing an earlier usable User-Agent.
-		value, ok := sanitizePreviewHeaderValue(headers[key])
-		if !ok {
-			continue
-		}
-		if lk == "user-agent" && value == "" {
-			continue
-		}
-		winners[lk] = winner{name: name, value: value}
-	}
-	if len(winners) == 0 {
-		return referer, hasReferer, nil, suppressReferer, suppressUserAgent
-	}
-	out = make(map[string]string, len(winners))
-	for _, w := range winners {
-		out[w.name] = w.value
-	}
-	return referer, hasReferer, out, suppressReferer, suppressUserAgent
+	return resolvePreviewHeaderMap(headers, true)
 }
 
 // RequestRefresh schedules a background thumbnail re-capture for key without deleting or clearing
@@ -5422,6 +5599,7 @@ func (m *Manager) enqueueThumbCapture(parentCtx context.Context, req ThumbnailRe
 				return
 			}
 			delete(m.failedAt, req.Key)
+			m.failedOrder.remove(req.Key)
 		}
 	}
 	if running := m.inFlight[req.Key]; running != nil {
@@ -5894,12 +6072,30 @@ func (m *Manager) jobSupersededLocked(job *thumbJob) bool {
 
 // All callers advance the generation first. Detach its workers so they no
 // longer block fresh requests, even while their subprocesses are exiting.
-func (m *Manager) clearPendingLocked() {
+func (m *Manager) clearPendingLocked() []context.CancelFunc {
 	clear(m.inFlight)
+	var latCancels []context.CancelFunc
+	for _, job := range m.latInFlight {
+		if job != nil {
+			job.stopWaitersLocked()
+			if job.probeCancel != nil {
+				latCancels = append(latCancels, job.probeCancel)
+			}
+		}
+	}
+	for _, job := range m.latPending {
+		if job != nil {
+			job.stopWaitersLocked()
+			if job.probeCancel != nil {
+				latCancels = append(latCancels, job.probeCancel)
+			}
+		}
+	}
 	clear(m.latInFlight)
 	m.latPending = nil
 	clear(m.pending)
 	m.pending = m.pending[:0]
+	return latCancels
 }
 
 // scheduleLocked launches queued jobs while a concurrency slot is free. Every
@@ -6002,7 +6198,10 @@ func (m *Manager) runThumbJob(job *thumbJob) {
 func (m *Manager) grabFrameSync(ctx context.Context, ffmpegOverride string, req ThumbnailRequest) (image.Image, string, error) {
 	img, output, meta, err := m.grabFrameSyncWithRes(ctx, ffmpegOverride, req)
 	if err == nil && req.Key != "" {
-		m.SetStreamMeta(req.Key, meta.Width, meta.Height, meta.FPS)
+		meta.FPS = sanitizeFrameRate(meta.FPS)
+		m.mu.Lock()
+		m.storeStreamMetaLocked(req.Key, meta)
+		m.mu.Unlock()
 	}
 	return img, output, err
 }
@@ -6614,7 +6813,7 @@ func summarizeFFmpegError(stderr string) string {
 func (m *Manager) CancelAll() {
 	m.mu.Lock()
 	m.gen++
-	m.clearPendingLocked()
+	latCancels := m.clearPendingLocked()
 	staleWarmups := m.invalidateStaleWarmupsLocked()
 	oldCancel := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -6622,6 +6821,7 @@ func (m *Manager) CancelAll() {
 	for _, fn := range m.activeRun {
 		cancels = append(cancels, fn)
 	}
+	slotWake := m.takeLatencySlotWakeLocked()
 	m.mu.Unlock()
 	for _, cb := range staleWarmups {
 		cb(nil, false, thumbDiskSnapshot{})
@@ -6631,6 +6831,12 @@ func (m *Manager) CancelAll() {
 	}
 	for _, fn := range cancels {
 		fn()
+	}
+	for _, fn := range latCancels {
+		fn()
+	}
+	if slotWake != nil {
+		slotWake()
 	}
 }
 
@@ -6647,7 +6853,7 @@ func (m *Manager) HandleMemoryPressure() int {
 	// rejected; disk cache files are not removed.
 	m.gen++
 	cancelled := len(m.inFlight)
-	m.clearPendingLocked()
+	latCancels := m.clearPendingLocked()
 	staleWarmups := m.invalidateStaleWarmupsLocked()
 	oldCancel := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -6663,6 +6869,7 @@ func (m *Manager) HandleMemoryPressure() int {
 	m.thumbVerEpoch++
 	clear(m.thumbInvalidVer)
 	m.thumbInvalidEpoch++
+	slotWake := m.takeLatencySlotWakeLocked()
 	m.mu.Unlock()
 
 	for _, cb := range staleWarmups {
@@ -6673,6 +6880,12 @@ func (m *Manager) HandleMemoryPressure() int {
 	}
 	for _, fn := range cancels {
 		fn()
+	}
+	for _, fn := range latCancels {
+		fn()
+	}
+	if slotWake != nil {
+		slotWake()
 	}
 	return cancelled + evicted
 }
@@ -6715,27 +6928,113 @@ func (m *Manager) GetLatency(key string) (LatencyEntry, bool) {
 }
 
 func (m *Manager) getLatencyLocked(key string) (LatencyEntry, bool) {
-	e, ok := m.latencies[key]
-	if !ok {
+	node := m.latencies[key]
+	if node == nil {
 		return LatencyEntry{}, false
 	}
-	if !time.Now().Before(e.ExpiresAt()) {
-		delete(m.latencies, key)
+	if !time.Now().Before(node.entry.ExpiresAt()) {
+		m.deleteLatencyNodeLocked(node)
 		m.probeRev.Add(1)
 		return LatencyEntry{}, false
 	}
-	return e, true
+	return node.entry, true
 }
 
 const maxPendingLatencyProbes = 4096
+
+type latencyWaiter struct {
+	ctx    context.Context
+	onDone func(LatencyEntry)
+	stop   func() bool
+}
 
 type latencyProbeJob struct {
 	key, streamURL, ua string
 	headers            map[string]string
 	client             *http.Client
-	parentCtx          context.Context
-	onDone             func(LatencyEntry)
-	cancel             context.CancelFunc // set only for active probes, under Manager.mu
+
+	// Guarded by Manager.mu. probeCtx stays live as long as at least one waiter
+	// has a live context and the job has not been canceled/invalidated.
+	waiters     []*latencyWaiter
+	probeCtx    context.Context
+	probeCancel context.CancelFunc
+}
+
+func (job *latencyProbeJob) hasLiveWaiterLocked() bool {
+	if job == nil {
+		return false
+	}
+	for _, w := range job.waiters {
+		if w.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (job *latencyProbeJob) stopWaitersLocked() {
+	if job == nil {
+		return
+	}
+	for _, w := range job.waiters {
+		if w.stop != nil {
+			w.stop()
+			w.stop = nil
+		}
+	}
+}
+
+func sameContext(a, b context.Context) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	// Context implementations in Go are conventionally comparable pointers, but
+	// guard against uncomparable custom context values just in case.
+	defer func() { _ = recover() }()
+	return a == b
+}
+
+func (m *Manager) addLatencyWaiterLocked(job *latencyProbeJob, parentCtx context.Context, onDone func(LatencyEntry)) {
+	for _, existing := range job.waiters {
+		if sameContext(existing.ctx, parentCtx) {
+			if existing.onDone == nil && onDone != nil {
+				existing.onDone = onDone
+			}
+			return
+		}
+	}
+	w := &latencyWaiter{ctx: parentCtx, onDone: onDone}
+	job.waiters = append(job.waiters, w)
+	if parentCtx.Done() != nil {
+		w.stop = context.AfterFunc(parentCtx, func() {
+			m.onLatencyWaiterCanceled(job)
+		})
+	}
+}
+
+func (m *Manager) onLatencyWaiterCanceled(job *latencyProbeJob) {
+	m.mu.Lock()
+	if job.hasLiveWaiterLocked() {
+		m.mu.Unlock()
+		return
+	}
+	var cancels []context.CancelFunc
+	if m.latInFlight[job.key] == job {
+		delete(m.latInFlight, job.key)
+	}
+	job.stopWaitersLocked()
+	if job.probeCancel != nil {
+		cancels = append(cancels, job.probeCancel)
+	}
+	cancels = append(cancels, m.prunePendingLatencyLocked()...)
+	wake := m.takeLatencySlotWakeLocked()
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if wake != nil {
+		wake()
+	}
 }
 
 // RequestLatency measures stream connect/response latency asynchronously (ms) for showDelay badges.
@@ -6760,6 +7059,10 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 		return false
 	}
 	m.mu.Lock()
+	if parentCtx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
 	if !force {
 		if e, ok := m.getLatencyLocked(key); ok {
 			m.mu.Unlock()
@@ -6772,15 +7075,24 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	if m.latInFlight == nil {
 		m.latInFlight = make(map[string]*latencyProbeJob)
 	}
-	if job := m.latInFlight[key]; job != nil && job.parentCtx.Err() == nil {
+	if job := m.latInFlight[key]; job != nil && job.hasLiveWaiterLocked() {
+		m.addLatencyWaiterLocked(job, parentCtx, onDone)
 		m.mu.Unlock()
 		return true
 	}
 	sem := m.ensureLatencySemLocked()
+	var prunedCancels []context.CancelFunc
 	if force && len(m.latPending) >= maxPendingLatencyProbes {
-		m.prunePendingLatencyLocked()
+		prunedCancels = m.prunePendingLatencyLocked()
 		if len(m.latPending) >= maxPendingLatencyProbes {
+			wake := m.takeLatencySlotWakeLocked()
 			m.mu.Unlock()
+			for _, fn := range prunedCancels {
+				fn()
+			}
+			if wake != nil {
+				wake()
+			}
 			return false
 		}
 	}
@@ -6802,10 +7114,12 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 			return false
 		}
 	}
+	probeCtx, probeCancel := context.WithCancel(context.Background())
 	job := &latencyProbeJob{
 		key: key, streamURL: streamURL, ua: ua, headers: maps.Clone(headers),
-		parentCtx: parentCtx, client: client, onDone: onDone,
+		client: client, probeCtx: probeCtx, probeCancel: probeCancel,
 	}
+	m.addLatencyWaiterLocked(job, parentCtx, onDone)
 	m.latInFlight[key] = job
 	if force {
 		m.latPending = append(m.latPending, job)
@@ -6821,6 +7135,9 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 		m.startLatencyProbeLocked(job, sem)
 	}
 	m.mu.Unlock()
+	for _, fn := range prunedCancels {
+		fn()
+	}
 	return true
 }
 
@@ -6832,7 +7149,11 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 func (m *Manager) SetLatencySlotWake(fn func()) {
 	m.mu.Lock()
 	m.latSlotWake = fn
+	wake := m.takeLatencySlotWakeLocked()
 	m.mu.Unlock()
+	if wake != nil {
+		wake()
+	}
 }
 
 // noteLatencySlotDroppedLocked coalesces the wake owed to automatic requests
@@ -6841,12 +7162,22 @@ func (m *Manager) noteLatencySlotDroppedLocked() {
 	m.latSlotWakePending = true
 }
 
-// takeLatencySlotWakeLocked consumes the coalesced slot-freed wake. The caller
-// holds m.mu and calls it only after the semaphore receive that frees the slot,
-// so a request that observed saturation is always covered: its drop set the
-// pending flag under the same lock the release path takes after its receive.
+// canAcceptAutoLatencyLocked reports whether an automatic latency request can
+// immediately acquire a slot without being rejected by a non-empty manual queue
+// or a saturated semaphore. The caller holds m.mu.
+func (m *Manager) canAcceptAutoLatencyLocked() bool {
+	if len(m.latPending) > 0 {
+		return false
+	}
+	sem := m.latencySem
+	return sem == nil || len(sem) < cap(sem)
+}
+
+// takeLatencySlotWakeLocked consumes the coalesced slot-freed wake once
+// automatic latency requests can make progress again (manual queue empty and
+// at least one semaphore slot free). The caller holds m.mu.
 func (m *Manager) takeLatencySlotWakeLocked() func() {
-	if !m.latSlotWakePending || m.latSlotWake == nil {
+	if !m.latSlotWakePending || m.latSlotWake == nil || !m.canAcceptAutoLatencyLocked() {
 		return nil
 	}
 	m.latSlotWakePending = false
@@ -6870,21 +7201,40 @@ func (m *Manager) fireLatencySlotWake() {
 // so stale queue entries cannot block automatic probes.
 func (m *Manager) PruneCanceledLatency() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.prunePendingLatencyLocked()
+	cancels := m.prunePendingLatencyLocked()
+	wake := m.takeLatencySlotWakeLocked()
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if wake != nil {
+		wake()
+	}
 }
 
-func (m *Manager) prunePendingLatencyLocked() {
+func (m *Manager) prunePendingLatencyLocked() []context.CancelFunc {
+	var cancels []context.CancelFunc
 	m.latPending = slices.DeleteFunc(m.latPending, func(job *latencyProbeJob) bool {
 		if m.latInFlight[job.key] != job {
+			if job != nil {
+				job.stopWaitersLocked()
+				if job.probeCancel != nil {
+					cancels = append(cancels, job.probeCancel)
+				}
+			}
 			return true
 		}
-		if job.parentCtx.Err() != nil {
+		if !job.hasLiveWaiterLocked() {
 			delete(m.latInFlight, job.key)
+			job.stopWaitersLocked()
+			if job.probeCancel != nil {
+				cancels = append(cancels, job.probeCancel)
+			}
 			return true
 		}
 		return false
 	})
+	return cancels
 }
 
 // One dispatcher waits for capacity on behalf of the entire manual FIFO.
@@ -6894,7 +7244,11 @@ func (m *Manager) dispatchLatency(sem chan struct{}) {
 		m.mu.Lock()
 		if len(m.latPending) == 0 {
 			m.latDispatching = false
+			wake := m.takeLatencySlotWakeLocked()
 			m.mu.Unlock()
+			if wake != nil {
+				wake()
+			}
 			return
 		}
 		mgrCtx := m.ensureRunCtxLocked()
@@ -6908,15 +7262,26 @@ func (m *Manager) dispatchLatency(sem chan struct{}) {
 
 		m.mu.Lock()
 		launched := false
+		var canceled []context.CancelFunc
 		for len(m.latPending) != 0 {
 			job := m.latPending[0]
 			m.latPending[0] = nil
 			m.latPending = m.latPending[1:]
 			if m.latInFlight[job.key] != job {
+				if job != nil {
+					job.stopWaitersLocked()
+					if job.probeCancel != nil {
+						canceled = append(canceled, job.probeCancel)
+					}
+				}
 				continue
 			}
-			if job.parentCtx.Err() != nil {
+			if !job.hasLiveWaiterLocked() {
 				delete(m.latInFlight, job.key)
+				job.stopWaitersLocked()
+				if job.probeCancel != nil {
+					canceled = append(canceled, job.probeCancel)
+				}
 				continue
 			}
 			m.startLatencyProbeLocked(job, sem)
@@ -6928,6 +7293,9 @@ func (m *Manager) dispatchLatency(sem chan struct{}) {
 			<-sem
 		}
 		m.mu.Unlock()
+		for _, fn := range canceled {
+			fn()
+		}
 		if !launched {
 			m.fireLatencySlotWake()
 		}
@@ -6935,8 +7303,8 @@ func (m *Manager) dispatchLatency(sem chan struct{}) {
 }
 
 func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{}) {
-	ctx, cancel := context.WithCancel(job.parentCtx)
-	job.cancel = cancel
+	ctx := job.probeCtx
+	cancel := job.probeCancel
 	mgrCtx := m.ensureRunCtxLocked()
 	stopMgrCancel := context.AfterFunc(mgrCtx, cancel)
 
@@ -6950,6 +7318,7 @@ func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{
 			if m.latInFlight[job.key] == job {
 				delete(m.latInFlight, job.key)
 			}
+			job.stopWaitersLocked()
 			m.mu.Unlock()
 			<-sem
 			// The slot is free now: wake rows whose automatic request found it
@@ -6963,15 +7332,22 @@ func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{
 		probeCtx, stopProbe := context.WithTimeout(ctx, 4*time.Second)
 		entry := ProbeStreamLatency(probeCtx, job.client, job.streamURL, job.ua, job.headers)
 		stopProbe()
+		var callbacks []func(LatencyEntry)
 		m.mu.Lock()
-		stale := m.latInFlight[job.key] != job || mgrCtx.Err() != nil || job.parentCtx.Err() != nil
+		stale := m.latInFlight[job.key] != job || mgrCtx.Err() != nil || !job.hasLiveWaiterLocked()
 		if !stale {
 			m.storeLatencyLocked(job.key, entry)
 			delete(m.latInFlight, job.key)
+			for _, w := range job.waiters {
+				if w.ctx.Err() == nil && w.onDone != nil {
+					callbacks = append(callbacks, w.onDone)
+				}
+			}
 		}
+		job.stopWaitersLocked()
 		m.mu.Unlock()
-		if !stale && job.onDone != nil {
-			job.onDone(entry)
+		for _, cb := range callbacks {
+			cb(entry)
 		}
 	}()
 }
@@ -7335,9 +7711,13 @@ func (m *Manager) CacheStats() (files int, totalBytes int64) {
 // reachable through the normal filesystem fallback.
 func (m *Manager) ClearCache() error {
 	var allStaleWarmups []thumbWarmupDone
+	var slotWake func()
 	defer func() {
 		for _, cb := range allStaleWarmups {
 			cb(nil, false, thumbDiskSnapshot{})
+		}
+		if slotWake != nil {
+			slotWake()
 		}
 	}()
 	m.diskMu.Lock()
@@ -7354,7 +7734,7 @@ func (m *Manager) ClearCache() error {
 
 	m.mu.Lock()
 	m.gen++
-	m.clearPendingLocked()
+	latCancels := m.clearPendingLocked()
 	allStaleWarmups = append(allStaleWarmups, m.invalidateStaleWarmupsLocked()...)
 	oldCancel := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -7365,15 +7745,20 @@ func (m *Manager) ClearCache() error {
 	m.clearMemThumbsLocked()
 	clear(m.thumbVer)
 	clear(m.thumbInvalidVer)
-	clear(m.stale)
+	m.clearStaleLocked()
 	clear(m.resolutions)
 	clear(m.streamMeta)
 	clear(m.metaProbed)
 	clear(m.failedAt)
-	clear(m.latencies)
+	m.failedOrder.clear()
+	m.clearLatenciesLocked()
 	clear(m.diskKeys)
+	m.staleProtectEpoch++
 	m.probeRev.Add(1)
 	m.clearRev.Add(1)
+	if w := m.takeLatencySlotWakeLocked(); w != nil {
+		slotWake = w
+	}
 	cacheDir := m.cacheDir
 	afterGen := m.testAfterClearGen
 	m.mu.Unlock()
@@ -7382,6 +7767,9 @@ func (m *Manager) ClearCache() error {
 		oldCancel()
 	}
 	for _, fn := range cancels {
+		fn()
+	}
+	for _, fn := range latCancels {
 		fn()
 	}
 	if afterGen != nil {
@@ -7544,7 +7932,7 @@ func (m *Manager) ClearCache() error {
 	m.diskEntries, m.diskBytes, m.diskSinceReconcile = nil, 0, 0
 	m.mu.Lock()
 	m.gen++
-	m.clearPendingLocked()
+	latCancels2 := m.clearPendingLocked()
 	allStaleWarmups = append(allStaleWarmups, m.invalidateStaleWarmupsLocked()...)
 	oldCancel2 := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -7555,17 +7943,22 @@ func (m *Manager) ClearCache() error {
 	m.clearMemThumbsLocked()
 	clear(m.thumbVer)
 	clear(m.thumbInvalidVer)
-	clear(m.stale)
+	m.clearStaleLocked()
 	clear(m.resolutions)
 	clear(m.streamMeta)
 	clear(m.metaProbed)
 	clear(m.failedAt)
-	clear(m.latencies)
+	m.failedOrder.clear()
+	m.clearLatenciesLocked()
 	clear(m.diskKeys)
+	m.staleProtectEpoch++
 	m.probeRev.Add(1)
 	// Latency entries stored while the disk phase ran were cleared again
 	// above, so wake settled cards once more.
 	m.clearRev.Add(1)
+	if w := m.takeLatencySlotWakeLocked(); w != nil {
+		slotWake = w
+	}
 	if diskIncomplete {
 		// A managed file survived the clear (or the directory could not be
 		// listed). The emptied mirror no longer proves anything about the disk,
@@ -7583,6 +7976,9 @@ func (m *Manager) ClearCache() error {
 		oldCancel2()
 	}
 	for _, fn := range cancels2 {
+		fn()
+	}
+	for _, fn := range latCancels2 {
 		fn()
 	}
 	if lockErr == nil {

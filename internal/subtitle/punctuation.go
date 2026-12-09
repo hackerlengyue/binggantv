@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
-	"binggantv/internal/winproc"
 )
 
 // Punctuation restoration mirrors APTV Ch. 8.2: an optional
@@ -547,13 +545,6 @@ func isBuiltinASRDirectoryName(name string) bool {
 	return false
 }
 
-// DeletePunctuationModel removes the punctuation model from the directory
-// selected by KANKAN_ASR_MODEL_DIR or the user's kankan/asr-models
-// configuration directory. It is idempotent when the model is not installed.
-func DeletePunctuationModel() error {
-	return DeletePunctuationModelIn("")
-}
-
 // punctuationRootModelFiles lists the files of a flat punctuation install that
 // was extracted directly into the ASR model root. It reuses the discovery
 // classifier (punctuationModelFilesIn), so every flat installation reported as
@@ -572,56 +563,7 @@ func punctuationRootModelFiles(base string) []string {
 // modelDir. It never deletes the model root itself, never touches other ASR
 // model directories, and refuses unsafe paths.
 func DeletePunctuationModelIn(modelDir string) error {
-	rawBase := asrModelDir(modelDir)
-	if rawBase == "" {
-		return errors.New("cannot determine ASR model directory")
-	}
-	cleanBase, ok := asrValidModelRoot(rawBase)
-	if !ok {
-		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
-	}
-
-	asrDirMu.Lock()
-
-	if _, err := os.Stat(cleanBase); errors.Is(err, os.ErrNotExist) {
-		asrDirMu.Unlock()
-		return nil
-	} else if err != nil {
-		asrDirMu.Unlock()
-		return err
-	}
-
-	var firstErr error
-	var reaps []string
-	// The model-root OS lock spans the pointer removal, generation enumeration
-	// and every removal or tombstoning, so a concurrent publisher can never
-	// install a generation between enumeration and deletion.
-	lockErr := withASRFlatLock(cleanBase, func() error {
-		ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
-		if isSafeChildPath(cleanBase, ptrPath) {
-			if asrSameFileIdentity(ptrPath, filepath.Join(cleanBase, asrFlatLockName)) {
-				return fmt.Errorf("refusing to unlink ASR control lock via pointer %q", ptrPath)
-			}
-			if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove punctuation model pointer %q: %w", ptrPath, err)
-			}
-			asrDeleteCriticalSectionFn("pointer-removed")
-		}
-
-		seen := map[string]struct{}{}
-		var targets []string
-		addTarget := func(path string) {
-			path = canonicalPath(path)
-			if !isSafeChildPath(cleanBase, path) {
-				return
-			}
-			if _, ok := seen[path]; ok {
-				return
-			}
-			seen[path] = struct{}{}
-			targets = append(targets, path)
-		}
-
+	return deleteInstalledModelIn(modelDir, "punctuation", punctuationModelDirectory, func(cleanBase string, addTarget func(string)) {
 		addTarget(filepath.Join(cleanBase, punctuationModelDirectory))
 		addTarget(filepath.Join(cleanBase, punctuationModelID))
 		if entries, err := os.ReadDir(cleanBase); err == nil {
@@ -637,70 +579,7 @@ func DeletePunctuationModelIn(modelDir string) error {
 		for _, path := range punctuationRootModelFiles(cleanBase) {
 			addTarget(path)
 		}
-		asrDeleteCriticalSectionFn("targets-enumerated")
-
-		for _, candidate := range targets {
-			info, err := os.Lstat(candidate)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("stat punctuation model path %q: %w", candidate, err)
-				}
-				continue
-			}
-			if isPathPinnedLocked(candidate) {
-				if deferErr := markDeferredCleanupRootLocked(candidate); deferErr != nil && firstErr == nil {
-					firstErr = deferErr
-				}
-				asrDeleteCriticalSectionFn("target-deferred")
-				continue
-			}
-			if info.IsDir() {
-				// Rename the live path away under the lock so a concurrent
-				// reinstall can never be deleted by the removal below.
-				if reapPath, ok := vacateASRPathLocked(candidate); ok {
-					reaps = append(reaps, reapPath)
-					delete(asrDeferredCleanup, candidate)
-					asrDeleteCriticalSectionFn("target-removed")
-					continue
-				}
-			}
-			var rmErr error
-			if info.IsDir() {
-				rmErr = removeTombstonedDir(candidate)
-			} else {
-				// Flat punctuation files share the ASR model root, so their
-				// deletion goes through the same cross-process flat lock as ASR
-				// weights and their sidecars. The lock is already held for the
-				// whole deletion, so the under-lock variant is required.
-				rmErr = deleteFlatASRWeightUnderLock(candidate)
-			}
-			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				if pathExistsLstat(candidate) && info.IsDir() {
-					if deferErr := markDeferredCleanupRootLocked(candidate); deferErr != nil && firstErr == nil {
-						firstErr = deferErr
-					}
-				}
-				if firstErr == nil {
-					firstErr = fmt.Errorf("remove punctuation model path %q: %w", candidate, rmErr)
-				}
-			} else if !pathExistsLstat(candidate) && info.IsDir() {
-				delete(asrDeferredCleanup, candidate)
-			}
-			asrDeleteCriticalSectionFn("target-removed")
-		}
-		return nil
 	})
-	asrDirMu.Unlock()
-	for _, reapPath := range reaps {
-		reapASRDir(reapPath)
-	}
-	if lockErr != nil {
-		return lockErr
-	}
-	return firstErr
 }
 
 // normalizeCaptionText trims and collapses whitespace and tidies spacing
@@ -744,13 +623,16 @@ func tidyCJKPunctuation(text string) string {
 		if len(out) == 0 {
 			continue
 		}
-		var next rune
-		if i+1 < len(runes) {
-			next = runes[i+1]
-		}
 		prev := out[len(out)-1]
-		if out[len(out)-1] == ' ' {
+		if prev == ' ' {
 			continue
+		}
+		var next rune
+		for j := i + 1; j < len(runes); j++ {
+			if runes[j] != ' ' {
+				next = runes[j]
+				break
+			}
 		}
 		if isCJKPunctuation(prev) || isCJKPunctuation(next) || (isNoSpaceCJK(prev) && isNoSpaceCJK(next)) {
 			continue

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"binggantv/internal/netx"
 	"binggantv/internal/source"
 )
 
@@ -191,7 +192,7 @@ func newProbeContentError(err error) error {
 	reason := ProbeReasonRequestFailed
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
-		matchesSocketError(err, syscall.ETIMEDOUT) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		netx.MatchesSocketError(err, syscall.ETIMEDOUT) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		reason = ProbeReasonTimeout
 	}
 	return &ProbeError{Reason: reason, Detail: err.Error(), Err: err}
@@ -199,7 +200,7 @@ func newProbeContentError(err error) error {
 
 // probeErrorReason maps a transport error onto the probe reason taxonomy.
 func probeErrorReason(err error) ProbeErrorReason {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || matchesSocketError(err, syscall.ETIMEDOUT) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || netx.MatchesSocketError(err, syscall.ETIMEDOUT) {
 		return ProbeReasonTimeout
 	}
 	var dnsErr *net.DNSError
@@ -210,14 +211,14 @@ func probeErrorReason(err error) ProbeErrorReason {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return ProbeReasonTimeout
 	}
-	if matchesSocketError(err, syscall.ECONNREFUSED) {
+	if netx.MatchesSocketError(err, syscall.ECONNREFUSED) {
 		return ProbeReasonConnectionRefused
 	}
 	if isTLSError(err) {
 		return ProbeReasonTLSFailed
 	}
-	if matchesSocketError(err, syscall.ECONNRESET) || matchesSocketError(err, syscall.ECONNABORTED) ||
-		matchesSocketError(err, syscall.EHOSTUNREACH) || matchesSocketError(err, syscall.ENETUNREACH) {
+	if netx.MatchesSocketError(err, syscall.ECONNRESET) || netx.MatchesSocketError(err, syscall.ECONNABORTED) ||
+		netx.MatchesSocketError(err, syscall.EHOSTUNREACH) || netx.MatchesSocketError(err, syscall.ENETUNREACH) {
 		return ProbeReasonRequestFailed
 	}
 	// Some transports only forward a text description of the error.

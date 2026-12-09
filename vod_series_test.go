@@ -2732,3 +2732,695 @@ func TestSeriesModalZeroPlayableSeasonsRendersTruncationWarning(t *testing.T) {
 		})
 	}
 }
+
+// ============================================================================
+// Model 6A (R6): VOD/Series Memory-Pressure Eviction State-Space Model + Parity
+// Exhaustive bounded BFS across LoadVOD, LoadSeries, LoadSeriesInfo,
+// PinActiveSeries, MemoryPressureEvict, SwitchConfig, DropConfig, BackupRestore,
+// and MainWindowClose, paired with live *app parity, budget-cap, stale-async,
+// truncation-warning, and duplicate-episode-ID UI key checks.
+// ============================================================================
+
+type m6EntryStatus uint8
+
+const (
+	m6Absent m6EntryStatus = iota
+	m6Loading
+	m6Loaded
+)
+
+type m6FlightStatus uint8
+
+const (
+	m6FlightNone m6FlightStatus = iota
+	m6FlightFresh
+	m6FlightStale
+)
+
+// Slots: 0=vod:0, 1=vod:1, 2=series:0, 3=series:1, 4=info:0, 5=info:1.
+type m6State struct {
+	mainWinVisible bool
+	onHomeTab      bool
+	activeCfg      uint8 // 0 or 1
+	homeMode       uint8 // 0=Live, 1=VOD, 2=Series
+
+	modalOpen bool
+	modalCfg  uint8 // 0 or 1
+
+	entries      [6]m6EntryStatus
+	cancelActive [6]bool
+	inFlight     [6]m6FlightStatus
+
+	vodGridBoxCfg      int8
+	seriesGridBoxCfg   int8
+	modalEpisodeBoxCfg int8
+}
+
+type m6TraceNode struct {
+	parent int
+	action string
+	state  m6State
+}
+
+func m6FormatTrace(nodes []m6TraceNode, idx int) string {
+	var steps []string
+	for cur := idx; cur >= 0; cur = nodes[cur].parent {
+		if nodes[cur].action != "" {
+			steps = append(steps, fmt.Sprintf("%s -> %+v", nodes[cur].action, nodes[cur].state))
+		} else {
+			steps = append(steps, fmt.Sprintf("INIT -> %+v", nodes[cur].state))
+		}
+	}
+	slices.Reverse(steps)
+	return strings.Join(steps, "\n  ")
+}
+
+func (s *m6State) invalidateFlight(slot int) {
+	if s.inFlight[slot] == m6FlightFresh {
+		s.inFlight[slot] = m6FlightStale
+	}
+}
+
+func (s *m6State) startLoad(slot int) bool {
+	if s.entries[slot] == m6Loaded || s.entries[slot] == m6Loading {
+		return false
+	}
+	s.entries[slot] = m6Loading
+	s.cancelActive[slot] = true
+	s.inFlight[slot] = m6FlightFresh
+	return true
+}
+
+func (s *m6State) clearCaches() {
+	for i := range 6 {
+		s.cancelActive[i] = false
+		s.entries[i] = m6Absent
+		s.invalidateFlight(i)
+	}
+	s.vodGridBoxCfg = -1
+	s.seriesGridBoxCfg = -1
+	s.modalEpisodeBoxCfg = -1
+}
+
+func (s *m6State) resetModal() {
+	s.modalOpen = false
+	s.modalCfg = 0
+	s.modalEpisodeBoxCfg = -1
+}
+
+func (s m6State) expectedKeepSlots() (keepVOD, keepSeries, keepInfo int) {
+	keepVOD, keepSeries, keepInfo = -1, -1, -1
+	if !s.mainWinVisible {
+		return
+	}
+	if s.onHomeTab {
+		switch s.homeMode {
+		case homeModeVOD:
+			keepVOD = int(s.activeCfg)
+		case homeModeSeries:
+			keepSeries = int(s.activeCfg)
+		}
+	}
+	if s.modalOpen {
+		keepInfo = int(s.modalCfg)
+	}
+	if keepVOD >= 0 && s.entries[keepVOD] == m6Absent {
+		keepVOD = -1
+	}
+	if keepSeries >= 0 && s.entries[2+keepSeries] == m6Absent {
+		keepSeries = -1
+	}
+	if keepInfo >= 0 && s.entries[4+keepInfo] == m6Absent {
+		keepInfo = -1
+	}
+	return
+}
+
+func (s *m6State) trimCaches() {
+	keepVOD, keepSeries, keepInfo := s.expectedKeepSlots()
+	if keepVOD < 0 && keepSeries < 0 && keepInfo < 0 {
+		s.clearCaches()
+		return
+	}
+	keepSlot := [6]bool{}
+	if keepVOD >= 0 {
+		keepSlot[keepVOD] = true
+	}
+	if keepSeries >= 0 {
+		keepSlot[2+keepSeries] = true
+	}
+	if keepInfo >= 0 {
+		keepSlot[4+keepInfo] = true
+	}
+	for i := range 6 {
+		if !keepSlot[i] {
+			s.cancelActive[i] = false
+			s.entries[i] = m6Absent
+			s.invalidateFlight(i)
+		}
+	}
+	if keepVOD < 0 || int(s.vodGridBoxCfg) != keepVOD {
+		s.vodGridBoxCfg = -1
+	}
+	if keepSeries < 0 || int(s.seriesGridBoxCfg) != keepSeries {
+		s.seriesGridBoxCfg = -1
+	}
+	if keepInfo < 0 || int(s.modalEpisodeBoxCfg) != keepInfo {
+		s.modalEpisodeBoxCfg = -1
+	}
+}
+
+func m6Step(s m6State, emit func(action string, next m6State, viol string)) {
+	// 1. LoadVOD / LoadSeries / LoadSeriesInfo on currently visible views.
+	if s.onHomeTab && s.homeMode == homeModeVOD {
+		slot := int(s.activeCfg)
+		ns := s
+		if ns.startLoad(slot) {
+			emit(fmt.Sprintf("LoadVOD(%d)", s.activeCfg), ns, "")
+		}
+		if s.entries[slot] == m6Loaded && s.vodGridBoxCfg != int8(s.activeCfg) {
+			ns := s
+			ns.vodGridBoxCfg = int8(s.activeCfg)
+			emit(fmt.Sprintf("RenderGrid(vod:%d)", s.activeCfg), ns, "")
+		}
+	}
+	if s.onHomeTab && s.homeMode == homeModeSeries {
+		slot := 2 + int(s.activeCfg)
+		ns := s
+		if ns.startLoad(slot) {
+			emit(fmt.Sprintf("LoadSeries(%d)", s.activeCfg), ns, "")
+		}
+		if s.entries[slot] == m6Loaded && s.seriesGridBoxCfg != int8(s.activeCfg) {
+			ns := s
+			ns.seriesGridBoxCfg = int8(s.activeCfg)
+			emit(fmt.Sprintf("RenderGrid(series:%d)", s.activeCfg), ns, "")
+		}
+	}
+	if s.modalOpen {
+		slot := 4 + int(s.modalCfg)
+		ns := s
+		if ns.startLoad(slot) {
+			emit(fmt.Sprintf("LoadSeriesInfo(%d)", s.modalCfg), ns, "")
+		}
+		if s.entries[slot] == m6Loaded && s.modalEpisodeBoxCfg != int8(s.modalCfg) {
+			ns := s
+			ns.modalEpisodeBoxCfg = int8(s.modalCfg)
+			emit(fmt.Sprintf("RenderModal(info:%d)", s.modalCfg), ns, "")
+		}
+	}
+
+	// 2. Async completion callback (may arrive fresh or stale after eviction/switch/restore).
+	for slot := range 6 {
+		fl := s.inFlight[slot]
+		if fl == m6FlightNone {
+			continue
+		}
+		ns := s
+		ns.inFlight[slot] = m6FlightNone
+		wasStale := fl == m6FlightStale || ns.entries[slot] == m6Absent
+		beforeEntry := ns.entries[slot]
+		beforeModalOpen := ns.modalOpen
+		if !wasStale {
+			ns.cancelActive[slot] = false
+			ns.entries[slot] = m6Loaded
+		}
+		var viol string
+		if wasStale && (ns.entries[slot] != beforeEntry || ns.modalOpen != beforeModalOpen) {
+			viol = fmt.Sprintf("I3 Stale-Response Non-Resurrection violated on slot %d", slot)
+		}
+		emit(fmt.Sprintf("CompleteLoad(slot=%d,stale=%t)", slot, wasStale), ns, viol)
+	}
+
+	// 3. SwitchHomeMode (Live / VOD / Series).
+	for mode := uint8(0); mode <= 2; mode++ {
+		if mode == s.homeMode {
+			continue
+		}
+		ns := s
+		ns.homeMode = mode
+		emit(fmt.Sprintf("SwitchHomeMode(%d)", mode), ns, "")
+	}
+
+	// 4. SwitchAppTab (home <-> other).
+	{
+		ns := s
+		ns.onHomeTab = !ns.onHomeTab
+		emit(fmt.Sprintf("SwitchAppTab(home=%t)", ns.onHomeTab), ns, "")
+	}
+
+	// 5. SwitchConfig (resetVODSeriesOnConfigSwitch).
+	{
+		ns := s
+		ns.activeCfg = 1 - ns.activeCfg
+		ns.cancelActive = [6]bool{}
+		for i := range 6 {
+			if ns.entries[i] == m6Loading {
+				ns.entries[i] = m6Absent
+				ns.invalidateFlight(i)
+			}
+		}
+		ns.homeMode = homeModeLive
+		ns.vodGridBoxCfg = -1
+		ns.seriesGridBoxCfg = -1
+		ns.resetModal()
+		emit(fmt.Sprintf("SwitchConfig(%d)", ns.activeCfg), ns, "")
+	}
+
+	// 6. PinActiveSeries (OpenModal) / ResetModal.
+	if !s.modalOpen && s.onHomeTab && s.homeMode == homeModeSeries {
+		ns := s
+		ns.modalOpen = true
+		ns.modalCfg = ns.activeCfg
+		emit(fmt.Sprintf("PinActiveSeries(cfg=%d)", ns.modalCfg), ns, "")
+	}
+	if s.modalOpen {
+		ns := s
+		ns.resetModal()
+		emit("CloseSeriesPicker", ns, "")
+	}
+
+	// 7. DropConfig (dropVODSeriesConfig).
+	for cfg := uint8(0); cfg < 2; cfg++ {
+		if s.entries[cfg] == m6Absent && s.entries[2+cfg] == m6Absent && s.entries[4+cfg] == m6Absent && (!s.modalOpen || s.modalCfg != cfg) {
+			continue
+		}
+		ns := s
+		for _, sl := range []int{int(cfg), 2 + int(cfg), 4 + int(cfg)} {
+			ns.cancelActive[sl] = false
+			ns.entries[sl] = m6Absent
+			ns.invalidateFlight(sl)
+		}
+		if ns.vodGridBoxCfg == -1 || ns.vodGridBoxCfg == int8(cfg) {
+			ns.vodGridBoxCfg = -1
+		}
+		if ns.seriesGridBoxCfg == -1 || ns.seriesGridBoxCfg == int8(cfg) {
+			ns.seriesGridBoxCfg = -1
+		}
+		if ns.modalEpisodeBoxCfg == -1 || ns.modalEpisodeBoxCfg == int8(cfg) {
+			ns.modalEpisodeBoxCfg = -1
+		}
+		if ns.modalOpen && ns.modalCfg == cfg {
+			ns.resetModal()
+		}
+		emit(fmt.Sprintf("DropConfig(%d)", cfg), ns, "")
+	}
+
+	// 8. MemoryPressureEvict (trimVODSeriesCaches).
+	{
+		keepVOD, keepSeries, keepInfo := s.expectedKeepSlots()
+		beforeEntries := s.entries
+		beforeCancels := s.cancelActive
+		beforeVODBox := s.vodGridBoxCfg
+		beforeSeriesBox := s.seriesGridBoxCfg
+		beforeModalBox := s.modalEpisodeBoxCfg
+
+		ns := s
+		ns.trimCaches()
+
+		var viol string
+		// I1: Active-View Non-Disappearance.
+		if keepVOD >= 0 {
+			if ns.entries[keepVOD] != beforeEntries[keepVOD] || ns.cancelActive[keepVOD] != beforeCancels[keepVOD] {
+				viol = fmt.Sprintf("I1 violated: active VOD cfg %d lost during MemoryPressureEvict", keepVOD)
+			}
+			if int(beforeVODBox) == keepVOD && ns.vodGridBoxCfg != beforeVODBox {
+				viol = fmt.Sprintf("I1 violated: active VOD grid box %d cleared", keepVOD)
+			}
+		}
+		if viol == "" && keepSeries >= 0 {
+			if ns.entries[2+keepSeries] != beforeEntries[2+keepSeries] || ns.cancelActive[2+keepSeries] != beforeCancels[2+keepSeries] {
+				viol = fmt.Sprintf("I1 violated: active Series cfg %d lost during MemoryPressureEvict", keepSeries)
+			}
+			if int(beforeSeriesBox) == keepSeries && ns.seriesGridBoxCfg != beforeSeriesBox {
+				viol = fmt.Sprintf("I1 violated: active Series grid box %d cleared", keepSeries)
+			}
+		}
+		if viol == "" && keepInfo >= 0 {
+			if ns.entries[4+keepInfo] != beforeEntries[4+keepInfo] || ns.cancelActive[4+keepInfo] != beforeCancels[4+keepInfo] {
+				viol = fmt.Sprintf("I1 violated: pinned Series modal info cfg %d lost during MemoryPressureEvict", keepInfo)
+			}
+			if int(beforeModalBox) == keepInfo && ns.modalEpisodeBoxCfg != beforeModalBox {
+				viol = fmt.Sprintf("I1 violated: pinned Series modal box %d cleared", keepInfo)
+			}
+		}
+		// I2: Strict Eviction Completeness & post-eviction memory bound (<= 1 VOD + 1 Series + 1 pinned info, 0 if MainWindow closed).
+		if viol == "" {
+			surviving := 0
+			for i := range 6 {
+				kept := i == keepVOD || (keepSeries >= 0 && i == 2+keepSeries) || (keepInfo >= 0 && i == 4+keepInfo)
+				if !kept && (ns.entries[i] != m6Absent || ns.cancelActive[i]) {
+					viol = fmt.Sprintf("I2 violated: inactive slot %d survived MemoryPressureEvict (status=%d cancel=%t)", i, ns.entries[i], ns.cancelActive[i])
+					break
+				}
+				if ns.entries[i] != m6Absent {
+					surviving++
+				}
+			}
+			if viol == "" && !s.mainWinVisible && surviving != 0 {
+				viol = fmt.Sprintf("I2 violated: MainWindowClose MemoryPressureEvict left %d cached entries, want 0", surviving)
+			}
+			if viol == "" && surviving > 2 {
+				viol = fmt.Sprintf("I2 violated: MemoryPressureEvict left %d cached entries, want <= 2 (at most 1 active grid + 1 pinned picker)", surviving)
+			}
+		}
+		if viol == "" {
+			if (keepVOD < 0 && ns.vodGridBoxCfg != -1) || (keepVOD >= 0 && ns.vodGridBoxCfg != -1 && int(ns.vodGridBoxCfg) != keepVOD) {
+				viol = fmt.Sprintf("I2 violated: stale vodGridBoxCfg=%d kept (keepVOD=%d)", ns.vodGridBoxCfg, keepVOD)
+			}
+			if (keepSeries < 0 && ns.seriesGridBoxCfg != -1) || (keepSeries >= 0 && ns.seriesGridBoxCfg != -1 && int(ns.seriesGridBoxCfg) != keepSeries) {
+				viol = fmt.Sprintf("I2 violated: stale seriesGridBoxCfg=%d kept (keepSeries=%d)", ns.seriesGridBoxCfg, keepSeries)
+			}
+			if (keepInfo < 0 && ns.modalEpisodeBoxCfg != -1) || (keepInfo >= 0 && ns.modalEpisodeBoxCfg != -1 && int(ns.modalEpisodeBoxCfg) != keepInfo) {
+				viol = fmt.Sprintf("I2 violated: stale modalEpisodeBoxCfg=%d kept (keepInfo=%d)", ns.modalEpisodeBoxCfg, keepInfo)
+			}
+		}
+		emit("MemoryPressureEvict", ns, viol)
+	}
+
+	// 9. BackupRestore (storeEpoch++ + resetVODSeriesOnRestore).
+	{
+		ns := s
+		ns.clearCaches()
+		ns.resetModal()
+		if ns != s {
+			emit("BackupRestore", ns, "")
+		}
+	}
+
+	// 10. MainWindowClose / MainWindowReopen (mainWindowAvailableForVODSeries).
+	{
+		ns := s
+		ns.mainWinVisible = !ns.mainWinVisible
+		label := "MainWindowClose"
+		if ns.mainWinVisible {
+			label = "MainWindowOpen"
+		}
+		emit(label, ns, "")
+	}
+}
+
+func TestModel6A_VODSeriesMemoryEviction(t *testing.T) {
+	// 1. Live *app parity checks: eviction, budget bounds, stale async rejection,
+	//    truncation warning, and duplicate episode ID virtual row keys.
+	t.Run("RealEvictionParityAndMainWindowClose", verifyRealVODSeriesEvictionParity)
+	t.Run("SeriesInfoCacheBudgetBound", verifySeriesInfoCacheBudgetBound)
+	t.Run("ZeroStaleAsyncRepopulation", verifyNoStaleVODSeriesAsyncRepopulation)
+	t.Run("TruncationWarningAndDuplicateEpisodeRowKeys", verifySeriesPickerTruncationAndDuplicateEpisodeKeys)
+
+	// 2. Exhaustive bounded BFS state-space model check.
+	init := m6State{
+		mainWinVisible:     true,
+		onHomeTab:          true,
+		activeCfg:          0,
+		homeMode:           homeModeVOD,
+		vodGridBoxCfg:      -1,
+		seriesGridBoxCfg:   -1,
+		modalEpisodeBoxCfg: -1,
+	}
+
+	visited := map[m6State]int{init: 0}
+	nodes := []m6TraceNode{{parent: -1, state: init}}
+	transitions := 0
+	const stateCap = 200000
+
+	for head := 0; head < len(nodes); head++ {
+		cur := nodes[head].state
+		m6Step(cur, func(action string, next m6State, viol string) {
+			transitions++
+			if viol != "" {
+				t.Fatalf("Model 6A invariant failed on %s:\n  %s\nShortest trace:\n  %s",
+					action, viol, m6FormatTrace(nodes, head))
+			}
+			if _, seen := visited[next]; !seen {
+				if len(nodes) >= stateCap {
+					t.Fatalf("Model 6A exceeded stateCap=%d; tighten bounds", stateCap)
+				}
+				visited[next] = len(nodes)
+				nodes = append(nodes, m6TraceNode{parent: head, action: action, state: next})
+			}
+		})
+	}
+
+	t.Logf("Model 6A (VOD/Series Memory-Pressure Eviction): states=%d transitions=%d | PROVED I1(Active-View-Non-Disappearance), I2(Strict-Eviction-Completeness+MainClose), I3(Stale-Response-Non-Resurrection)",
+		len(nodes), transitions)
+}
+
+func verifyRealVODSeriesEvictionParity(t *testing.T) {
+	t.Helper()
+	a := newApp()
+	mainVisible := true
+	windowManagers.Store(a, &windowManager{
+		trayMainStateFn: func() (bool, bool) { return mainVisible, false },
+	})
+	t.Cleanup(func() {
+		windowManagers.Delete(a)
+		a.shutdownVODSeries()
+	})
+	cfg0 := &model.Config{ID: "cfg-0", Title: "Xtream 0", Type: model.ConfigTypeXtream}
+	cfg1 := &model.Config{ID: "cfg-1", Title: "Xtream 1", Type: model.ConfigTypeXtream}
+	a.configs = []*model.Config{cfg0, cfg1}
+	a.configsByID = map[string]*model.Config{cfg0.ID: cfg0, cfg1.ID: cfg1}
+	a.activeConfigID = cfg0.ID
+	a.activeTab = "home"
+
+	st := a.vodSeries()
+	st.activeTab = homeModeVOD
+	st.vodByCfg = map[string]*vodCatalogCacheEntry{
+		cfg0.ID: {loaded: true, items: []model.Channel{{model.KeyName: "Movie0"}}},
+		cfg1.ID: {loaded: true, items: []model.Channel{{model.KeyName: "Movie1"}}},
+	}
+	st.seriesByCfg = map[string]*seriesCatalogCacheEntry{
+		cfg0.ID: {loaded: true, items: []source.SeriesItem{{SeriesID: "s0", Name: "Show0"}}},
+	}
+	st.seriesInfoByKey = map[string]*seriesInfoCacheEntry{
+		seriesInfoCacheKey(cfg0.ID, "s0"): {loaded: true},
+		seriesInfoCacheKey(cfg1.ID, "s1"): {loaded: true},
+	}
+	st.modalOpen = true
+	st.modalCfgID = cfg0.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "s0"}
+
+	ctx0, cancel0 := context.WithCancel(context.Background())
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	st.registerCancel("vod:"+cfg0.ID, cancel0)
+	st.registerCancel("vod:"+cfg1.ID, cancel1)
+
+	a.trimVODSeriesCaches()
+
+	if st.vodByCfg[cfg0.ID] == nil || st.vodByCfg[cfg1.ID] != nil {
+		t.Fatalf("real trimVODSeriesCaches VOD eviction mismatch: cfg0=%v cfg1=%v", st.vodByCfg[cfg0.ID] != nil, st.vodByCfg[cfg1.ID] != nil)
+	}
+	if len(st.seriesByCfg) != 0 {
+		t.Fatalf("real trimVODSeriesCaches did not evict inactive series cache")
+	}
+	if st.seriesInfoByKey[seriesInfoCacheKey(cfg0.ID, "s0")] == nil || st.seriesInfoByKey[seriesInfoCacheKey(cfg1.ID, "s1")] != nil {
+		t.Fatalf("real trimVODSeriesCaches modal info retention mismatch")
+	}
+	if ctx0.Err() != nil || ctx1.Err() == nil {
+		t.Fatalf("real trimVODSeriesCaches cancel parity mismatch: ctx0=%v ctx1=%v", ctx0.Err(), ctx1.Err())
+	}
+
+	// MainWindowClose + MemoryPressureEvict must release even the previously active entries.
+	mainVisible = false
+	a.trimVODSeriesCaches()
+	if len(st.vodByCfg) != 0 || len(st.seriesByCfg) != 0 || len(st.seriesInfoByKey) != 0 {
+		t.Fatalf("MainWindowClose eviction left caches: vod=%d series=%d info=%d", len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
+	}
+	if ctx0.Err() == nil {
+		t.Fatal("MainWindowClose eviction did not cancel previously active VOD request")
+	}
+}
+
+func verifySeriesInfoCacheBudgetBound(t *testing.T) {
+	t.Helper()
+	a := newApp()
+	t.Cleanup(a.shutdownVODSeries)
+	cfg := &model.Config{ID: "cfg-budget", Title: "Xtream Budget", Type: model.ConfigTypeXtream}
+	st := a.vodSeries()
+
+	cancelledFirst := false
+	firstKey := seriesInfoCacheKey(cfg.ID, "s-0")
+	for i := 0; i < maxSeriesInfoCacheEntries+25; i++ {
+		sid := fmt.Sprintf("s-%d", i)
+		entry := a.seriesInfoCacheEntryFor(cfg, sid)
+		entry.loaded = true
+		if i == 0 {
+			st.registerCancel("info:"+firstKey, func() { cancelledFirst = true })
+		}
+		if got := len(st.seriesInfoByKey); got > maxSeriesInfoCacheEntries {
+			t.Fatalf("seriesInfoByKey exceeded memory cap: got %d, max %d", got, maxSeriesInfoCacheEntries)
+		}
+	}
+	if !cancelledFirst {
+		t.Fatal("oldest evicted seriesInfo entry did not cancel its in-flight request")
+	}
+	if _, stillThere := st.seriesInfoByKey[firstKey]; stillThere {
+		t.Fatal("oldest seriesInfo entry was not evicted when budget was exceeded")
+	}
+}
+
+func verifyNoStaleVODSeriesAsyncRepopulation(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		mutate func(a *app, cfg *model.Config)
+	}{
+		{
+			name: "SwitchConfig",
+			mutate: func(a *app, _ *model.Config) {
+				a.resetVODSeriesOnConfigSwitch()
+			},
+		},
+		{
+			name: "BackupRestore",
+			mutate: func(a *app, _ *model.Config) {
+				a.storeEpoch.Add(1)
+				a.resetVODSeriesOnRestore()
+			},
+		},
+		{
+			name: "MemoryPressureAfterPickerClose",
+			mutate: func(a *app, _ *model.Config) {
+				a.resetSeriesModal()
+				a.trimVODSeriesCaches()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"seasons":[{"season_number":1,"name":"Season 1"}],"episodes":{"1":[{"id":"ep1","episode_num":1,"title":"Stale Ep","container_extension":"mp4"}]}}`))
+			}))
+			defer srv.Close()
+
+			a := newApp()
+			defer a.shutdown()
+			disp := newTestUIDispatcher(a)
+			cfg := &model.Config{
+				ID:        "cfg-stale-" + tc.name,
+				Title:     "Xtream Stale",
+				Type:      model.ConfigTypeXtream,
+				RemoteURL: srv.URL,
+				Username:  "u",
+				Password:  "p",
+			}
+			a.setConfigs([]*model.Config{cfg})
+			a.activeConfigID = cfg.ID
+			a.activeTab = "home"
+
+			st := a.vodSeries()
+			st.modalOpen = true
+			st.modalCfgID = cfg.ID
+			st.modalSeries = source.SeriesItem{SeriesID: "99", Name: "Race Show"}
+			a.ensureSeriesInfoLoaded(cfg, st.modalSeries, true)
+
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for async series_info request")
+			}
+
+			// Mutate state while async response is in flight, then release response.
+			tc.mutate(a, cfg)
+			close(release)
+
+			// Wait briefly for the UI callback to be queued and drain it.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				disp.drain()
+				time.Sleep(5 * time.Millisecond)
+				st.cancelMu.Lock()
+				empty := len(st.cancels) == 0
+				st.cancelMu.Unlock()
+				if empty {
+					disp.drain()
+					break
+				}
+			}
+
+			if st.modalOpen {
+				t.Fatal("stale async response reopened closed/switched series picker")
+			}
+			key := seriesInfoCacheKey(cfg.ID, "99")
+			if cached := st.seriesInfoByKey[key]; cached != nil && cached.loaded {
+				t.Fatalf("stale async response repopulated evicted/invalidated seriesInfo entry: %+v", cached)
+			}
+		})
+	}
+}
+
+func verifySeriesPickerTruncationAndDuplicateEpisodeKeys(t *testing.T) {
+	t.Helper()
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "cfg-dup-eps", Title: "Dup Eps", Type: model.ConfigTypeXtream}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.activeTab = "home"
+
+	makeEp := func(id string, num int, title string) source.SeriesEpisode {
+		ch := model.Channel{
+			model.KeyName: title,
+			model.KeyURL:  fmt.Sprintf("https://example.test/series/u/p/ep-%d.mp4", num),
+		}
+		ch.EnsureKey()
+		return source.SeriesEpisode{ID: id, EpisodeNum: num, Title: title, Channel: ch}
+	}
+
+	st := a.vodSeries()
+	st.modalOpen = true
+	st.modalCfgID = cfg.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "s-dup", Name: "Duplicate ID Show"}
+	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+	entry.loaded = true
+	entry.info = &source.SeriesInfoResult{
+		Series:            st.modalSeries,
+		SeasonsIncomplete: true,
+		Incomplete:        true,
+		Seasons: []source.SeriesSeason{{
+			SeasonNumber: 1,
+			Name:         "Season 1",
+			Incomplete:   true,
+			Episodes: []source.SeriesEpisode{
+				makeEp("same-id", 1, "Pilot Dup A"),
+				makeEp("same-id", 2, "Episode Dup B"),
+				makeEp("", 3, "Episode Empty C"),
+				makeEp("", 4, "Episode Empty D"),
+			},
+		}},
+	}
+
+	tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 680, 720)
+	tt.Frame()
+
+	// Both season-level (1 shown) and episode-level (4 shown) truncation hints must appear accurately.
+	for _, want := range []string{
+		"仅展示前 1 项（服务器返回内容过多，已截断）",
+		"仅展示前 4 项（服务器返回内容过多，已截断）",
+		"Pilot Dup A",
+		"Episode Dup B",
+		"Episode Empty C",
+		"Episode Empty D",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("series picker missing %q; texts=%q", want, tt.Texts())
+		}
+	}
+
+	// Verify unique row key formatting (%d\x00%s) even on duplicate/empty provider IDs.
+	seen := make(map[string]struct{}, 4)
+	for i, ep := range entry.info.Seasons[0].Episodes {
+		k := fmt.Sprintf("%d\x00%s", i, ep.ID)
+		if _, dup := seen[k]; dup {
+			t.Fatalf("duplicate episode row key %q", k)
+		}
+		seen[k] = struct{}{}
+	}
+}

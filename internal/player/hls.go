@@ -776,7 +776,7 @@ func hlsAttributeAnchor(attrs string, i int) bool {
 // slice for every match. It stops at the first callback error, and when the
 // value of one attribute has no closing quote (no later match can succeed
 // either) it ends the scan.
-func forEachHLSPreselectURI(attrs string, fn func(value string) error) error {
+func scanHLSPreselectURIs(attrs string, fn func(valueStart, valueEnd int) error) error {
 	for m := 0; m < len(attrs); {
 		// At the start of the text the zero-width '^' anchor lets the name
 		// begin immediately; everywhere else (and at the start when the first
@@ -823,13 +823,50 @@ func forEachHLSPreselectURI(attrs string, fn func(value string) error) error {
 		}
 		valueEnd := valueStart + quote
 		if strings.EqualFold(name, "URI") || strings.EqualFold(name, "SERVER-URI") {
-			if err := fn(attrs[valueStart:valueEnd]); err != nil {
+			if err := fn(valueStart, valueEnd); err != nil {
 				return err
 			}
 		}
 		m = valueEnd + 1
 	}
 	return nil
+}
+
+func forEachHLSPreselectURI(attrs string, fn func(value string) error) error {
+	return scanHLSPreselectURIs(attrs, func(valueStart, valueEnd int) error {
+		return fn(attrs[valueStart:valueEnd])
+	})
+}
+
+func rewriteHLSPreselectURIs(attrs string, fn func(value string) (string, error)) (string, bool, error) {
+	var b strings.Builder
+	last := 0
+	changed := false
+	err := scanHLSPreselectURIs(attrs, func(valueStart, valueEnd int) error {
+		orig := attrs[valueStart:valueEnd]
+		repl, err := fn(orig)
+		if err != nil {
+			return err
+		}
+		if repl != orig {
+			if !changed {
+				b.Grow(len(attrs) + max(0, len(repl)-len(orig)))
+				changed = true
+			}
+			b.WriteString(attrs[last:valueStart])
+			b.WriteString(repl)
+			last = valueEnd
+		}
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if !changed {
+		return attrs, false, nil
+	}
+	b.WriteString(attrs[last:])
+	return b.String(), true, nil
 }
 
 func resolveHLSPreselectTag(line string, base *url.URL, maxBytes int, allowRestricted, sessionKey bool) (string, error) {
@@ -875,26 +912,27 @@ func isRFC2045Token(s string) bool {
 	return true
 }
 
-// validateHLSContentSteeringDataURI validates an inline RFC 2397 data: URI for
-// EXT-X-CONTENT-STEERING SERVER-URI per Apple's HLS Content Steering Spec.
-func validateHLSContentSteeringDataURI(raw string) error {
+// parseHLSContentSteeringDataURI validates and decodes an inline RFC 2397 data:
+// URI for EXT-X-CONTENT-STEERING SERVER-URI per Apple's HLS Content Steering Spec.
+func parseHLSContentSteeringDataURI(raw string) (meta string, isBase64 bool, decoded []byte, err error) {
 	if len(raw) > source.MaxHLSResolvedURILen {
-		return source.ErrHLSPlaylistTooLarge
+		return "", false, nil, source.ErrHLSPlaylistTooLarge
 	}
 	// RFC 2396 §2.4.3 / RFC 2397 §3 forbid unescaped whitespace or control bytes anywhere in the URI.
 	for i := 0; i < len(raw); i++ {
 		if raw[i] <= 0x20 || raw[i] == 0x7f {
-			return source.ErrHLSDisallowedURI
+			return "", false, nil, source.ErrHLSDisallowedURI
 		}
 	}
 	if !isHLSDataURI(raw) {
-		return source.ErrHLSDisallowedURI
+		return "", false, nil, source.ErrHLSDisallowedURI
 	}
-	meta, payload, ok := strings.Cut(raw[len("data:"):], ",")
+	var payload string
+	var ok bool
+	meta, payload, ok = strings.Cut(raw[len("data:"):], ",")
 	if !ok || payload == "" {
-		return source.ErrHLSDisallowedURI
+		return "", false, nil, source.ErrHLSDisallowedURI
 	}
-	isBase64 := false
 	mediaType := ""
 	if meta != "" {
 		typePart := meta
@@ -908,15 +946,15 @@ func validateHLSContentSteeringDataURI(raw string) error {
 			if rawType != "" {
 				rawMain, rawSub, hasSlash := strings.Cut(rawType, "/")
 				if !hasSlash || strings.ContainsRune(rawSub, '/') {
-					return source.ErrHLSDisallowedURI
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
-				decMain, err := url.PathUnescape(rawMain)
-				if err != nil || !isRFC2045Token(decMain) {
-					return source.ErrHLSDisallowedURI
+				decMain, uErr := url.PathUnescape(rawMain)
+				if uErr != nil || !isRFC2045Token(decMain) {
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
-				decSub, err := url.PathUnescape(rawSub)
-				if err != nil || !isRFC2045Token(decSub) {
-					return source.ErrHLSDisallowedURI
+				decSub, uErr := url.PathUnescape(rawSub)
+				if uErr != nil || !isRFC2045Token(decSub) {
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
 				mediaType = strings.ToLower(decMain + "/" + decSub)
 			}
@@ -924,19 +962,19 @@ func validateHLSContentSteeringDataURI(raw string) error {
 			for _, seg := range rawSegs[1:] {
 				k, v, hasEq := strings.Cut(seg, "=")
 				if !hasEq || k == "" || v == "" {
-					return source.ErrHLSDisallowedURI
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
-				decK, err := url.PathUnescape(k)
-				if err != nil || !isRFC2045Token(decK) {
-					return source.ErrHLSDisallowedURI
+				decK, uErr := url.PathUnescape(k)
+				if uErr != nil || !isRFC2045Token(decK) {
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
-				decV, err := url.PathUnescape(v)
-				if err != nil || decV == "" || hasControlByte(decV) {
-					return source.ErrHLSDisallowedURI
+				decV, uErr := url.PathUnescape(v)
+				if uErr != nil || decV == "" || hasControlByte(decV) {
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
 				lowerK := strings.ToLower(decK)
 				if _, dup := seenParams[lowerK]; dup {
-					return source.ErrHLSDisallowedURI
+					return "", false, nil, source.ErrHLSDisallowedURI
 				}
 				seenParams[lowerK] = struct{}{}
 				if lowerK == "charset" {
@@ -945,45 +983,193 @@ func validateHLSContentSteeringDataURI(raw string) error {
 						cs = cs[1 : len(cs)-1]
 					}
 					if !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "utf8") && !strings.EqualFold(cs, "us-ascii") {
-						return source.ErrHLSDisallowedURI
+						return "", false, nil, source.ErrHLSDisallowedURI
 					}
 				}
 			}
 		}
 	}
 	if mediaType != "" && mediaType != "application/vnd.apple.steering-list" && mediaType != "application/json" {
-		return source.ErrHLSDisallowedURI
+		return "", false, nil, source.ErrHLSDisallowedURI
 	}
-	var decoded []byte
 	if isBase64 {
 		enc := payload
 		if strings.ContainsRune(enc, '%') {
-			var err error
 			enc, err = url.PathUnescape(enc)
 			if err != nil {
-				return source.ErrHLSDisallowedURI
+				return "", false, nil, source.ErrHLSDisallowedURI
 			}
 		}
-		var err error
 		decoded, err = base64.StdEncoding.DecodeString(enc)
 		if err != nil {
 			decoded, err = base64.RawStdEncoding.DecodeString(enc)
 			if err != nil {
-				return source.ErrHLSDisallowedURI
+				return "", false, nil, source.ErrHLSDisallowedURI
 			}
 		}
 	} else {
-		unescaped, err := url.PathUnescape(payload)
-		if err != nil {
-			return source.ErrHLSDisallowedURI
+		unescaped, uErr := url.PathUnescape(payload)
+		if uErr != nil {
+			return "", false, nil, source.ErrHLSDisallowedURI
 		}
 		decoded = []byte(unescaped)
 	}
 	trimmed := bytes.TrimSpace(decoded)
 	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-		return source.ErrHLSDisallowedURI
+		return "", false, nil, source.ErrHLSDisallowedURI
 	}
-	return nil
+	return meta, isBase64, trimmed, nil
+}
+
+func encodeHLSContentSteeringDataURI(meta string, isBase64 bool, payload []byte) (string, error) {
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	var out string
+	if isBase64 {
+		out = "data:" + meta + "," + b64
+	} else {
+		out = "data:" + meta + ";base64," + b64
+	}
+	if len(out) > source.MaxHLSResolvedURILen {
+		return "", source.ErrHLSPlaylistTooLarge
+	}
+	return out, nil
+}
+
+// parseAndValidateSteeringManifest parses an HLS Content Steering JSON object,
+// rejecting non-objects, non-string RELOAD-URI values, and duplicate RELOAD-URI
+// keys (which could otherwise let a first-key-wins client observe an unvalidated
+// URL). When RELOAD-URI is present and non-empty, it validates scheme/syntax and
+// (when baseURL != nil or requireBase is true) resolves it against baseURL and
+// enforces public-authority SSRF checks when publicOrigin is true.
+func parseAndValidateSteeringManifest(raw []byte, baseURL *url.URL, publicOrigin, requireBase bool) (map[string]json.RawMessage, string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	manifest := make(map[string]json.RawMessage)
+	reloadKeyCount := 0
+	for dec.More() {
+		kTok, kErr := dec.Token()
+		if kErr != nil {
+			return nil, "", source.ErrHLSDisallowedURI
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, "", source.ErrHLSDisallowedURI
+		}
+		if key == "RELOAD-URI" {
+			reloadKeyCount++
+			if reloadKeyCount > 1 {
+				return nil, "", source.ErrHLSDisallowedURI
+			}
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, "", source.ErrHLSDisallowedURI
+		}
+		manifest[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+
+	rawReload, hasReload := manifest["RELOAD-URI"]
+	if !hasReload {
+		return manifest, "", nil
+	}
+	trimmedReload := bytes.TrimSpace(rawReload)
+	if len(trimmedReload) == 0 || trimmedReload[0] != '"' {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	var reloadURI string
+	if err := json.Unmarshal(trimmedReload, &reloadURI); err != nil {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	reloadURI = strings.TrimSpace(reloadURI)
+	if reloadURI == "" {
+		return manifest, "", nil
+	}
+	if strings.ContainsRune(reloadURI, '\\') || hasControlByte(reloadURI) {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	parsed, err := url.Parse(reloadURI)
+	if err != nil {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if parsed.Scheme != "" && !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if parsed.Opaque != "" {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if baseURL == nil {
+		if requireBase {
+			return nil, "", source.ErrHLSDisallowedURI
+		}
+		if len(reloadURI) > source.MaxHLSResolvedURILen {
+			return nil, "", source.ErrHLSPlaylistTooLarge
+		}
+		if parsed.Scheme != "" {
+			if source.NormalizeMediaHost(parsed.Hostname()) == "" {
+				return nil, "", source.ErrHLSDisallowedURI
+			}
+			if publicOrigin {
+				if _, err := checkPublicHLSAuthority(reloadURI, ""); err != nil {
+					return nil, "", err
+				}
+			}
+		}
+		return manifest, "", nil
+	}
+	resolved := baseURL.ResolveReference(parsed)
+	resolved.Fragment = ""
+	if !strings.EqualFold(resolved.Scheme, "http") && !strings.EqualFold(resolved.Scheme, "https") {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	if resolved.Opaque != "" || source.NormalizeMediaHost(resolved.Hostname()) == "" {
+		return nil, "", source.ErrHLSDisallowedURI
+	}
+	absURL := resolved.String()
+	if len(absURL) > source.MaxHLSResolvedURILen {
+		return nil, "", source.ErrHLSPlaylistTooLarge
+	}
+	if publicOrigin {
+		if _, err := checkPublicHLSAuthority(absURL, ""); err != nil {
+			return nil, "", err
+		}
+	}
+	return manifest, absURL, nil
+}
+
+// validateHLSContentSteeringDataURI validates an inline RFC 2397 data: URI for
+// EXT-X-CONTENT-STEERING SERVER-URI per Apple's HLS Content Steering Spec.
+func validateHLSContentSteeringDataURI(raw string) error {
+	_, _, decoded, err := parseHLSContentSteeringDataURI(raw)
+	if err != nil {
+		return err
+	}
+	_, _, err = parseAndValidateSteeringManifest(decoded, nil, false, false)
+	return err
+}
+
+func validateHLSContentSteeringDataURIWithBase(raw string, base *url.URL, allowRestricted bool) error {
+	_, _, decoded, err := parseHLSContentSteeringDataURI(raw)
+	if err != nil {
+		return err
+	}
+	_, _, err = parseAndValidateSteeringManifest(decoded, base, !allowRestricted, true)
+	return err
 }
 
 func resolveHLSContentSteeringTag(line string, base *url.URL, maxBytes int, allowRestricted bool) (string, error) {
@@ -997,7 +1183,7 @@ func resolveHLSContentSteeringTag(line string, base *url.URL, maxBytes int, allo
 	}
 	if err := forEachHLSPreselectURI(attrs, func(value string) error {
 		if isHLSDataURI(value) {
-			return validateHLSContentSteeringDataURI(value)
+			return validateHLSContentSteeringDataURIWithBase(value, base, allowRestricted)
 		}
 		_, err := resolveHLSPreselectURI(base, value, allowRestricted, false)
 		return err

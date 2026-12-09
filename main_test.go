@@ -11,7 +11,9 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"math"
+	"math/rand/v2"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +36,7 @@ import (
 	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
@@ -4601,6 +4604,245 @@ func BenchmarkIsChannelFavorited_Cold20k(b *testing.B) {
 	})
 }
 
+func BenchmarkIsChannelFavorited_Warm20kNormalized(b *testing.B) {
+	const n = 20000
+	makeChannels := func() []model.Channel {
+		channels := make([]model.Channel, n)
+		for i := range n {
+			channels[i] = model.Channel{
+				model.KeyName:        fmt.Sprintf("Channel %05d", i),
+				model.KeyURL:         fmt.Sprintf("http://example.test/live/%05d.m3u8", i),
+				model.KeyGroupTitle:  fmt.Sprintf("Group %d", i%20),
+				model.KeyEntryID:     fmt.Sprintf("e-%05d", i),
+				model.KeySubChannels: `[{"name":"Backup","url":"http://backup.test/stream.m3u8"}]`,
+			}
+		}
+		return channels
+	}
+	cfgPlain := &model.Config{
+		ID:       "cfg-plain-norm",
+		Title:    "Plain M3U Normalized",
+		Type:     model.ConfigTypeLocal,
+		Channels: makeChannels(),
+	}
+	cfgPlain.NormalizeDefaults()
+
+	cfgHeaders := &model.Config{
+		ID:       "cfg-hdr-norm",
+		Title:    "M3U With Headers Normalized",
+		Type:     model.ConfigTypeRemote,
+		Headers:  map[string]string{"User-Agent": "BenchUA/1.0", "X-Token": "abc"},
+		Channels: makeChannels(),
+	}
+	cfgHeaders.NormalizeDefaults()
+
+	b.Run("PlainM3U", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{cfgPlain.Channels[0].Key(): true, cfgPlain.Channels[n-1].Key(): true}
+		for i := range n {
+			_ = a.isChannelFavorited(cfgPlain, cfgPlain.Channels[i])
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			hits := 0
+			for pass := 0; pass < 2; pass++ {
+				for i := range n {
+					if a.isChannelFavorited(cfgPlain, cfgPlain.Channels[i]) {
+						hits++
+					}
+				}
+			}
+			if hits != 4 {
+				b.Fatalf("hits = %d, want 4", hits)
+			}
+		}
+	})
+	b.Run("WithHeaders", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{
+			source.SnapshotChannelWithSource(cfgHeaders.Channels[0], cfgHeaders).RecomputeKey(): true,
+		}
+		for i := range n {
+			_ = a.isChannelFavorited(cfgHeaders, cfgHeaders.Channels[i])
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			hits := 0
+			for pass := 0; pass < 2; pass++ {
+				for i := range n {
+					if a.isChannelFavorited(cfgHeaders, cfgHeaders.Channels[i]) {
+						hits++
+					}
+				}
+			}
+			if hits != 2 {
+				b.Fatalf("hits = %d, want 2", hits)
+			}
+		}
+	})
+}
+
+func BenchmarkIsChannelFavorited_20kXtreamWithHeaders(b *testing.B) {
+	const n = 20000
+	channels := make([]model.Channel, n)
+	for i := range n {
+		channels[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Xtream %05d", i),
+			model.KeyURL:        fmt.Sprintf("http://xtream.example.test:8080/live/user/pass/%05d.ts", i),
+			model.KeyStreamID:   fmt.Sprintf("%d", i+1),
+			model.KeyGroupTitle: fmt.Sprintf("Group %d", i%20),
+			model.KeyEntryID:    fmt.Sprintf("x-%05d", i),
+		}
+	}
+	cfgXtream := &model.Config{
+		ID:        "cfg-xtream-hdr",
+		Title:     "Xtream With Headers",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://xtream.example.test:8080",
+		Username:  "user",
+		Password:  "pass",
+		Headers: map[string]string{
+			"User-Agent":    "XtreamUA/2.0",
+			"Referer":       "http://xtream.example.test:8080/player",
+			"X-Token":       "tok-123",
+			"Authorization": "Bearer secret",
+		},
+		Channels: channels,
+	}
+	cfgXtream.NormalizeDefaults()
+	favKey := source.SnapshotChannelWithSource(cfgXtream.Channels[0], cfgXtream).RecomputeKey()
+
+	b.Run("Cold", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{favKey: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			clear(a.favoriteLookup)
+			hits := 0
+			for i := range n {
+				if a.isChannelFavorited(cfgXtream, cfgXtream.Channels[i]) {
+					hits++
+				}
+			}
+			if hits != 1 {
+				b.Fatalf("hits = %d, want 1", hits)
+			}
+		}
+	})
+	b.Run("Warm", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{favKey: true}
+		for i := range n {
+			_ = a.isChannelFavorited(cfgXtream, cfgXtream.Channels[i])
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			hits := 0
+			for i := range n {
+				if a.isChannelFavorited(cfgXtream, cfgXtream.Channels[i]) {
+					hits++
+				}
+			}
+			if hits != 1 {
+				b.Fatalf("hits = %d, want 1", hits)
+			}
+		}
+	})
+}
+
+func BenchmarkBuildExportM3U_20kMergedWithHeaders(b *testing.B) {
+	const n = 20000
+	owners := []*model.Config{
+		{
+			ID:        "src-m3u-a",
+			Title:     "Source A",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://a.example.test/list.m3u",
+			Headers: map[string]string{
+				"User-Agent":    "OwnerA/1.0",
+				"Referer":       "https://a.example.test/",
+				"Accept":        "video/*",
+				"Authorization": "Bearer secret-a",
+			},
+		},
+		{
+			ID:        "src-xtream-b",
+			Title:     "Source B",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: "http://xtream-b.example.test:8080",
+			Username:  "u1",
+			Password:  "p1",
+			Headers: map[string]string{
+				"User-Agent": "OwnerB/2.0",
+				"Referer":    "http://xtream-b.example.test:8080/portal",
+				"X-Custom":   "b-val",
+				"Cookie":     "sid=secret-b",
+			},
+		},
+		{
+			ID:        "src-m3u-c",
+			Title:     "Source C",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://c.example.test/list.m3u",
+			Headers: map[string]string{
+				"User-Agent": "OwnerC/3.0",
+				"Accept":     "*/*",
+			},
+		},
+	}
+	mergeCfg := &model.Config{
+		ID:    "cfg-merged-bench",
+		Title: "Merged 20k",
+		Type:  model.ConfigTypeMerge,
+	}
+	channels := make([]model.Channel, n)
+	chCfgIDs := make([]string, n)
+	for i := range n {
+		owner := owners[i%len(owners)]
+		chCfgIDs[i] = owner.ID
+		var streamURL string
+		switch i % 3 {
+		case 1:
+			streamURL = fmt.Sprintf("http://xtream-b.example.test:8080/live/u1/p1/%05d.ts", i)
+		default:
+			streamURL = fmt.Sprintf("https://cdn%d.example.test/live/%05d.m3u8", i%3, i)
+		}
+		ch := model.Channel{
+			model.KeyName:          fmt.Sprintf("Channel %05d", i),
+			model.KeyURL:           streamURL,
+			model.KeyGroupTitle:    fmt.Sprintf("Group %02d", i%20),
+			model.KeyMergeSourceID: owner.ID,
+		}
+		if i%4 == 0 {
+			ch[model.KeyHTTPHeader] = "Accept-Language: zh-CN\nX-Channel: ch"
+		}
+		if i%5 == 0 {
+			alt := model.Channel{
+				model.KeyName: fmt.Sprintf("Channel %05d Alt", i),
+				model.KeyURL:  fmt.Sprintf("https://backup.example.test/live/%05d.m3u8", i),
+			}
+			ch.SetSubChannels([]model.Channel{alt})
+		}
+		channels[i] = ch
+	}
+	a := newApp()
+	a.setConfigs(append([]*model.Config{mergeCfg}, owners...))
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		content, exported, skipped, err := a.buildExportM3U(ctx, mergeCfg, channels, chCfgIDs, nil)
+		if err != nil || exported != n+n/5 || skipped != 0 || len(content) == 0 {
+			b.Fatalf("buildExportM3U = (len=%d exported=%d skipped=%d err=%v)", len(content), exported, skipped, err)
+		}
+	}
+}
+
 func BenchmarkProjectMainCatalog_20k(b *testing.B) {
 	a := newApp()
 	a.configs = make([]*model.Config, 20)
@@ -5541,5 +5783,663 @@ func TestDefaultFileDialogPathsAvoidRelativeAndSystemDirs(t *testing.T) {
 	}
 	if got := defaultSaveDialogPath("backup.json"); got != filepath.Join(home, "backup.json") {
 		t.Fatalf("darwin defaultSaveDialogPath = %q, want %q", got, filepath.Join(home, "backup.json"))
+	}
+}
+
+func TestCE21_RefreshNetworkStatusInvalidatesSystemProxyCache(t *testing.T) {
+	a := newApp()
+	// Route async completion to a drained channel so refreshNetworkStatusAsync's
+	// background goroutine never races with test teardown.
+	var pending sync.WaitGroup
+	a.setWindowHooks(windowHooks{
+		dispatchUI: func(_ uiChange, fn func()) {
+			pending.Add(1)
+			defer pending.Done()
+			_ = fn
+		},
+	})
+	defer func() {
+		a.shutdown()
+		pending.Wait()
+	}()
+
+	now := time.Date(2026, 12, 9, 12, 30, 0, 0, time.UTC)
+	origNow := nativeSysProxyNow
+	nativeSysProxyNow = func() time.Time { return now }
+	defer func() { nativeSysProxyNow = origNow }()
+
+	target := "https://stream.example.test/live/ch1.m3u8"
+	v1 := a.currentPlayerNetEnvVersion()
+	a.storeCachedNativeSystemProxy(target, true, v1)
+	if useProxy, ok := a.lookupCachedNativeSystemProxy(target, v1); !ok || !useProxy {
+		t.Fatalf("expected warm system proxy cache hit before network transition, got (%v, %v)", useProxy, ok)
+	}
+
+	a.refreshNetworkStatusAsync()
+
+	v2 := a.currentPlayerNetEnvVersion()
+	if v2.netStatusReq != v1.netStatusReq+1 {
+		t.Fatalf("netStatusRequest did not advance: %d -> %d", v1.netStatusReq, v2.netStatusReq)
+	}
+	if v2.manualVer != v1.manualVer+1 {
+		t.Fatalf("refreshNetworkStatusAsync did not call invalidateSystemProxyCache: manualVer %d -> %d", v1.manualVer, v2.manualVer)
+	}
+	if _, ok := a.lookupCachedNativeSystemProxy(target, v1); ok {
+		t.Fatal("stale sysProxyCache entry survived refreshNetworkStatusAsync")
+	}
+	if _, ok := a.lookupCachedNativeSystemProxy(target, v2); ok {
+		t.Fatal("unexpected sysProxyCache hit after refreshNetworkStatusAsync")
+	}
+}
+
+func TestIsChannelFavorited_Normalized20kCapAndMergeCtxCache(t *testing.T) {
+	const n = 20000
+	channels := make([]model.Channel, n)
+	for i := range n {
+		channels[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Ch %05d", i),
+			model.KeyURL:        fmt.Sprintf("http://xtream.example.test:8080/live/u/p/%05d.ts", i),
+			model.KeyStreamID:   fmt.Sprintf("%d", i+1),
+			model.KeyGroupTitle: "Live",
+		}
+	}
+	cfg := &model.Config{
+		ID:        "cfg-xtream-20k",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://xtream.example.test:8080",
+		Username:  "u",
+		Password:  "p",
+		Headers:   map[string]string{"User-Agent": "UA/1", "X-Token": "tok"},
+		Channels:  channels,
+	}
+	cfg.NormalizeDefaults()
+
+	a := newApp()
+	defer a.shutdown()
+	fav0 := source.SnapshotChannelWithSource(cfg.Channels[0], cfg).RecomputeKey()
+	favLast := source.SnapshotChannelWithSource(cfg.Channels[n-1], cfg).RecomputeKey()
+	a.favoriteKeys = map[string]bool{fav0: true, favLast: true}
+
+	hits := 0
+	for i := range n {
+		if a.isChannelFavorited(cfg, cfg.Channels[i]) {
+			hits++
+		}
+	}
+	if hits != 2 {
+		t.Fatalf("pass 1 hits = %d, want 2", hits)
+	}
+	if got := len(a.favoriteLookup); got != n {
+		t.Fatalf("favoriteLookup thrashed during 20k scan: len=%d, want %d", got, n)
+	}
+	ctx1 := a.mergeSourceCtxVal
+	if ctx1 == nil || !a.mergeSourceCtxOK {
+		t.Fatal("expected mergeSourceCtx cache populated after Xtream scan")
+	}
+	// Pass 2 reuses both favoriteLookup and cached MergeSourceContext.
+	for i := range n {
+		_ = a.isChannelFavorited(cfg, cfg.Channels[i])
+	}
+	if a.mergeSourceCtxVal != ctx1 {
+		t.Fatal("mergeSourceCtx unexpectedly rebuilt on unchanged config")
+	}
+	// Bumping config rev invalidates both favoriteLookup key and MergeSourceContext cache.
+	cfg.Headers["User-Agent"] = "UA/2"
+	a.bumpConfigRev(cfg.ID)
+	_ = a.isChannelFavorited(cfg, cfg.Channels[0])
+	if a.mergeSourceCtxVal == ctx1 {
+		t.Fatal("mergeSourceCtx not invalidated after bumpConfigRev")
+	}
+}
+
+func TestBuildExportM3U_DifferentialOracle(t *testing.T) {
+	// Independent straightforward reference implementation of buildExportM3U's
+	// non-Stalker route preparation for bit-for-bit differential verification.
+	refBuildExport := func(a *app, cfg *model.Config, channels []model.Channel, chCfgIDs []string, meta *model.PlaylistResult) (string, int, int, error) {
+		var result model.PlaylistResult
+		if meta != nil {
+			result = *meta
+		}
+		result.URLTvgs = exportSafeEPGURLs(result.URLTvgs)
+		perRouteCatchup := cfg != nil && (result.Catchup != "" || result.CatchupSource != "") &&
+			slices.ContainsFunc(channels, func(ch model.Channel) bool {
+				return source.IsDetachedSourceSnapshot(cfg, ch) ||
+					slices.ContainsFunc(ch.SubChannels(), func(sub model.Channel) bool {
+						return source.IsDetachedSourceSnapshot(cfg, sub)
+					})
+			})
+		if perRouteCatchup {
+			result.Catchup, result.CatchupSource = "", ""
+		}
+		prepRoute := func(route model.Channel, owner *model.Config) {
+			if cfg != nil && (cfg.Catchup != "" || cfg.CatchupSource != "") && (meta == nil || perRouteCatchup) {
+				source.ApplySourceCatchupDefaults(route, cfg)
+			}
+			if owner != nil && owner.Type != model.ConfigTypeStalker && !source.IsDetachedSourceSnapshot(owner, route) && len(owner.Headers) > 0 {
+				chHdrs := source.ParseCustomHeaders(route[model.KeyHTTPHeader])
+				hasCh := func(name string) bool {
+					for k := range chHdrs {
+						if strings.EqualFold(strings.TrimSpace(k), name) {
+							return true
+						}
+					}
+					return false
+				}
+				merged := make(map[string]string, len(owner.Headers)+len(chHdrs))
+				setCI := func(k, v string, preserveEmpty bool) {
+					k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+					if k == "" {
+						return
+					}
+					for existing := range merged {
+						if strings.EqualFold(existing, k) {
+							delete(merged, existing)
+							break
+						}
+					}
+					if v == "" && !preserveEmpty {
+						return
+					}
+					merged[k] = v
+				}
+				addedCustom := false
+				ownerKeys := make([]string, 0, len(owner.Headers))
+				for k := range owner.Headers {
+					ownerKeys = append(ownerKeys, k)
+				}
+				slices.Sort(ownerKeys)
+				for _, rawKey := range ownerKeys {
+					k, v := strings.TrimSpace(rawKey), strings.TrimSpace(owner.Headers[rawKey])
+					if k == "" {
+						continue
+					}
+					switch strings.ToLower(k) {
+					case "user-agent":
+						if strings.TrimSpace(route[model.KeyHTTPUserAgent]) == "" && !hasCh("User-Agent") {
+							if v != "" {
+								route[model.KeyHTTPUserAgent] = v
+							} else {
+								setCI("User-Agent", "", true)
+								addedCustom = true
+							}
+						}
+					case "referer":
+						if v != "" && strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" && !hasCh("Referer") {
+							route[model.KeyHTTPReferrer] = v
+						}
+					default:
+						if v != "" && !source.IsCredentialHeader(k) {
+							setCI(k, v, false)
+							addedCustom = true
+						}
+					}
+				}
+				if addedCustom {
+					chKeys := make([]string, 0, len(chHdrs))
+					for k := range chHdrs {
+						chKeys = append(chKeys, k)
+					}
+					slices.Sort(chKeys)
+					for _, k := range chKeys {
+						preserveEmpty := strings.EqualFold(strings.TrimSpace(k), "User-Agent") &&
+							strings.TrimSpace(route[model.KeyHTTPUserAgent]) == ""
+						setCI(k, chHdrs[k], preserveEmpty)
+					}
+					if len(merged) > 0 {
+						keys := make([]string, 0, len(merged))
+						for k := range merged {
+							keys = append(keys, k)
+						}
+						slices.Sort(keys)
+						lines := make([]string, len(keys))
+						for i, k := range keys {
+							if merged[k] == "" {
+								lines[i] = k + ":"
+							} else {
+								lines[i] = k + ": " + merged[k]
+							}
+						}
+						route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
+					}
+				}
+			}
+			rawHdrs := strings.TrimSpace(route[model.KeyHTTPHeader])
+			var parsed map[string]string
+			if rawHdrs != "" {
+				parsed = source.ParseCustomHeaders(rawHdrs)
+			}
+			origCount := len(parsed)
+			scopedRef := strings.TrimSpace(route[model.KeyHTTPReferrer])
+			scopedHdrs := parsed
+			var targets []string
+			for _, u := range []string{route[model.KeyFusionVideo], route.URL(), route[model.KeyFusionAudio]} {
+				if u = strings.TrimSpace(u); u != "" && !slices.Contains(targets, u) {
+					targets = append(targets, u)
+				}
+			}
+			if len(targets) == 0 {
+				if _, isXtream := a.xtreamPortalContextForChannel(owner, route); isXtream {
+					scopedRef = ""
+					scopedHdrs = source.StripCredentialHeaders(scopedHdrs)
+				}
+			} else {
+				for _, targetURL := range targets {
+					scopedRef, scopedHdrs = a.scopePlaybackHeadersForTarget(owner, route, targetURL, scopedRef, scopedHdrs)
+				}
+			}
+			if scopedRef == "" {
+				delete(route, model.KeyHTTPReferrer)
+			} else {
+				route[model.KeyHTTPReferrer] = scopedRef
+			}
+			if rawHdrs != "" {
+				for k := range scopedHdrs {
+					if source.IsCredentialHeader(k) {
+						delete(scopedHdrs, k)
+					}
+				}
+				if len(scopedHdrs) != origCount {
+					if len(scopedHdrs) == 0 {
+						delete(route, model.KeyHTTPHeader)
+					} else {
+						keys := make([]string, 0, len(scopedHdrs))
+						for k := range scopedHdrs {
+							keys = append(keys, k)
+						}
+						slices.Sort(keys)
+						lines := make([]string, len(keys))
+						for i, k := range keys {
+							if v := strings.TrimSpace(scopedHdrs[k]); v == "" {
+								lines[i] = k + ":"
+							} else {
+								lines[i] = k + ": " + v
+							}
+						}
+						route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
+					}
+				}
+			}
+		}
+		result.Channels = make([]model.Channel, len(channels))
+		for i, ch := range channels {
+			owner := cfg
+			if i < len(chCfgIDs) && chCfgIDs[i] != "" {
+				if src := a.findConfigByID(chCfgIDs[i]); src != nil {
+					owner = src
+				}
+			}
+			cp := ch.Clone()
+			prepRoute(cp, owner)
+			if subs := cp.SubChannels(); len(subs) > 0 {
+				for _, sub := range subs {
+					prepRoute(sub, owner)
+				}
+				cp.SetSubChannels(subs)
+			}
+			result.Channels[i] = cp
+		}
+		content, exported, skipped := m3u.ExportM3UWithStats(&result)
+		if exported == 0 {
+			return "", 0, skipped, fmt.Errorf("empty")
+		}
+		return content, exported, skipped, nil
+	}
+
+	owners := []*model.Config{
+		{ID: "plain", Type: model.ConfigTypeLocal},
+		{
+			ID:        "remote-hdr",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://remote.example.test/list.m3u",
+			Catchup:   "append",
+			Headers: map[string]string{
+				"User-Agent":    "OwnerUA/1.0",
+				"Referer":       "https://remote.example.test/ref",
+				"Accept":        "video/*",
+				"Authorization": "Bearer secret",
+			},
+		},
+		{
+			ID:      "owner-clear-ua",
+			Type:    model.ConfigTypeRemote,
+			Headers: map[string]string{"User-Agent": "", "Accept-Language": "en"},
+		},
+		{
+			ID:        "xtream-8080",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: "http://xtream.example.test:8080",
+			Username:  "u1",
+			Password:  "p1",
+			Headers: map[string]string{
+				"User-Agent": "XtreamUA/2",
+				"Referer":    "http://xtream.example.test:8080/app",
+				"Cookie":     "sid=topsecret",
+				"Accept":     "*/*",
+			},
+		},
+		{
+			ID:        "xtream-default-port",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: "https://secure-xt.example.test",
+			Username:  "u2",
+			Password:  "p2",
+			Headers:   map[string]string{"Referer": "https://secure-xt.example.test/watch"},
+		},
+	}
+	mergeCfg := &model.Config{ID: "merge-root", Type: model.ConfigTypeMerge, Catchup: "default"}
+
+	a := newApp()
+	defer a.shutdown()
+	a.setConfigs(append([]*model.Config{mergeCfg}, owners...))
+
+	rng := rand.New(rand.NewPCG(20261209, 1212))
+	urls := []string{
+		"https://cdn.example.test/live/1.m3u8",
+		"http://xtream.example.test:8080/live/u1/p1/100.ts",
+		"http://other-cdn.example.test:8080/live/u1/p1/100.ts",
+		"https://secure-xt.example.test/live/u2/p2/200.ts",
+		"https://secure-xt.example.test:443/live/u2/p2/201.ts",
+		"https://secure-xt.example.test.evil.test/live/202.ts",
+	}
+	chHdrOpts := []string{
+		"",
+		"Accept-Language: zh-CN",
+		"User-Agent:\nAuthorization: Bearer tok",
+		"Referer: https://ch-ref.example.test/\nX-API-Key: secret-key",
+		"Accept:\nAuthorization: Bearer only-cred",
+		"Accept:",
+	}
+	uaOpts := []string{"", "ChUA/1.0"}
+	refOpts := []string{"", "   ", "http://xtream.example.test:8080/p", "https://external.example.test/r"}
+
+	const n = 120
+	channels := make([]model.Channel, n)
+	chCfgIDs := make([]string, n)
+	origSnapshots := make([]model.Channel, n)
+	for i := range n {
+		owner := owners[rng.IntN(len(owners))]
+		chCfgIDs[i] = owner.ID
+		ch := model.Channel{
+			model.KeyName:          fmt.Sprintf("DiffCh-%03d", i),
+			model.KeyURL:           urls[rng.IntN(len(urls))],
+			model.KeyGroupTitle:    fmt.Sprintf("G%d", i%5),
+			model.KeyMergeSourceID: owner.ID,
+		}
+		if h := chHdrOpts[rng.IntN(len(chHdrOpts))]; h != "" {
+			ch[model.KeyHTTPHeader] = h
+		}
+		if ua := uaOpts[rng.IntN(len(uaOpts))]; ua != "" {
+			ch[model.KeyHTTPUserAgent] = ua
+		}
+		if ref := refOpts[rng.IntN(len(refOpts))]; ref != "" {
+			ch[model.KeyHTTPReferrer] = ref
+		}
+		if rng.IntN(5) == 0 {
+			ch[model.KeyIsFusion] = "1"
+			ch[model.KeyFusionVideo] = urls[rng.IntN(len(urls))]
+			ch[model.KeyFusionAudio] = urls[rng.IntN(len(urls))]
+		}
+		if rng.IntN(3) == 0 {
+			alt := model.Channel{
+				model.KeyName: fmt.Sprintf("DiffCh-%03d-Alt", i),
+				model.KeyURL:  urls[rng.IntN(len(urls))],
+			}
+			if h := chHdrOpts[rng.IntN(len(chHdrOpts))]; h != "" {
+				alt[model.KeyHTTPHeader] = h
+			}
+			ch.SetSubChannels([]model.Channel{alt})
+		}
+		channels[i] = ch
+		origSnapshots[i] = ch.Clone()
+	}
+
+	meta := &model.PlaylistResult{Catchup: "default"}
+	gotContent, gotExp, gotSkip, gotErr := a.buildExportM3U(context.Background(), mergeCfg, channels, chCfgIDs, meta)
+	wantContent, wantExp, wantSkip, wantErr := refBuildExport(a, mergeCfg, channels, chCfgIDs, meta)
+	if (gotErr != nil) != (wantErr != nil) || gotExp != wantExp || gotSkip != wantSkip || gotContent != wantContent {
+		t.Fatalf("buildExportM3U diverged from reference oracle:\n  got:  exported=%d skipped=%d err=%v len=%d\n  want: exported=%d skipped=%d err=%v len=%d",
+			gotExp, gotSkip, gotErr, len(gotContent), wantExp, wantSkip, wantErr, len(wantContent))
+	}
+	// Verify buildExportM3U never mutated caller's input channel maps.
+	for i := range n {
+		if !maps.Equal(channels[i], origSnapshots[i]) {
+			t.Fatalf("buildExportM3U mutated caller channel[%d]: got=%v want=%v", i, channels[i], origSnapshots[i])
+		}
+	}
+}
+
+// TestProp_DefaultTabNormalization2048CapAndDialogDir proves three root
+// persistence/platform invariants:
+//  1. Exhaustive 16 visibility bitmasks × 10 persisted defaultTab strings preserve
+//     canonical "频道" storage compatibility and guarantee the resolved default tab
+//     is always a canonical visible tab.
+//  2. 100 randomized large channel-preference maps (N=2,000..4,000 with duplicate
+//     and invalid keys + preserveKey), each evaluated 5 times, converge to an
+//     identical <= 2048 map/order independent of Go map iteration order with
+//     guaranteed preserveKey survival at the newest tail.
+//  3. defaultFileDialogDir / defaultSaveDialogPath / defaultOpenDialogPath return
+//     absolute non-system-dir paths across synthetic OS/home/Documents/Desktop states.
+func TestProp_DefaultTabNormalization2048CapAndDialogDir(t *testing.T) {
+	// Part 1: Exhaustive 16 visibility bitmasks × 10 persisted defaultTab strings = 160 cases.
+	tabInputs := []string{
+		"频道", "主页", "收藏", "配置", "搜索",
+		"", "  频道  ", "home", "garbage-tab", "频道/收藏",
+	}
+	canonicalTabs := map[string]bool{"频道": true, "收藏": true, "配置": true, "搜索": true}
+	checkedTabs := 0
+	for mask := 0; mask < 16; mask++ {
+		showCh := mask&1 != 0
+		showFav := mask&2 != 0
+		showCfg := mask&4 != 0
+		showSearch := mask&8 != 0
+		for _, rawTab := range tabInputs {
+			dto := defaultUISettings().toDTO(220, false)
+			dto.ShowChannelTab = &showCh
+			dto.ShowFavoriteTab = showFav
+			dto.ShowConfigTab = showCfg
+			dto.ShowSearchTab = showSearch
+			dto.DefaultTab = rawTab
+
+			got := dto.toSettings()
+			checkedTabs++
+
+			// At least one tab must remain visible; all-hidden falls back to showChannelTab=true.
+			if !(got.showChannelTab || got.showFavoriteTab || got.showConfigTab || got.showSearchTab) {
+				t.Fatalf("mask=%04b rawTab=%q produced zero visible tabs", mask, rawTab)
+			}
+			if mask == 0 && !got.showChannelTab {
+				t.Fatalf("mask=0000 rawTab=%q did not restore showChannelTab=true", rawTab)
+			}
+			// Canonical storage enum invariant ("主页" display label must NEVER be persisted).
+			if !canonicalTabs[got.defaultTab] {
+				t.Fatalf("mask=%04b rawTab=%q produced non-canonical defaultTab=%q", mask, rawTab, got.defaultTab)
+			}
+			// Visibility invariant: normalized defaultTab must always be visible.
+			if !isDefaultTabVisible(got.defaultTab, got.showChannelTab, got.showFavoriteTab, got.showConfigTab, got.showSearchTab) {
+				t.Fatalf("mask=%04b rawTab=%q resolved hidden defaultTab=%q (vis=%v,%v,%v,%v)",
+					mask, rawTab, got.defaultTab, got.showChannelTab, got.showFavoriteTab, got.showConfigTab, got.showSearchTab)
+			}
+			// Canonical "频道" compatibility & startup tab routing.
+			if strings.TrimSpace(rawTab) == "频道" && got.showChannelTab {
+				if got.defaultTab != "频道" {
+					t.Fatalf("mask=%04b rawTab=%q lost canonical 频道 enum: got=%q", mask, rawTab, got.defaultTab)
+				}
+				if dtoOut := got.toDTO(220, false); dtoOut.DefaultTab != "频道" {
+					t.Fatalf("mask=%04b round-trip DTO changed DefaultTab=%q, want 频道", mask, dtoOut.DefaultTab)
+				}
+				probeApp := &app{settings: got}
+				if tab := probeApp.resolveStartupTab(); tab != "home" {
+					t.Fatalf("mask=%04b resolveStartupTab=%q, want home", mask, tab)
+				}
+			}
+			// Idempotence across DTO round-trip.
+			rt := got.toDTO(220, false).toSettings()
+			if rt.defaultTab != got.defaultTab {
+				t.Fatalf("mask=%04b rawTab=%q not idempotent: %q -> %q", mask, rawTab, got.defaultTab, rt.defaultTab)
+			}
+		}
+	}
+	if checkedTabs != 160 {
+		t.Fatalf("expected 160 defaultTab cases, checked %d", checkedTabs)
+	}
+
+	// Part 2: 100 randomized large channel-preference maps (N=2,000..4,000) × 5 runs each.
+	rng := rand.New(rand.NewPCG(20261209, 505))
+	for trial := range 100 {
+		n := 2000 + rng.IntN(2001)
+		rawASR := make(map[string]string, n+8)
+		rawTrk := make(map[string]int, n+8)
+		preserveKey := fmt.Sprintf("ch-%05d", rng.IntN(n))
+		for i := range n {
+			k := fmt.Sprintf("ch-%05d", i)
+			rawASR[k] = fmt.Sprintf("asr-%d", i%9)
+			rawTrk[k] = i % 6
+			// Inject whitespace-padded duplicates and invalid values.
+			if i%17 == 0 {
+				rawASR[" "+k+" "] = "padded-dup"
+				rawTrk[" "+k+" "] = 99
+			}
+			if i%53 == 0 && k != preserveKey {
+				rawASR[k] = "   " // invalid empty value
+				rawTrk[k] = -1    // invalid negative ordinal
+			}
+		}
+		rawASR[""] = "blank-key"
+		rawASR["   "] = "space-key"
+		rawTrk[""] = 1
+		rawTrk["   "] = 2
+		rawASR[preserveKey] = "preserve-model"
+		rawTrk[preserveKey] = 3
+
+		var refASRMap map[string]string
+		var refASROrder []string
+		var refTrkMap map[string]int
+		var refTrkOrder []string
+
+		for run := range 5 {
+			gotASR, orderASR := normalizeChannelPreferenceMap(maps.Clone(rawASR), func(v string) (string, bool) {
+				v = strings.TrimSpace(v)
+				return v, v != ""
+			})
+			orderASR = capChannelPreferenceMap(gotASR, orderASR, preserveKey)
+			// Re-inject preserveKey if normalization evicted it before capChannelPreferenceMap,
+			// then cap with preserveKey to verify preserveKey always survives capChannelPreferenceMap.
+			gotASR[preserveKey] = "preserve-model"
+			orderASR = capChannelPreferenceMap(gotASR, orderASR, preserveKey)
+
+			gotTrk, orderTrk := normalizeChannelPreferenceMap(maps.Clone(rawTrk), func(v int) (int, bool) {
+				return v, v >= 0
+			})
+			gotTrk[preserveKey] = 3
+			orderTrk = capChannelPreferenceMap(gotTrk, orderTrk, preserveKey)
+
+			if len(gotASR) > maxChannelPreferenceEntries || len(orderASR) != len(gotASR) {
+				t.Fatalf("trial %d run %d ASR cap violated: map=%d order=%d", trial, run, len(gotASR), len(orderASR))
+			}
+			if len(gotTrk) > maxChannelPreferenceEntries || len(orderTrk) != len(gotTrk) {
+				t.Fatalf("trial %d run %d Trk cap violated: map=%d order=%d", trial, run, len(gotTrk), len(orderTrk))
+			}
+			if gotASR[preserveKey] != "preserve-model" || orderASR[len(orderASR)-1] != preserveKey {
+				t.Fatalf("trial %d run %d ASR preserveKey %q did not survive at tail", trial, run, preserveKey)
+			}
+			if gotTrk[preserveKey] != 3 || orderTrk[len(orderTrk)-1] != preserveKey {
+				t.Fatalf("trial %d run %d Trk preserveKey %q did not survive at tail", trial, run, preserveKey)
+			}
+			for k, v := range gotASR {
+				if strings.TrimSpace(k) == "" || v == "" {
+					t.Fatalf("trial %d run %d ASR leaked invalid entry %q=%q", trial, run, k, v)
+				}
+			}
+			for k, v := range gotTrk {
+				if strings.TrimSpace(k) == "" || v < 0 {
+					t.Fatalf("trial %d run %d Trk leaked invalid entry %q=%d", trial, run, k, v)
+				}
+			}
+
+			if run == 0 {
+				refASRMap, refASROrder = gotASR, orderASR
+				refTrkMap, refTrkOrder = gotTrk, orderTrk
+			} else {
+				if !maps.Equal(gotASR, refASRMap) || !slices.Equal(orderASR, refASROrder) {
+					t.Fatalf("trial %d run %d ASR non-deterministic across map iteration order", trial, run)
+				}
+				if !maps.Equal(gotTrk, refTrkMap) || !slices.Equal(orderTrk, refTrkOrder) {
+					t.Fatalf("trial %d run %d Trk non-deterministic across map iteration order", trial, run)
+				}
+			}
+		}
+	}
+
+	// Part 3: defaultFileDialogDir / defaultSaveDialogPath / defaultOpenDialogPath property checks.
+	origGOOS := fileDialogGOOS
+	origHome := fileDialogUserHomeDir
+	origGetenv := fileDialogGetenv
+	t.Cleanup(func() {
+		fileDialogGOOS = origGOOS
+		fileDialogUserHomeDir = origHome
+		fileDialogGetenv = origGetenv
+	})
+	systemDirs := map[string]bool{
+		"/": true, "/bin": true, "/usr": true, "/System": true,
+		`C:\Windows\System32`: true, `c:\windows\system32`: true,
+	}
+	for _, goos := range []string{"darwin", "windows", "linux"} {
+		for _, layout := range []struct {
+			name    string
+			hasDocs bool
+			hasDesk bool
+		}{
+			{"docs+desk", true, true},
+			{"desk-only", false, true},
+			{"home-only", false, false},
+		} {
+			home := t.TempDir()
+			wantDir := home
+			if layout.hasDesk {
+				desk := filepath.Join(home, "Desktop")
+				if err := os.MkdirAll(desk, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				wantDir = desk
+			}
+			if layout.hasDocs {
+				docs := filepath.Join(home, "Documents")
+				if err := os.MkdirAll(docs, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				wantDir = docs
+			}
+			fileDialogGOOS = goos
+			fileDialogUserHomeDir = func() (string, error) { return home, nil }
+			fileDialogGetenv = func(k string) string {
+				if goos == "windows" && k == "USERPROFILE" {
+					return home
+				}
+				return ""
+			}
+			dir := defaultFileDialogDir()
+			if dir != wantDir || !filepath.IsAbs(dir) || systemDirs[dir] {
+				t.Fatalf("%s/%s: defaultFileDialogDir=%q, want absolute non-system %q", goos, layout.name, dir, wantDir)
+			}
+			savePath := defaultSaveDialogPath("export.m3u")
+			wantSave := filepath.Join(wantDir, "export.m3u")
+			if savePath != wantSave || !filepath.IsAbs(savePath) || systemDirs[filepath.Dir(savePath)] {
+				t.Fatalf("%s/%s: defaultSaveDialogPath=%q, want %q", goos, layout.name, savePath, wantSave)
+			}
+			if gotEmpty := defaultSaveDialogPath("   "); gotEmpty != wantDir {
+				t.Fatalf("%s/%s: defaultSaveDialogPath(blank)=%q, want %q", goos, layout.name, gotEmpty, wantDir)
+			}
+			absCustom := filepath.Join(home, "explicit.json")
+			if gotAbs := defaultSaveDialogPath(absCustom); gotAbs != absCustom {
+				t.Fatalf("%s/%s: defaultSaveDialogPath(abs)=%q, want %q", goos, layout.name, gotAbs, absCustom)
+			}
+			openDir := defaultOpenDialogPath()
+			if goos == "windows" && openDir != wantDir {
+				t.Fatalf("%s/%s: defaultOpenDialogPath=%q, want %q", goos, layout.name, openDir, wantDir)
+			}
+			if goos != "windows" && openDir != "" {
+				t.Fatalf("%s/%s: defaultOpenDialogPath=%q, want empty", goos, layout.name, openDir)
+			}
+		}
 	}
 }

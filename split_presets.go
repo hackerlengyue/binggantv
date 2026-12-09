@@ -90,29 +90,25 @@ func (sw *splitWindowUI) presetConfirmArmed() bool {
 }
 
 func (sw *splitWindowUI) isPresetConfirmArmed(kind splitPresetConfirmKind, id string) bool {
-	if sw == nil || sw.presetConfirm == nil {
-		return false
-	}
-	cur := sw.presetConfirm.Get()
-	return cur.kind == kind && cur.id == id
+	return sw != nil && sw.presetConfirm != nil && sw.presetConfirm.Get() == (splitPresetConfirmState{kind: kind, id: id})
 }
 
 func (sw *splitWindowUI) presetConfirmMatches(kind splitPresetConfirmKind, id string) bool {
-	if sw == nil || sw.presetConfirm == nil {
-		return false
+	return sw != nil && sw.presetConfirm != nil && sw.presetConfirm.Peek() == (splitPresetConfirmState{kind: kind, id: id})
+}
+
+func (sw *splitWindowUI) cancelPresetConfirmTimer() {
+	if sw.presetConfirmCancel != nil {
+		sw.presetConfirmCancel()
+		sw.presetConfirmCancel = nil
 	}
-	cur := sw.presetConfirm.Peek()
-	return cur.kind == kind && cur.id == id
 }
 
 func (sw *splitWindowUI) disarmPresetConfirm() {
 	if sw == nil {
 		return
 	}
-	if sw.presetConfirmCancel != nil {
-		sw.presetConfirmCancel()
-		sw.presetConfirmCancel = nil
-	}
+	sw.cancelPresetConfirmTimer()
 	if sw.presetConfirm != nil && sw.presetConfirm.Peek().kind != splitPresetConfirmNone {
 		sw.presetConfirm.Set(splitPresetConfirmState{})
 	}
@@ -122,10 +118,7 @@ func (sw *splitWindowUI) armPresetConfirm(c *ui.Context, kind splitPresetConfirm
 	if sw == nil || sw.presetConfirm == nil {
 		return
 	}
-	if sw.presetConfirmCancel != nil {
-		sw.presetConfirmCancel()
-		sw.presetConfirmCancel = nil
-	}
+	sw.cancelPresetConfirmTimer()
 	target := splitPresetConfirmState{kind: kind, id: id}
 	sw.presetConfirm.Set(target)
 	if c != nil {
@@ -312,32 +305,221 @@ func splitPresetLocalTarget(raw string) bool {
 	return !strings.Contains(raw, "://")
 }
 
-// splitFavoriteForChannel finds the favorite snapshot backing ch.
-func (a *app) splitFavoriteForChannel(ch model.Channel) *model.Favorite {
-	key := ch.Key()
-	url := strings.TrimSpace(ch.URL())
+// splitPresetLookupCache memoizes per-config (byEntryID, byKey) and favorite
+// lookup tables across tiles in a preset save/load and across repeated preset
+// operations against unchanged configs/favorites. Each entry stores a slice
+// index rather than a Channel copy and verifies the live element on hit.
+type splitFavURLName struct{ url, name string }
+
+type splitPresetConfigCacheKey struct {
+	storeEpoch               uint64
+	cfgRev                   int64
+	memRev                   uint64
+	chLen                    int
+	firstPtr                 *model.Channel
+	firstEntryID, lastEntryID string
+}
+
+type splitPresetConfigIndex struct {
+	key              splitPresetConfigCacheKey
+	byEntryID, byKey map[string]int // byKey built lazily on first ChannelKey fallback
+}
+
+type splitPresetFavCacheKey struct {
+	favRev             uint64
+	favLen             int
+	firstPtr           *model.Favorite
+	firstKey, lastKey  string
+}
+
+type splitPresetFavIndex struct {
+	key                         splitPresetFavCacheKey
+	byEntryID, byFavKey, byChKey map[string]int
+	byURLName                   map[splitFavURLName]int
+}
+
+type splitPresetLookupCache struct {
+	configs map[string]*splitPresetConfigIndex
+	favs    *splitPresetFavIndex
+}
+
+func (a *app) splitPresetCacheFor(s *splitWindowState) *splitPresetLookupCache {
+	if s == nil {
+		return &splitPresetLookupCache{}
+	}
+	if s.presetLookup == nil {
+		s.presetLookup = &splitPresetLookupCache{}
+	}
+	return s.presetLookup
+}
+
+func splitPresetInsertFirst[K comparable](m map[K]int, key K, idx int) {
+	if _, exists := m[key]; !exists {
+		m[key] = idx
+	}
+}
+
+func (idx *splitPresetConfigIndex) ensureByKey(channels []model.Channel) {
+	if idx.byKey != nil {
+		return
+	}
+	byKey := make(map[string]int, len(channels))
+	for i := range channels {
+		if k := channels[i].Key(); k != "" {
+			splitPresetInsertFirst(byKey, k, i)
+		}
+	}
+	idx.byKey = byKey
+}
+
+func (a *app) splitPresetConfigIndexFor(cache *splitPresetLookupCache, cfg *model.Config, forceRebuild bool) *splitPresetConfigIndex {
+	key := splitPresetConfigCacheKey{storeEpoch: a.storeEpoch.Load(), cfgRev: cfg.Rev, memRev: a.configRevs[cfg.ID], chLen: len(cfg.Channels)}
+	if n := len(cfg.Channels); n > 0 {
+		key.firstPtr, key.firstEntryID, key.lastEntryID = &cfg.Channels[0], cfg.Channels[0][model.KeyEntryID], cfg.Channels[n-1][model.KeyEntryID]
+	}
+	if cache.configs == nil {
+		cache.configs = make(map[string]*splitPresetConfigIndex, 4)
+	}
+	if !forceRebuild {
+		if existing := cache.configs[cfg.ID]; existing != nil && existing.key == key {
+			return existing
+		}
+	}
+	byEntryID := make(map[string]int, len(cfg.Channels))
+	for i := range cfg.Channels {
+		if eid := cfg.Channels[i].EntryID(); eid != "" {
+			splitPresetInsertFirst(byEntryID, eid, i)
+		}
+	}
+	built := &splitPresetConfigIndex{key: key, byEntryID: byEntryID}
+	cache.configs[cfg.ID] = built
+	return built
+}
+
+func (a *app) splitPresetFavIndexFor(cache *splitPresetLookupCache) *splitPresetFavIndex {
+	key := splitPresetFavCacheKey{favRev: a.favoritesRev, favLen: len(a.favorites)}
+	if n := len(a.favorites); n > 0 {
+		key.firstPtr, key.firstKey, key.lastKey = &a.favorites[0], a.favorites[0].Key, a.favorites[n-1].Key
+	}
+	if cache.favs != nil && cache.favs.key == key {
+		return cache.favs
+	}
+	n := len(a.favorites)
+	idx := &splitPresetFavIndex{
+		key:       key,
+		byEntryID: make(map[string]int, n),
+		byFavKey:  make(map[string]int, n),
+		byChKey:   make(map[string]int, n),
+		byURLName: make(map[splitFavURLName]int, n),
+	}
 	for i := range a.favorites {
 		fav := &a.favorites[i]
-		if key != "" && fav.Channel.Key() == key {
-			return fav
+		if fav.Key != "" {
+			splitPresetInsertFirst(idx.byEntryID, fav.Key, i)
+			splitPresetInsertFirst(idx.byFavKey, fav.Key, i)
 		}
-		if url != "" && strings.TrimSpace(fav.Channel.URL()) == url && fav.Channel.Name() == ch.Name() {
-			return fav
+		if eid := fav.Channel.EntryID(); eid != "" {
+			splitPresetInsertFirst(idx.byEntryID, eid, i)
 		}
+		if chKey := fav.Channel.Key(); chKey != "" {
+			splitPresetInsertFirst(idx.byChKey, chKey, i)
+		}
+		if u := strings.TrimSpace(fav.Channel.URL()); u != "" {
+			splitPresetInsertFirst(idx.byURLName, splitFavURLName{url: u, name: fav.Channel.Name()}, i)
+		}
+	}
+	cache.favs = idx
+	return idx
+}
+
+func splitBestIndex(pos1 int, ok1 bool, pos2 int, ok2 bool) int {
+	best := -1
+	if ok1 {
+		best = pos1
+	}
+	if ok2 && (best < 0 || pos2 < best) {
+		best = pos2
+	}
+	return best
+}
+
+func (a *app) splitFavoriteForChannelCached(cache *splitPresetLookupCache, ch model.Channel) *model.Favorite {
+	if len(a.favorites) == 0 {
+		return nil
+	}
+	idx := a.splitPresetFavIndexFor(cache)
+	var pos1, pos2 int
+	var ok1, ok2 bool
+	if key := ch.Key(); key != "" {
+		pos1, ok1 = idx.byChKey[key]
+	}
+	if u := strings.TrimSpace(ch.URL()); u != "" {
+		pos2, ok2 = idx.byURLName[splitFavURLName{url: u, name: ch.Name()}]
+	}
+	if best := splitBestIndex(pos1, ok1, pos2, ok2); best >= 0 && best < len(a.favorites) {
+		return &a.favorites[best]
 	}
 	return nil
 }
 
-func (a *app) splitPresetRefForSlotInMemory(slot *splitSlot, idx int, readFailedConfigs map[string]bool) (splitPresetSlotRef, bool, error) {
-	if slot == nil || slot.channel == nil || slot.trustedLocalFile {
+// splitFavoriteForChannel finds the favorite snapshot backing ch.
+func (a *app) splitFavoriteForChannel(ch model.Channel) *model.Favorite {
+	s, _ := a.lookupSplitState()
+	return a.splitFavoriteForChannelCached(a.splitPresetCacheFor(s), ch)
+}
+
+// splitPresetLiveSlotSnap captures one visible tile's descriptor before off-thread
+// config hydration so intervening user edits to live tiles cannot silently drop
+// newly assigned unhydrated slots or mix layouts mid-save.
+type splitPresetLiveSlotSnap struct {
+	idx              int
+	channel          model.Channel
+	configID         string
+	trustedLocalFile bool
+	activeRoute      int
+	rawURL           string
+}
+
+type splitPresetLiveSnapshot struct {
+	layoutMode string
+	activeSlot int
+	slots      []splitPresetLiveSlotSnap
+}
+
+func captureSplitPresetLiveSnapshot(s *splitWindowState) splitPresetLiveSnapshot {
+	if s == nil {
+		return splitPresetLiveSnapshot{}
+	}
+	count := splitLayoutSlotCount(s.layoutMode)
+	snap := splitPresetLiveSnapshot{
+		layoutMode: s.layoutMode,
+		activeSlot: clampedSplitActiveSlot(s, s.activeSlot),
+		slots:      make([]splitPresetLiveSlotSnap, 0, count),
+	}
+	for i := 0; i < count; i++ {
+		slot := &s.slots[i]
+		if slot.channel == nil {
+			continue
+		}
+		snap.slots = append(snap.slots, splitPresetLiveSlotSnap{
+			idx:              i,
+			channel:          slot.channel.Clone(),
+			configID:         slot.configID,
+			trustedLocalFile: slot.trustedLocalFile,
+			activeRoute:      slot.activeRoute,
+			rawURL:           splitSlotRawURL(slot),
+		})
+	}
+	return snap
+}
+
+func (a *app) splitPresetRefForSlotSnap(cache *splitPresetLookupCache, slot splitPresetLiveSlotSnap, hydrate bool, readFailedConfigs map[string]bool) (splitPresetSlotRef, bool, error) {
+	if slot.channel == nil || slot.trustedLocalFile || splitPresetLocalTarget(slot.rawURL) {
 		return splitPresetSlotRef{}, false, nil
 	}
-	ch := *slot.channel
-	if splitPresetLocalTarget(splitSlotRawURL(slot)) {
-		return splitPresetSlotRef{}, false, nil
-	}
+	ch := slot.channel
 	ref := splitPresetSlotRef{
-		Slot:        idx,
+		Slot:        slot.idx,
 		EntryID:     ch.EntryID(),
 		ChannelKey:  ch.Key(),
 		DisplayName: ch.Name(),
@@ -345,7 +527,7 @@ func (a *app) splitPresetRefForSlotInMemory(slot *splitSlot, idx int, readFailed
 	}
 	if slot.configID != "" {
 		ref.ConfigID = slot.configID
-		_, _, ok, err := a.resolveSplitPresetSlotInMemory(ref, readFailedConfigs)
+		_, _, ok, err := a.resolveSplitPresetSlotWithCache(cache, ref, hydrate, readFailedConfigs)
 		if err != nil {
 			return splitPresetSlotRef{}, false, err
 		}
@@ -353,7 +535,7 @@ func (a *app) splitPresetRefForSlotInMemory(slot *splitSlot, idx int, readFailed
 			return ref, true, nil
 		}
 	}
-	fav := a.splitFavoriteForChannel(ch)
+	fav := a.splitFavoriteForChannelCached(cache, ch)
 	if fav == nil {
 		return splitPresetSlotRef{}, false, nil
 	}
@@ -369,32 +551,23 @@ func (a *app) splitPresetRefForSlotInMemory(slot *splitSlot, idx int, readFailed
 // browser-sniffed or file-picker tiles that resolve to neither are not. A SQLite read error on
 // a non-archived config fails closed instead of silently dropping the slot.
 func (a *app) splitPresetRefForSlot(slot *splitSlot, idx int) (splitPresetSlotRef, bool, error) {
-	if slot == nil || slot.channel == nil || slot.trustedLocalFile {
-		return splitPresetSlotRef{}, false, nil
-	}
-	if slot.configID != "" {
-		cfg := a.findConfigByID(slot.configID)
-		switch a.hydrateSplitConfigChannels(cfg) {
-		case splitHydrateRestoreBlocked:
-			return splitPresetSlotRef{}, false, errSplitPresetRestorePending
-		case splitHydrateReadErr:
-			return splitPresetSlotRef{}, false, errSplitPresetConfigReadFailed
+	s, _ := a.lookupSplitState()
+	var snap splitPresetLiveSlotSnap
+	if slot != nil && slot.channel != nil {
+		snap = splitPresetLiveSlotSnap{
+			idx: idx, channel: *slot.channel, configID: slot.configID,
+			trustedLocalFile: slot.trustedLocalFile, activeRoute: slot.activeRoute, rawURL: splitSlotRawURL(slot),
 		}
 	}
-	return a.splitPresetRefForSlotInMemory(slot, idx, nil)
+	return a.splitPresetRefForSlotSnap(a.splitPresetCacheFor(s), snap, true, nil)
 }
 
-func (a *app) collectSplitPresetSlotsInMemory(s *splitWindowState, readFailedConfigs map[string]bool) ([]splitPresetSlotRef, int, error) {
-	if s == nil {
-		return nil, 0, nil
-	}
-	refs := make([]splitPresetSlotRef, 0, splitLayoutSlotCount(s.layoutMode))
+func (a *app) collectSplitPresetSlotsFromSnapshot(s *splitWindowState, snap splitPresetLiveSnapshot, hydrate bool, readFailedConfigs map[string]bool) ([]splitPresetSlotRef, int, error) {
+	cache := a.splitPresetCacheFor(s)
+	refs := make([]splitPresetSlotRef, 0, len(snap.slots))
 	skipped := 0
-	for i := 0; i < splitLayoutSlotCount(s.layoutMode); i++ {
-		if s.slots[i].channel == nil {
-			continue
-		}
-		ref, ok, err := a.splitPresetRefForSlotInMemory(&s.slots[i], i, readFailedConfigs)
+	for _, slotSnap := range snap.slots {
+		ref, ok, err := a.splitPresetRefForSlotSnap(cache, slotSnap, hydrate, readFailedConfigs)
 		if err != nil {
 			return nil, skipped, err
 		}
@@ -411,26 +584,7 @@ func (a *app) collectSplitPresetSlotsInMemory(s *splitWindowState, readFailedCon
 // ephemeral/local ones. If any live slot's backing config fails to load from storage, it fails
 // closed and returns that error so saving/overwriting cannot silently drop slots.
 func (a *app) collectSplitPresetSlots(s *splitWindowState) ([]splitPresetSlotRef, int, error) {
-	if s == nil {
-		return nil, 0, nil
-	}
-	refs := make([]splitPresetSlotRef, 0, splitLayoutSlotCount(s.layoutMode))
-	skipped := 0
-	for i := 0; i < splitLayoutSlotCount(s.layoutMode); i++ {
-		if s.slots[i].channel == nil {
-			continue
-		}
-		ref, ok, err := a.splitPresetRefForSlot(&s.slots[i], i)
-		if err != nil {
-			return nil, skipped, err
-		}
-		if ok {
-			refs = append(refs, ref)
-		} else {
-			skipped++
-		}
-	}
-	return refs, skipped, nil
+	return a.collectSplitPresetSlotsFromSnapshot(s, captureSplitPresetLiveSnapshot(s), true, nil)
 }
 
 // splitHydrateStatus distinguishes a readable config from an unavailable (nil/archived) config,
@@ -482,62 +636,94 @@ func (a *app) hydrateSplitConfigChannels(cfg *model.Config) splitHydrateStatus {
 	return splitHydrateOK
 }
 
-// resolveSplitPresetSlotInMemory resolves ref strictly from already-hydrated configs and
-// favorites without touching SQLite. Configs recorded in readFailedConfigs report a read error.
-func (a *app) resolveSplitPresetSlotInMemory(ref splitPresetSlotRef, readFailedConfigs map[string]bool) (model.Channel, string, bool, error) {
+func (a *app) lookupSplitPresetConfigChannel(cache *splitPresetLookupCache, cfg *model.Config, want string, byKey bool) (model.Channel, bool) {
+	if want == "" || len(cfg.Channels) == 0 {
+		return nil, false
+	}
+	lookup := func(forceRebuild bool) (int, bool) {
+		idx := a.splitPresetConfigIndexFor(cache, cfg, forceRebuild)
+		if byKey {
+			idx.ensureByKey(cfg.Channels)
+			pos, ok := idx.byKey[want]
+			return pos, ok
+		}
+		pos, ok := idx.byEntryID[want]
+		return pos, ok
+	}
+	matches := func(ch model.Channel) bool {
+		if byKey {
+			return ch.Key() == want
+		}
+		return ch.EntryID() == want
+	}
+	for _, rebuild := range [...]bool{false, true} {
+		pos, ok := lookup(rebuild)
+		if !ok {
+			return nil, false
+		}
+		if pos < len(cfg.Channels) && matches(cfg.Channels[pos]) {
+			return cfg.Channels[pos], true
+		}
+	}
+	return nil, false
+}
+
+func (a *app) resolveSplitPresetSlotWithCache(cache *splitPresetLookupCache, ref splitPresetSlotRef, hydrate bool, readFailedConfigs map[string]bool) (model.Channel, string, bool, error) {
 	if ref.ConfigID != "" {
 		if readFailedConfigs[ref.ConfigID] {
 			return nil, "", false, errSplitPresetConfigReadFailed
 		}
 		cfg := a.findConfigByID(ref.ConfigID)
-		if cfg == nil || cfg.Archive {
+		if hydrate {
+			switch a.hydrateSplitConfigChannels(cfg) {
+			case splitHydrateRestoreBlocked:
+				return nil, "", false, errSplitPresetRestorePending
+			case splitHydrateReadErr:
+				return nil, "", false, errSplitPresetConfigReadFailed
+			case splitHydrateUnavailable:
+				return nil, "", false, nil
+			}
+		} else if cfg == nil || cfg.Archive || (len(cfg.Channels) == 0 && a.store != nil && !a.channelsLoaded[cfg.ID]) {
 			return nil, "", false, nil
 		}
-		if len(cfg.Channels) == 0 && a.store != nil && !a.channelsLoaded[cfg.ID] {
-			return nil, "", false, nil
+		if ch, ok := a.lookupSplitPresetConfigChannel(cache, cfg, ref.EntryID, false); ok {
+			return ch, cfg.ID, true, nil
 		}
-		var fallback *model.Channel
-		for i := range cfg.Channels {
-			ch := cfg.Channels[i]
-			if ref.EntryID != "" && ch.EntryID() == ref.EntryID {
-				return ch, cfg.ID, true, nil
-			}
-			if ref.ChannelKey != "" && ch.Key() == ref.ChannelKey && fallback == nil {
-				copied := ch
-				fallback = &copied
-			}
-		}
-		if fallback != nil {
-			return *fallback, cfg.ID, true, nil
+		if ch, ok := a.lookupSplitPresetConfigChannel(cache, cfg, ref.ChannelKey, true); ok {
+			return ch, cfg.ID, true, nil
 		}
 		return nil, "", false, nil
 	}
-	for _, fav := range a.favorites {
-		if ref.EntryID != "" && (fav.Key == ref.EntryID || fav.Channel.EntryID() == ref.EntryID) {
-			return fav.Channel, "", true, nil
-		}
-		if ref.ChannelKey != "" && fav.Key == ref.ChannelKey {
-			return fav.Channel, "", true, nil
-		}
+	if len(a.favorites) == 0 {
+		return nil, "", false, nil
+	}
+	favIdx := a.splitPresetFavIndexFor(cache)
+	var pos1, pos2 int
+	var ok1, ok2 bool
+	if ref.EntryID != "" {
+		pos1, ok1 = favIdx.byEntryID[ref.EntryID]
+	}
+	if ref.ChannelKey != "" {
+		pos2, ok2 = favIdx.byFavKey[ref.ChannelKey]
+	}
+	if best := splitBestIndex(pos1, ok1, pos2, ok2); best >= 0 && best < len(a.favorites) {
+		return a.favorites[best].Channel, "", true, nil
 	}
 	return nil, "", false, nil
+}
+
+// resolveSplitPresetSlotInMemory resolves ref strictly from already-hydrated configs and
+// favorites without touching SQLite. Configs recorded in readFailedConfigs report a read error.
+func (a *app) resolveSplitPresetSlotInMemory(ref splitPresetSlotRef, readFailedConfigs map[string]bool) (model.Channel, string, bool, error) {
+	s, _ := a.lookupSplitState()
+	return a.resolveSplitPresetSlotWithCache(a.splitPresetCacheFor(s), ref, false, readFailedConfigs)
 }
 
 // resolveSplitPresetSlot resolves a saved reference against the live configs and favorites, so
 // refreshed subscription tokens, renamed channels and deleted entries are handled correctly.
 func (a *app) resolveSplitPresetSlot(ref splitPresetSlotRef) (model.Channel, string, bool, error) {
-	if ref.ConfigID != "" {
-		cfg := a.findConfigByID(ref.ConfigID)
-		switch a.hydrateSplitConfigChannels(cfg) {
-		case splitHydrateRestoreBlocked:
-			return nil, "", false, errSplitPresetRestorePending
-		case splitHydrateReadErr:
-			return nil, "", false, errSplitPresetConfigReadFailed
-		case splitHydrateUnavailable:
-			return nil, "", false, nil
-		}
-	}
-	return a.resolveSplitPresetSlotInMemory(ref, nil)
+	s, _ := a.lookupSplitState()
+	return a.resolveSplitPresetSlotWithCache(a.splitPresetCacheFor(s), ref, true, nil)
 }
 
 // splitPresetIndex finds a preset by id.
@@ -545,12 +731,7 @@ func splitPresetIndex(s *splitWindowState, id string) int {
 	if s == nil {
 		return -1
 	}
-	for i := range s.presets {
-		if s.presets[i].ID == id {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(s.presets, func(p splitPreset) bool { return p.ID == id })
 }
 
 // splitPresetNameIndex finds a preset by trimmed name, or -1.
@@ -559,12 +740,7 @@ func splitPresetNameIndex(s *splitWindowState, name string) int {
 		return -1
 	}
 	name = strings.TrimSpace(name)
-	for i := range s.presets {
-		if strings.TrimSpace(s.presets[i].Name) == name {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(s.presets, func(p splitPreset) bool { return strings.TrimSpace(p.Name) == name })
 }
 
 // saveSplitPresetCurrent snapshots the current layout. A duplicate name overwrites that preset
@@ -581,12 +757,13 @@ func (a *app) commitSplitPresets(s *splitWindowState, mutate func([]splitPreset)
 	}
 	if s != nil {
 		s.presetMutateGen++
+		s.cancelPresetApplyJob()
 	}
 	a.publishUI(changeSplitLayout)
 	return nil
 }
 
-func (a *app) saveSplitPresetCurrentWithRefs(s *splitWindowState, name string, refs []splitPresetSlotRef, skipped int) (splitPreset, int, error) {
+func (a *app) saveSplitPresetCurrentWithRefs(s *splitWindowState, name, layoutMode string, activeSlot int, refs []splitPresetSlotRef, skipped int) (splitPreset, int, error) {
 	if len(refs) == 0 {
 		return splitPreset{}, skipped, splitPresetError("该布局下没有可保存的画面")
 	}
@@ -600,8 +777,8 @@ func (a *app) saveSplitPresetCurrentWithRefs(s *splitWindowState, name string, r
 		if idx >= 0 {
 			preset := &next[idx]
 			preset.Name = name
-			preset.LayoutMode = s.layoutMode
-			preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
+			preset.LayoutMode = layoutMode
+			preset.ActiveSlot = activeSlot
 			preset.Slots = refs
 			preset.UpdatedAt = now
 			saved = *preset
@@ -610,8 +787,8 @@ func (a *app) saveSplitPresetCurrentWithRefs(s *splitWindowState, name string, r
 		saved = splitPreset{
 			ID:         store.NewID("spr"),
 			Name:       name,
-			LayoutMode: s.layoutMode,
-			ActiveSlot: clampedSplitActiveSlot(s, s.activeSlot),
+			LayoutMode: layoutMode,
+			ActiveSlot: activeSlot,
 			Slots:      refs,
 			UpdatedAt:  now,
 		}
@@ -623,26 +800,42 @@ func (a *app) saveSplitPresetCurrentWithRefs(s *splitWindowState, name string, r
 	return saved, skipped, nil
 }
 
-func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPreset, int, error) {
+func (a *app) prepareSplitPresetSyncMutation(s *splitWindowState, id string, checkRestore bool) (int, error) {
 	if s != nil {
 		s.cancelPresetMutateJob()
+		s.cancelPresetApplyJob()
 	}
-	if a.storeRestorePending.Load() {
-		return splitPreset{}, 0, errSplitPresetRestorePending
+	if checkRestore && a.storeRestorePending.Load() {
+		return -1, errSplitPresetRestorePending
 	}
 	a.reloadSplitPresetsIfNeeded(s)
+	if id == "" {
+		return -1, nil
+	}
+	idx := splitPresetIndex(s, id)
+	if idx < 0 {
+		return -1, splitPresetError("预设不存在")
+	}
+	return idx, nil
+}
+
+func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPreset, int, error) {
+	if _, err := a.prepareSplitPresetSyncMutation(s, "", true); err != nil {
+		return splitPreset{}, 0, err
+	}
 	name, err := splitPresetValidateName(name)
 	if err != nil {
 		return splitPreset{}, 0, err
 	}
-	refs, skipped, err := a.collectSplitPresetSlots(s)
+	snap := captureSplitPresetLiveSnapshot(s)
+	refs, skipped, err := a.collectSplitPresetSlotsFromSnapshot(s, snap, true, nil)
 	if err != nil {
 		return splitPreset{}, skipped, err
 	}
-	return a.saveSplitPresetCurrentWithRefs(s, name, refs, skipped)
+	return a.saveSplitPresetCurrentWithRefs(s, name, snap.layoutMode, snap.activeSlot, refs, skipped)
 }
 
-func (a *app) overwriteSplitPresetWithRefs(s *splitWindowState, id string, refs []splitPresetSlotRef, skipped int) (int, error) {
+func (a *app) overwriteSplitPresetWithRefs(s *splitWindowState, id, layoutMode string, activeSlot int, refs []splitPresetSlotRef, skipped int) (int, error) {
 	idx := splitPresetIndex(s, id)
 	if idx < 0 {
 		return 0, splitPresetError("预设不存在")
@@ -652,10 +845,7 @@ func (a *app) overwriteSplitPresetWithRefs(s *splitWindowState, id string, refs 
 	}
 	err := a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
 		preset := &next[idx]
-		preset.LayoutMode = s.layoutMode
-		preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
-		preset.Slots = refs
-		preset.UpdatedAt = timeNowUnix()
+		preset.LayoutMode, preset.ActiveSlot, preset.Slots, preset.UpdatedAt = layoutMode, activeSlot, refs, timeNowUnix()
 		return next
 	})
 	return skipped, err
@@ -663,35 +853,24 @@ func (a *app) overwriteSplitPresetWithRefs(s *splitWindowState, id string, refs 
 
 // overwriteSplitPreset replaces a preset's saved layout with the current one, keeping its name.
 func (a *app) overwriteSplitPreset(s *splitWindowState, id string) (int, error) {
-	if s != nil {
-		s.cancelPresetMutateJob()
+	if _, err := a.prepareSplitPresetSyncMutation(s, id, true); err != nil {
+		return 0, err
 	}
-	if a.storeRestorePending.Load() {
-		return 0, errSplitPresetRestorePending
-	}
-	a.reloadSplitPresetsIfNeeded(s)
-	idx := splitPresetIndex(s, id)
-	if idx < 0 {
-		return 0, splitPresetError("预设不存在")
-	}
-	refs, skipped, err := a.collectSplitPresetSlots(s)
+	snap := captureSplitPresetLiveSnapshot(s)
+	refs, skipped, err := a.collectSplitPresetSlotsFromSnapshot(s, snap, true, nil)
 	if err != nil {
 		return skipped, err
 	}
-	return a.overwriteSplitPresetWithRefs(s, id, refs, skipped)
+	return a.overwriteSplitPresetWithRefs(s, id, snap.layoutMode, snap.activeSlot, refs, skipped)
 }
 
 // renameSplitPreset renames a preset, rejecting duplicates of another preset.
 func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
-	if s != nil {
-		s.cancelPresetMutateJob()
+	idx, err := a.prepareSplitPresetSyncMutation(s, id, false)
+	if err != nil {
+		return err
 	}
-	a.reloadSplitPresetsIfNeeded(s)
-	idx := splitPresetIndex(s, id)
-	if idx < 0 {
-		return splitPresetError("预设不存在")
-	}
-	name, err := splitPresetValidateName(name)
+	name, err = splitPresetValidateName(name)
 	if err != nil {
 		return err
 	}
@@ -699,21 +878,16 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 		return splitPresetError("已存在同名预设")
 	}
 	return a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
-		next[idx].Name = name
-		next[idx].UpdatedAt = timeNowUnix()
+		next[idx].Name, next[idx].UpdatedAt = name, timeNowUnix()
 		return next
 	})
 }
 
 // deleteSplitPreset removes one saved preset.
 func (a *app) deleteSplitPreset(s *splitWindowState, id string) error {
-	if s != nil {
-		s.cancelPresetMutateJob()
-	}
-	a.reloadSplitPresetsIfNeeded(s)
-	idx := splitPresetIndex(s, id)
-	if idx < 0 {
-		return splitPresetError("预设不存在")
+	idx, err := a.prepareSplitPresetSyncMutation(s, id, false)
+	if err != nil {
+		return err
 	}
 	return a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
 		return slices.Delete(next, idx, idx+1)
@@ -782,15 +956,22 @@ func (a *app) unhydratedSplitConfigsForPreset(preset splitPreset) []*model.Confi
 	return a.unhydratedSplitConfigsByIDs(ids)
 }
 
-func (a *app) unhydratedSplitConfigsForLiveSlots(s *splitWindowState) []*model.Config {
-	if s == nil {
-		return nil
+func (a *app) readAndValidateSplitConfigOffThread(st *store.Store, expectedEpoch uint64, target configChannelLoad) (*model.Config, error) {
+	fresh, err := a.readSplitConfigOffThread(st, expectedEpoch, target.id)
+	if err != nil {
+		return nil, err
 	}
-	count := splitLayoutSlotCount(s.layoutMode)
-	ids := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		slot := &s.slots[i]
-		if slot.channel != nil && !slot.trustedLocalFile && slot.configID != "" && !splitPresetLocalTarget(splitSlotRawURL(slot)) {
+	if fresh == nil || fresh.ID != target.id || fresh.Archive || fresh.Rev < target.rev {
+		return nil, store.ErrConfigConflict
+	}
+	fresh.NormalizeDefaults()
+	return fresh, nil
+}
+
+func (a *app) unhydratedSplitConfigsForSnapshot(snap splitPresetLiveSnapshot) []*model.Config {
+	ids := make([]string, 0, len(snap.slots))
+	for _, slot := range snap.slots {
+		if slot.channel != nil && !slot.trustedLocalFile && slot.configID != "" && !splitPresetLocalTarget(slot.rawURL) {
 			ids = append(ids, slot.configID)
 		}
 	}
@@ -832,10 +1013,13 @@ func (a *app) hydrateSplitConfigsOffThread(
 	if s == nil || a.isShuttingDown() {
 		return
 	}
-	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
+	notifyBlocked := func(cur *splitWindowState) {
 		if onRestoreBlocked != nil {
-			onRestoreBlocked(s)
+			onRestoreBlocked(cur)
 		}
+	}
+	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
+		notifyBlocked(s)
 		return
 	}
 	if !a.beginStoreWrite() {
@@ -843,17 +1027,14 @@ func (a *app) hydrateSplitConfigsOffThread(
 	}
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
 		a.endStoreWrite()
-		if onRestoreBlocked != nil {
-			onRestoreBlocked(s)
-		}
+		notifyBlocked(s)
 		return
 	}
-	jobs := make([]splitAsyncConfigHydrateJob, 0, len(configs))
-	for _, cfg := range configs {
-		jobs = append(jobs, splitAsyncConfigHydrateJob{target: a.captureConfigChannelLoad(cfg)})
+	jobs := make([]splitAsyncConfigHydrateJob, len(configs))
+	for i, cfg := range configs {
+		jobs[i].target = a.captureConfigChannelLoad(cfg)
 	}
-	winGen := s.windowGen
-	st := a.store
+	winGen, st := s.windowGen, a.store
 	ctx, cancel := context.WithCancel(a.baseContext())
 	if setCancel != nil {
 		setCancel(cancel)
@@ -865,16 +1046,7 @@ func (a *app) hydrateSplitConfigsOffThread(
 			if ctx.Err() != nil || a.isShuttingDown() {
 				return
 			}
-			fresh, err := a.readSplitConfigOffThread(st, expectedEpoch, jobs[i].target.id)
-			if err == nil {
-				if fresh == nil || fresh.ID != jobs[i].target.id || fresh.Archive || fresh.Rev < jobs[i].target.rev {
-					err = store.ErrConfigConflict
-				} else {
-					fresh.NormalizeDefaults()
-				}
-			}
-			jobs[i].fresh = fresh
-			jobs[i].err = err
+			jobs[i].fresh, jobs[i].err = a.readAndValidateSplitConfigOffThread(st, expectedEpoch, jobs[i].target)
 		}
 		if ctx.Err() != nil || a.isShuttingDown() {
 			return
@@ -888,48 +1060,40 @@ func (a *app) hydrateSplitConfigsOffThread(
 				return
 			}
 			if a.store != st || a.splitRestoreBarrierBlocksEpoch(cur, expectedEpoch) {
-				if onRestoreBlocked != nil {
-					onRestoreBlocked(cur)
-				}
+				notifyBlocked(cur)
 				return
 			}
 			var readFailed map[string]bool
+			markFailed := func(id string) {
+				if readFailed == nil {
+					readFailed = make(map[string]bool)
+				}
+				readFailed[id] = true
+			}
 			for _, job := range jobs {
 				if a.channelsLoaded[job.target.id] {
 					continue
 				}
 				if job.err != nil {
 					if errors.Is(job.err, errStoreRestorePending) || a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
-						if onRestoreBlocked != nil {
-							onRestoreBlocked(cur)
-						}
+						notifyBlocked(cur)
 						return
 					}
-					if errors.Is(job.err, sql.ErrNoRows) {
-						continue
+					if !errors.Is(job.err, sql.ErrNoRows) {
+						markFailed(job.target.id)
 					}
-					if readFailed == nil {
-						readFailed = make(map[string]bool)
-					}
-					readFailed[job.target.id] = true
 					continue
 				}
 				if !a.configChannelLoadCurrent(job.target) {
-					if curCfg := a.findConfigByID(job.target.id); curCfg == nil || curCfg.Archive {
-						continue
+					if curCfg := a.findConfigByID(job.target.id); curCfg != nil && !curCfg.Archive {
+						markFailed(job.target.id)
 					}
-					if readFailed == nil {
-						readFailed = make(map[string]bool)
-					}
-					readFailed[job.target.id] = true
 					continue
 				}
 				a.installConfigChannels(job.target.id, job.target.rev, job.fresh)
 			}
 			if a.splitRestoreBarrierBlocksEpoch(cur, expectedEpoch) {
-				if onRestoreBlocked != nil {
-					onRestoreBlocked(cur)
-				}
+				notifyBlocked(cur)
 				return
 			}
 			onReady(cur, readFailed)
@@ -943,8 +1107,11 @@ func (a *app) commitResolvedSplitPreset(s *splitWindowState, preset splitPreset,
 	count := splitLayoutSlotCount(preset.LayoutMode)
 	a.clearSplitSlots()
 	a.setSplitLayoutMode(preset.LayoutMode)
+	// Keep all slots muted while populating so no transient unmute happens before
+	// the preset's audio owner and globalMute policy are applied below.
+	s.activeSlot = -1
 	for _, r := range resolved {
-		a.assignSplitSlotChannelAtRoute(r.slot, r.configID, r.channel, r.route, false)
+		a.assignSplitSlotChannelInternal(r.slot, r.configID, r.channel, r.route, false, nil, false, false)
 	}
 	for i := range s.slots {
 		s.slots[i].claimAudioOnStart = false
@@ -955,54 +1122,20 @@ func (a *app) commitResolvedSplitPreset(s *splitWindowState, preset splitPreset,
 	}
 	a.clearDeferredSplitAudioHandoff(s)
 	a.noteSplitAudioChoice(s)
-	if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+	if !s.globalMuted && (splitAnySlotAttached(s) || splitAnySlotLoading(s)) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
 	a.publishUI(changeSplitLayout | changeSplitTiles)
 }
 
-func (a *app) applySplitPresetInMemory(s *splitWindowState, preset splitPreset, expectedEpoch uint64, readFailedConfigs map[string]bool) (loaded, missing, readFailed int, restoreAborted bool) {
-	count := splitLayoutSlotCount(preset.LayoutMode)
-	if s == nil || count == 0 {
-		return 0, len(preset.Slots), 0, false
-	}
-	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
-		return 0, 0, 0, true
-	}
-	resolved := make([]resolvedSplitPresetSlot, 0, len(preset.Slots))
-	for _, ref := range preset.Slots {
-		if ref.Slot < 0 || ref.Slot >= count {
-			missing++
-			continue
-		}
-		ch, cfgID, ok, err := a.resolveSplitPresetSlotInMemory(ref, readFailedConfigs)
-		if err != nil {
-			if errors.Is(err, errSplitPresetRestorePending) || errors.Is(err, errStoreRestorePending) {
-				return 0, 0, 0, true
-			}
-			readFailed++
-			continue
-		}
-		if !ok || ch == nil {
-			missing++
-			continue
-		}
-		resolved = append(resolved, resolvedSplitPresetSlot{
-			slot:     ref.Slot,
-			configID: cfgID,
-			channel:  ch.Clone(),
-			route:    ref.Route,
-		})
-	}
-	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
-		return 0, 0, 0, true
-	}
-	a.commitResolvedSplitPreset(s, preset, resolved)
-	return len(resolved), missing, readFailed, false
+func splitPresetEqual(a, b splitPreset) bool {
+	return a.ID == b.ID && a.Name == b.Name && a.LayoutMode == b.LayoutMode &&
+		a.ActiveSlot == b.ActiveSlot && a.UpdatedAt == b.UpdatedAt &&
+		slices.Equal(a.Slots, b.Slots)
 }
 
-func (a *app) loadSplitPresetChecked(s *splitWindowState, preset splitPreset, expectedEpoch uint64) (loaded, missing, readFailed int, restoreAborted bool) {
+func (a *app) applySplitPresetCore(s *splitWindowState, preset splitPreset, expectedEpoch uint64, hydrate, cancelBeforeCommit bool, readFailedConfigs map[string]bool) (loaded, missing, readFailed int, restoreAborted bool) {
 	count := splitLayoutSlotCount(preset.LayoutMode)
 	if s == nil || count == 0 {
 		return 0, len(preset.Slots), 0, false
@@ -1010,14 +1143,15 @@ func (a *app) loadSplitPresetChecked(s *splitWindowState, preset splitPreset, ex
 	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
 		return 0, 0, 0, true
 	}
+	cache := a.splitPresetCacheFor(s)
 	resolved := make([]resolvedSplitPresetSlot, 0, len(preset.Slots))
 	for _, ref := range preset.Slots {
 		if ref.Slot < 0 || ref.Slot >= count {
 			missing++
 			continue
 		}
-		ch, cfgID, ok, err := a.resolveSplitPresetSlot(ref)
-		if errors.Is(err, errSplitPresetRestorePending) || errors.Is(err, errStoreRestorePending) || a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
+		ch, cfgID, ok, err := a.resolveSplitPresetSlotWithCache(cache, ref, hydrate, readFailedConfigs)
+		if errors.Is(err, errSplitPresetRestorePending) || errors.Is(err, errStoreRestorePending) || (hydrate && a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch)) {
 			return 0, 0, 0, true
 		}
 		if err != nil {
@@ -1038,9 +1172,19 @@ func (a *app) loadSplitPresetChecked(s *splitWindowState, preset splitPreset, ex
 	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
 		return 0, 0, 0, true
 	}
-	s.cancelPresetApplyJob()
+	if cancelBeforeCommit {
+		s.cancelPresetApplyJob()
+	}
 	a.commitResolvedSplitPreset(s, preset, resolved)
 	return len(resolved), missing, readFailed, false
+}
+
+func (a *app) applySplitPresetInMemory(s *splitWindowState, preset splitPreset, expectedEpoch uint64, readFailedConfigs map[string]bool) (loaded, missing, readFailed int, restoreAborted bool) {
+	return a.applySplitPresetCore(s, preset, expectedEpoch, false, false, readFailedConfigs)
+}
+
+func (a *app) loadSplitPresetChecked(s *splitWindowState, preset splitPreset, expectedEpoch uint64) (loaded, missing, readFailed int, restoreAborted bool) {
+	return a.applySplitPresetCore(s, preset, expectedEpoch, true, true, nil)
 }
 
 // loadSplitPreset applies a preset to the window: it validates the store restore barrier and
@@ -1050,6 +1194,26 @@ func (a *app) loadSplitPresetChecked(s *splitWindowState, preset splitPreset, ex
 func (a *app) loadSplitPreset(s *splitWindowState, preset splitPreset) (loaded, missing, readFailed int) {
 	loaded, missing, readFailed, _ = a.loadSplitPresetChecked(s, preset, a.storeEpoch.Load())
 	return loaded, missing, readFailed
+}
+
+// ensureSplitPresetsReadyForEpoch checks the restore/epoch barrier and lazily loads
+// the cached preset list when needed. It returns (expectedEpoch, true) on success.
+func (a *app) ensureSplitPresetsReadyForEpoch(s *splitWindowState) (uint64, bool) {
+	expectedEpoch := a.storeEpoch.Load()
+	if s.presetsLoaded {
+		expectedEpoch = s.presetsEpoch
+	}
+	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
+		return 0, false
+	}
+	if !s.presetsLoaded {
+		a.reloadSplitPresetsIfNeeded(s)
+		if !s.presetsLoaded || a.splitRestoreBarrierBlocksEpoch(s, s.presetsEpoch) {
+			return 0, false
+		}
+		expectedEpoch = s.presetsEpoch
+	}
+	return expectedEpoch, true
 }
 
 func (a *app) reportSplitPresetApplyNotice(preset splitPreset, missing, readFailed int) {
@@ -1063,81 +1227,87 @@ func (a *app) reportSplitPresetApplyNotice(preset splitPreset, missing, readFail
 	}
 }
 
+func (a *app) reportSplitPresetSaveNotice(lang, name string, existed bool, skipped int) {
+	if !existed {
+		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已保存预设「%s」", name))
+	} else {
+		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已更新预设「%s」", name))
+	}
+	if skipped > 0 {
+		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已跳过 %d 个临时/本地画面", skipped))
+	}
+}
+
 // loadSplitPresetByID loads one preset and reports a partial resolution to the split window.
 // When a UI dispatcher is installed and the preset references unhydrated SQLite configs, channel
-// hydration runs off the UI thread guarded by s.presetApplyGen and the store epoch; existing
-// split tiles stay intact until hydration succeeds under the current epoch.
+// hydration runs off the UI thread guarded by s.presetApplyGen, s.presetMutateGen, s.slotMutateGen,
+// target preset identity, and the store epoch; existing split tiles stay intact until hydration
+// succeeds under the current state.
 func (a *app) loadSplitPresetByID(s *splitWindowState, id string) {
 	if s == nil {
 		return
 	}
-	expectedEpoch := a.storeEpoch.Load()
-	if s.presetsLoaded {
-		expectedEpoch = s.presetsEpoch
-	}
-	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
+	expectedEpoch, ok := a.ensureSplitPresetsReadyForEpoch(s)
+	if !ok {
 		s.cancelPresetApplyJob()
 		a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
 		return
-	}
-	if !s.presetsLoaded {
-		a.reloadSplitPresetsIfNeeded(s)
-		if !s.presetsLoaded || a.splitRestoreBarrierBlocksEpoch(s, s.presetsEpoch) {
-			s.cancelPresetApplyJob()
-			a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
-			return
-		}
-		expectedEpoch = s.presetsEpoch
 	}
 	idx := splitPresetIndex(s, id)
 	if idx < 0 {
 		return
 	}
 	preset := s.presets[idx]
+	preset.Slots = slices.Clone(preset.Slots)
 	s.cancelPresetApplyJob()
 	applyGen := s.presetApplyGen
+	mutateGen := s.presetMutateGen
+	slotGen := s.slotMutateGen
+	presetStillCurrent := func(cur *splitWindowState) bool {
+		if cur.presetApplyGen != applyGen || cur.presetMutateGen != mutateGen || cur.slotMutateGen != slotGen {
+			return false
+		}
+		curIdx := splitPresetIndex(cur, preset.ID)
+		return curIdx >= 0 && splitPresetEqual(cur.presets[curIdx], preset)
+	}
 
-	unhydrated := a.unhydratedSplitConfigsForPreset(preset)
-	if len(unhydrated) > 0 && a.hasDispatcher() {
+	finishApply := func(cur *splitWindowState, missing, readFailed int, aborted bool) {
+		if aborted {
+			a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
+			return
+		}
+		cur.presetMenuOpen = false
+		a.publishUI(changeSplitLayout)
+		a.reportSplitPresetApplyNotice(preset, missing, readFailed)
+	}
+
+	if unhydrated := a.unhydratedSplitConfigsForPreset(preset); len(unhydrated) > 0 && a.hasDispatcher() {
 		s.presetMenuOpen = false
 		a.publishUI(changeSplitLayout)
 		a.hydrateSplitConfigsOffThread(
-			s,
-			unhydrated,
-			expectedEpoch,
+			s, unhydrated, expectedEpoch,
 			func(cancel context.CancelFunc) { s.presetApplyCancel = cancel },
 			func(cur *splitWindowState) bool {
-				if cur.presetApplyGen != applyGen {
+				if !presetStillCurrent(cur) {
 					return false
 				}
 				cur.presetApplyCancel = nil
 				return true
 			},
-			func(_ *splitWindowState) {
-				a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
-			},
+			func(_ *splitWindowState) { a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入...")) },
 			func(cur *splitWindowState, readFailedConfigs map[string]bool) {
-				_, missing, readFailed, aborted := a.applySplitPresetInMemory(cur, preset, expectedEpoch, readFailedConfigs)
-				if aborted {
-					a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
+				if !presetStillCurrent(cur) {
 					return
 				}
-				cur.presetMenuOpen = false
-				a.publishUI(changeSplitLayout)
-				a.reportSplitPresetApplyNotice(preset, missing, readFailed)
+				_, missing, readFailed, aborted := a.applySplitPresetInMemory(cur, preset, expectedEpoch, readFailedConfigs)
+				finishApply(cur, missing, readFailed, aborted)
 			},
 		)
 		return
 	}
 
 	_, missing, readFailed, aborted := a.loadSplitPresetChecked(s, preset, expectedEpoch)
-	if aborted {
-		a.setInfoNoticeFor(winScopeSplit, i18n.T(a.settings.language, "正在导入..."))
-		return
-	}
-	s.presetMenuOpen = false
-	a.publishUI(changeSplitLayout)
-	a.reportSplitPresetApplyNotice(preset, missing, readFailed)
+	finishApply(s, missing, readFailed, aborted)
 }
 
 func (a *app) setSplitPresetModal(s *splitWindowState, open bool, mode splitPresetModalMode, id, name string) {
@@ -1146,13 +1316,9 @@ func (a *app) setSplitPresetModal(s *splitWindowState, open bool, mode splitPres
 	}
 	s.cancelPresetMutateJob()
 	if open {
-		s.presetMenuOpen = false
-		s.presetModalMode = mode
+		s.presetMenuOpen, s.presetModalMode = false, mode
 	}
-	s.presetModalOpen = open
-	s.presetModalName = name
-	s.presetModalID = id
-	s.presetModalErr = ""
+	s.presetModalOpen, s.presetModalName, s.presetModalID, s.presetModalErr = open, name, id, ""
 	a.publishUI(changeSplitLayout)
 }
 
@@ -1172,6 +1338,47 @@ func (a *app) closeSplitPresetModal(s *splitWindowState) {
 	a.setSplitPresetModal(s, false, splitPresetModalSave, "", "")
 }
 
+// runSplitPresetHydratedMutation captures an atomic snapshot of the live split layout
+// and slots before any off-thread SQLite config hydration, then invokes commit with the
+// resolved slot references (either asynchronously after hydration or synchronously when
+// all referenced configs are already cached or headless).
+func (a *app) runSplitPresetHydratedMutation(
+	s *splitWindowState,
+	expectedEpoch uint64,
+	extraCurrent func(*splitWindowState) bool,
+	onRestoreBlocked func(*splitWindowState),
+	commit func(cur *splitWindowState, snap splitPresetLiveSnapshot, refs []splitPresetSlotRef, skipped int, collectErr error),
+) {
+	snap := captureSplitPresetLiveSnapshot(s)
+	unhydrated := a.unhydratedSplitConfigsForSnapshot(snap)
+	s.cancelPresetMutateJob()
+	s.cancelPresetApplyJob()
+	if len(unhydrated) > 0 && a.hasDispatcher() {
+		mutateGen := s.presetMutateGen
+		a.hydrateSplitConfigsOffThread(
+			s,
+			unhydrated,
+			expectedEpoch,
+			func(cancel context.CancelFunc) { s.presetMutateCancel = cancel },
+			func(cur *splitWindowState) bool {
+				if cur.presetMutateGen != mutateGen || (extraCurrent != nil && !extraCurrent(cur)) {
+					return false
+				}
+				cur.presetMutateCancel = nil
+				return true
+			},
+			onRestoreBlocked,
+			func(cur *splitWindowState, readFailedConfigs map[string]bool) {
+				refs, skipped, cErr := a.collectSplitPresetSlotsFromSnapshot(cur, snap, false, readFailedConfigs)
+				commit(cur, snap, refs, skipped, cErr)
+			},
+		)
+		return
+	}
+	refs, skipped, cErr := a.collectSplitPresetSlotsFromSnapshot(s, snap, true, nil)
+	commit(s, snap, refs, skipped, cErr)
+}
+
 // submitSplitPresetModal validates and applies the Save/Rename dialog. When a dispatcher is
 // installed and saving references unhydrated SQLite configs, channel hydration runs off the UI
 // thread before persisting the preset.
@@ -1185,8 +1392,7 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 		s.presetModalErr = splitPresetErrorText(tr, err)
 		return
 	}
-	switch s.presetModalMode {
-	case splitPresetModalRename:
+	if s.presetModalMode == splitPresetModalRename {
 		if err := a.renameSplitPreset(s, s.presetModalID, name); err != nil {
 			s.presetModalErr = splitPresetErrorText(tr, err)
 			return
@@ -1195,111 +1401,55 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 		a.publishUI(changeSplitLayout)
 		a.closeSplitPresetModal(s)
 		return
-	default:
-		expectedEpoch := a.storeEpoch.Load()
-		if s.presetsLoaded {
-			expectedEpoch = s.presetsEpoch
-		}
-		if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
-			s.presetModalErr = splitPresetErrorText(tr, errSplitPresetRestorePending)
-			a.publishUI(changeSplitLayout)
-			return
-		}
-		if !s.presetsLoaded {
-			a.reloadSplitPresetsIfNeeded(s)
-			if !s.presetsLoaded || a.splitRestoreBarrierBlocksEpoch(s, s.presetsEpoch) {
-				s.presetModalErr = splitPresetErrorText(tr, errSplitPresetRestorePending)
-				a.publishUI(changeSplitLayout)
+	}
+	expectedEpoch, ok := a.ensureSplitPresetsReadyForEpoch(s)
+	if !ok {
+		s.presetModalErr = splitPresetErrorText(tr, errSplitPresetRestorePending)
+		a.publishUI(changeSplitLayout)
+		return
+	}
+	if idx := splitPresetNameIndex(s, name); idx < 0 && len(s.presets) >= maxSplitPresets {
+		s.presetModalErr = i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets)
+		a.publishUI(changeSplitLayout)
+		return
+	}
+	setModalErr := func(cur *splitWindowState, msg string) {
+		cur.presetModalErr = msg
+		a.publishUI(changeSplitLayout)
+	}
+	a.runSplitPresetHydratedMutation(
+		s,
+		expectedEpoch,
+		func(cur *splitWindowState) bool { return cur.presetModalOpen && cur.presetModalMode == splitPresetModalSave },
+		func(cur *splitWindowState) {
+			setModalErr(cur, splitPresetErrorText(i18n.Translator(a.settings.language), errSplitPresetRestorePending))
+		},
+		func(cur *splitWindowState, snap splitPresetLiveSnapshot, refs []splitPresetSlotRef, skipped int, collectErr error) {
+			trNow := i18n.Translator(a.settings.language)
+			validName, vErr := splitPresetValidateName(cur.presetModalName)
+			if vErr != nil {
+				setModalErr(cur, splitPresetErrorText(trNow, vErr))
 				return
 			}
-			expectedEpoch = s.presetsEpoch
-		}
-		if idx := splitPresetNameIndex(s, name); idx < 0 && len(s.presets) >= maxSplitPresets {
-			s.presetModalErr = i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets)
+			if collectErr != nil {
+				setModalErr(cur, splitPresetErrorText(trNow, collectErr))
+				return
+			}
+			existed := splitPresetNameIndex(cur, validName) >= 0
+			preset, skipped, sErr := a.saveSplitPresetCurrentWithRefs(cur, validName, snap.layoutMode, snap.activeSlot, refs, skipped)
+			if errors.Is(sErr, errSplitPresetLimitReached) {
+				setModalErr(cur, i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets))
+				return
+			}
+			if sErr != nil {
+				setModalErr(cur, splitPresetErrorText(trNow, sErr))
+				return
+			}
+			a.reportSplitPresetSaveNotice(a.settings.language, preset.Name, existed, skipped)
 			a.publishUI(changeSplitLayout)
-			return
-		}
-		unhydrated := a.unhydratedSplitConfigsForLiveSlots(s)
-		s.cancelPresetMutateJob()
-		if len(unhydrated) > 0 && a.hasDispatcher() {
-			mutateGen := s.presetMutateGen
-			a.hydrateSplitConfigsOffThread(
-				s,
-				unhydrated,
-				expectedEpoch,
-				func(cancel context.CancelFunc) { s.presetMutateCancel = cancel },
-				func(cur *splitWindowState) bool {
-					if cur.presetMutateGen != mutateGen || !cur.presetModalOpen || cur.presetModalMode != splitPresetModalSave {
-						return false
-					}
-					cur.presetMutateCancel = nil
-					return true
-				},
-				func(cur *splitWindowState) {
-					cur.presetModalErr = splitPresetErrorText(i18n.Translator(a.settings.language), errSplitPresetRestorePending)
-					a.publishUI(changeSplitLayout)
-				},
-				func(cur *splitWindowState, readFailedConfigs map[string]bool) {
-					trNow := i18n.Translator(a.settings.language)
-					validName, vErr := splitPresetValidateName(cur.presetModalName)
-					if vErr != nil {
-						cur.presetModalErr = splitPresetErrorText(trNow, vErr)
-						a.publishUI(changeSplitLayout)
-						return
-					}
-					existed := splitPresetNameIndex(cur, validName) >= 0
-					refs, skipped, cErr := a.collectSplitPresetSlotsInMemory(cur, readFailedConfigs)
-					if cErr != nil {
-						cur.presetModalErr = splitPresetErrorText(trNow, cErr)
-						a.publishUI(changeSplitLayout)
-						return
-					}
-					preset, skipped, sErr := a.saveSplitPresetCurrentWithRefs(cur, validName, refs, skipped)
-					if errors.Is(sErr, errSplitPresetLimitReached) {
-						cur.presetModalErr = i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets)
-						a.publishUI(changeSplitLayout)
-						return
-					}
-					if sErr != nil {
-						cur.presetModalErr = splitPresetErrorText(trNow, sErr)
-						a.publishUI(changeSplitLayout)
-						return
-					}
-					if !existed {
-						a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已保存预设「%s」", preset.Name))
-					} else {
-						a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
-					}
-					if skipped > 0 {
-						a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
-					}
-					a.publishUI(changeSplitLayout)
-					a.closeSplitPresetModal(cur)
-				},
-			)
-			return
-		}
-		existed := splitPresetNameIndex(s, name) >= 0
-		preset, skipped, err := a.saveSplitPresetCurrent(s, name)
-		if errors.Is(err, errSplitPresetLimitReached) {
-			s.presetModalErr = i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets)
-			return
-		}
-		if err != nil {
-			s.presetModalErr = splitPresetErrorText(tr, err)
-			return
-		}
-		if !existed {
-			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已保存预设「%s」", preset.Name))
-		} else {
-			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
-		}
-		if skipped > 0 {
-			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
-		}
-	}
-	a.publishUI(changeSplitLayout)
-	a.closeSplitPresetModal(s)
+			a.closeSplitPresetModal(cur)
+		},
+	)
 }
 
 // requestOverwriteSplitPreset overwrites preset id with the current layout, hydrating any
@@ -1311,81 +1461,42 @@ func (a *app) requestOverwriteSplitPreset(s *splitWindowState, id, lang string) 
 	if lang == "" {
 		lang = a.settings.language
 	}
-	expectedEpoch := a.storeEpoch.Load()
-	if s.presetsLoaded {
-		expectedEpoch = s.presetsEpoch
-	}
-	if a.splitRestoreBarrierBlocksEpoch(s, expectedEpoch) {
-		a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), errSplitPresetRestorePending), true)
-		return
-	}
-	if !s.presetsLoaded {
-		a.reloadSplitPresetsIfNeeded(s)
-		if !s.presetsLoaded || a.splitRestoreBarrierBlocksEpoch(s, s.presetsEpoch) {
-			a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), errSplitPresetRestorePending), true)
-			return
-		}
-		expectedEpoch = s.presetsEpoch
-	}
-	idx := splitPresetIndex(s, id)
-	if idx < 0 {
-		a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), splitPresetError("预设不存在")), true)
-		return
-	}
-	presetName := s.presets[idx].Name
-	unhydrated := a.unhydratedSplitConfigsForLiveSlots(s)
-	s.cancelPresetMutateJob()
-	if len(unhydrated) > 0 && a.hasDispatcher() {
-		mutateGen := s.presetMutateGen
-		a.hydrateSplitConfigsOffThread(
-			s,
-			unhydrated,
-			expectedEpoch,
-			func(cancel context.CancelFunc) { s.presetMutateCancel = cancel },
-			func(cur *splitWindowState) bool {
-				if cur.presetMutateGen != mutateGen {
-					return false
-				}
-				cur.presetMutateCancel = nil
-				return true
-			},
-			func(_ *splitWindowState) {
-				a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), errSplitPresetRestorePending), true)
-			},
-			func(cur *splitWindowState, readFailedConfigs map[string]bool) {
-				curIdx := splitPresetIndex(cur, id)
-				if curIdx < 0 {
-					a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), splitPresetError("预设不存在")), true)
-					return
-				}
-				curName := cur.presets[curIdx].Name
-				refs, skipped, cErr := a.collectSplitPresetSlotsInMemory(cur, readFailedConfigs)
-				if cErr != nil {
-					a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), cErr), true)
-					return
-				}
-				skipped, oErr := a.overwriteSplitPresetWithRefs(cur, id, refs, skipped)
-				if oErr != nil {
-					a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), oErr), true)
-					return
-				}
-				a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已更新预设「%s」", curName))
-				if skipped > 0 {
-					a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已跳过 %d 个临时/本地画面", skipped))
-				}
-			},
-		)
-		return
-	}
-	skipped, err := a.overwriteSplitPreset(s, id)
-	if err != nil {
+	reportErr := func(err error) {
 		a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang), err), true)
+	}
+	expectedEpoch, ok := a.ensureSplitPresetsReadyForEpoch(s)
+	if !ok {
+		reportErr(errSplitPresetRestorePending)
 		return
 	}
-	a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已更新预设「%s」", presetName))
-	if skipped > 0 {
-		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang, "已跳过 %d 个临时/本地画面", skipped))
+	if splitPresetIndex(s, id) < 0 {
+		reportErr(splitPresetError("预设不存在"))
+		return
 	}
+	a.runSplitPresetHydratedMutation(
+		s,
+		expectedEpoch,
+		nil,
+		func(_ *splitWindowState) { reportErr(errSplitPresetRestorePending) },
+		func(cur *splitWindowState, snap splitPresetLiveSnapshot, refs []splitPresetSlotRef, skipped int, collectErr error) {
+			curIdx := splitPresetIndex(cur, id)
+			if curIdx < 0 {
+				reportErr(splitPresetError("预设不存在"))
+				return
+			}
+			if collectErr != nil {
+				reportErr(collectErr)
+				return
+			}
+			curName := cur.presets[curIdx].Name
+			skipped, oErr := a.overwriteSplitPresetWithRefs(cur, id, snap.layoutMode, snap.activeSlot, refs, skipped)
+			if oErr != nil {
+				reportErr(oErr)
+				return
+			}
+			a.reportSplitPresetSaveNotice(lang, curName, true, skipped)
+		},
+	)
 }
 
 // mountSplitPresets mounts the toolbar presets popover: save-current, load, overwrite, rename and
@@ -1406,16 +1517,10 @@ func (a *app) mountSplitPresets(w *windowSignals, sw *splitWindowUI, st *splitWi
 		})
 		ui.Column().Style(s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text(func() string {
+				splitThemedText(func() string {
 					return i18n.Tf(lang(), "分屏预设 (%d/%d)", len(sw.w.split.presets.Get()), maxSplitPresets)
-				}).Style(
-					s.FontSize(12.5), s.FontWeight(600), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
-				)
-				saveBtn := action.Button(tr("保存当前布局…"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).KeepFocus()
+				}, 12.5, 600, func(tk *theme.Tokens) s.Color { return tk.TextHeading }, s.Grow(1), s.MinWidth(0))
+				saveBtn := action.Button(tr("保存当前布局…"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).KeepFocus()
 				saveBtn.Disabled(func() bool { return sw.populated.Get() == 0 })
 				saveBtn.OnClick(func() {
 					sw.disarmPresetConfirm()
@@ -1424,10 +1529,7 @@ func (a *app) mountSplitPresets(w *windowSignals, sw *splitWindowUI, st *splitWi
 			})
 			layout.Divider(layout.DividerProps{})
 			ui.Show(func() bool { return len(sw.w.split.presets.Get()) == 0 }, func() {
-				ui.Text(tr("暂无预设")).Style(
-					s.FontSize(12), s.Padding(4, 2),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
+				splitThemedText(tr("暂无预设"), 12, 0, func(tk *theme.Tokens) s.Color { return tk.TextDescription }, s.Padding(4, 2))
 			})
 			ui.Show(func() bool { return len(sw.w.split.presets.Get()) > 0 }, func() {
 				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
@@ -1451,61 +1553,32 @@ func splitPresetConfirmIcon(
 	danger bool,
 	onClick func(),
 ) ui.Element {
-	b := ui.ButtonBase().
-		Style(
-			s.Width(24), s.Height(24), s.Radius(6),
-			s.Align(s.Center), s.Justify(s.Center),
-			s.Cursor(s.CursorPointer),
-			s.Dynamic(func() s.Attr {
-				if armed() {
-					if danger {
-						return s.Of(
-							s.Background(splitDangerPillFill),
-							s.BorderWidth(1), s.BorderColor(splitDangerPillBorder),
-							s.Hover(s.Background(splitDangerPillHover), s.BorderColor(splitDangerPillBorder)),
-							s.Pressed(s.Background(splitDangerPillHover), s.BorderColor(splitDangerPillBorder)),
-						)
-					}
-					return s.Of(
-						s.Background(splitMuteActiveFill),
-						s.BorderWidth(1), s.BorderColor(splitMuteActiveBorder),
-						s.Hover(s.Background(splitMuteActiveHover), s.BorderColor(splitMuteActiveBorder)),
-						s.Pressed(s.Background(splitMuteActiveHover), s.BorderColor(splitMuteActiveBorder)),
-					)
-				}
-				return s.Of(
-					s.Background(s.Transparent),
-					s.BorderWidth(1), s.BorderColor(s.Transparent),
-					s.Hover(s.Background(splitGlassHoverFill)),
-					s.Pressed(s.Background(splitGlassHoverFill)),
-				)
-			}),
-		).
-		Label(label)
-	b.Tooltip(tooltip)
-	b.Children(func() {
-		ui.Icon(func() *ui.SVG {
-			if armed() {
-				return lucide.Check()
-			}
-			return icon
-		}).Style(
-			s.FontSize(14),
-			s.Dynamic(func() s.Attr {
-				if armed() {
-					if danger {
-						return s.TextColor(splitGlassDangerInk)
-					}
-					return s.TextColor(splitMuteActiveIcon)
-				}
-				return s.TextColor(splitOverlayIconInk(false, danger))
-			}),
-		)
-	})
-	if onClick != nil {
-		b.OnClick(onClick)
+	svg := func() *ui.SVG {
+		if armed() {
+			return lucide.Check()
+		}
+		return icon
 	}
-	return b
+	return splitActionIcon(svg, label, tooltip, func() s.Attr {
+		if !armed() {
+			return s.Of(
+				s.Background(s.Transparent), s.BorderWidth(1), s.BorderColor(s.Transparent),
+				s.Hover(s.Background(splitGlassHoverFill)), s.Pressed(s.Background(splitGlassHoverFill)),
+			)
+		}
+		if danger {
+			return splitPillFill(splitDangerPillFill, splitDangerPillBorder, splitDangerPillHover)
+		}
+		return splitPillFill(splitMuteActiveFill, splitMuteActiveBorder, splitMuteActiveHover)
+	}, func() s.Color {
+		if armed() {
+			if danger {
+				return splitGlassDangerInk
+			}
+			return splitMuteActiveIcon
+		}
+		return splitOverlayIconInk(false, danger)
+	}, onClick)
 }
 
 // mountSplitPresetRow mounts one saved preset with its load, overwrite,
@@ -1514,6 +1587,25 @@ func (a *app) mountSplitPresetRow(w *windowSignals, sw *splitWindowUI, st *split
 	c := ui.Current()
 	tr := trFunc(w)
 	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
+	mountConfirm := func(kind splitPresetConfirmKind, icon *ui.SVG, actionKey, confirmKey string, danger bool, onConfirm func()) {
+		armed := func() bool { return sw.isPresetConfirmArmed(kind, preset.ID) }
+		tip := func() string {
+			if armed() {
+				return i18n.T(lang(), confirmKey)
+			}
+			return i18n.T(lang(), actionKey)
+		}
+		lbl := func() string { return tip() + " " + preset.Name }
+		splitPresetConfirmIcon(icon, lbl, tip, armed, danger, func() {
+			if !sw.presetConfirmMatches(kind, preset.ID) {
+				sw.armPresetConfirm(c, kind, preset.ID)
+				return
+			}
+			sw.disarmPresetConfirm()
+			onConfirm()
+		}).KeepFocus()
+	}
+
 	row := ui.Row().
 		Style(
 			s.Width(s.Fill), s.Padding(4, 5), s.Gap(4), s.Align(s.Center), s.Radius(6),
@@ -1529,18 +1621,12 @@ func (a *app) mountSplitPresetRow(w *windowSignals, sw *splitWindowUI, st *split
 			Label(preset.Name)
 		load.Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-				ui.Text(preset.Name).Style(
-					s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-				)
-				ui.Text(func() string {
+				splitThemedText(preset.Name, 12, 500, func(tk *theme.Tokens) s.Color { return tk.Text })
+				splitThemedText(func() string {
 					return fmt.Sprintf("%s · %d/%d",
 						splitLayoutTag(i18n.Translator(lang()), preset.LayoutMode),
 						len(preset.Slots), splitLayoutSlotCount(preset.LayoutMode))
-				}).Style(
-					s.FontSize(10.5), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
+				}, 10.5, 0, func(tk *theme.Tokens) s.Color { return tk.TextDescription })
 			})
 		})
 		load.OnClick(func() {
@@ -1548,27 +1634,9 @@ func (a *app) mountSplitPresetRow(w *windowSignals, sw *splitWindowUI, st *split
 			a.loadSplitPresetByID(st, preset.ID)
 		})
 
-		overwriteArmed := func() bool { return sw.isPresetConfirmArmed(splitPresetConfirmOverwrite, preset.ID) }
-		overwriteLabel := func() string {
-			if overwriteArmed() {
-				return i18n.T(lang(), "再次点击确认覆盖") + " " + preset.Name
-			}
-			return i18n.T(lang(), "覆盖") + " " + preset.Name
-		}
-		overwriteTooltip := func() string {
-			if overwriteArmed() {
-				return i18n.T(lang(), "再次点击确认覆盖")
-			}
-			return i18n.T(lang(), "覆盖")
-		}
-		splitPresetConfirmIcon(lucide.Save(), overwriteLabel, overwriteTooltip, overwriteArmed, false, func() {
-			if !sw.presetConfirmMatches(splitPresetConfirmOverwrite, preset.ID) {
-				sw.armPresetConfirm(c, splitPresetConfirmOverwrite, preset.ID)
-				return
-			}
-			sw.disarmPresetConfirm()
+		mountConfirm(splitPresetConfirmOverwrite, lucide.Save(), "覆盖", "再次点击确认覆盖", false, func() {
 			a.requestOverwriteSplitPreset(st, preset.ID, lang())
-		}).KeepFocus()
+		})
 
 		renameLabel := func() string { return i18n.T(lang(), "重命名") + " " + preset.Name }
 		splitGlassIcon(lucide.Pencil(), renameLabel, tr("重命名"), func() bool { return false }, false, func() {
@@ -1576,31 +1644,13 @@ func (a *app) mountSplitPresetRow(w *windowSignals, sw *splitWindowUI, st *split
 			a.openSplitPresetRenameModal(st, preset.ID)
 		}).KeepFocus()
 
-		deleteArmed := func() bool { return sw.isPresetConfirmArmed(splitPresetConfirmDelete, preset.ID) }
-		deleteLabel := func() string {
-			if deleteArmed() {
-				return i18n.T(lang(), "再次点击确认删除") + " " + preset.Name
-			}
-			return i18n.T(lang(), "删除") + " " + preset.Name
-		}
-		deleteTooltip := func() string {
-			if deleteArmed() {
-				return i18n.T(lang(), "再次点击确认删除")
-			}
-			return i18n.T(lang(), "删除")
-		}
-		splitPresetConfirmIcon(lucide.Trash2(), deleteLabel, deleteTooltip, deleteArmed, true, func() {
-			if !sw.presetConfirmMatches(splitPresetConfirmDelete, preset.ID) {
-				sw.armPresetConfirm(c, splitPresetConfirmDelete, preset.ID)
-				return
-			}
-			sw.disarmPresetConfirm()
+		mountConfirm(splitPresetConfirmDelete, lucide.Trash2(), "删除", "再次点击确认删除", true, func() {
 			if err := a.deleteSplitPreset(st, preset.ID); err != nil {
 				a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang()), err), true)
 				return
 			}
 			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang(), "已删除预设「%s」", preset.Name))
-		}).KeepFocus()
+		})
 	})
 }
 
@@ -1648,26 +1698,17 @@ func (a *app) mountSplitPresetModal(w *windowSignals, sw *splitWindowUI, st *spl
 			ui.Show(func() bool {
 				return sw.presetErr.Get() == "" && st.presetModalMode == splitPresetModalSave
 			}, func() {
-				ui.Text(func() string {
+				splitThemedText(func() string {
 					name := strings.TrimSpace(sw.presetName.Get())
 					if name != "" && splitPresetNameIndex(st, name) >= 0 {
 						return i18n.Tf(lang(), "将覆盖同名预设「%s」", name)
 					}
 					return ""
-				}).Style(
-					s.FontSize(11.5),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
+				}, 11.5, 0, func(tk *theme.Tokens) s.Color { return tk.TextDescription })
 			})
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
-				action.Button(tr("取消"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).OnClick(func() { a.closeSplitPresetModal(st) })
-				action.Button(tr("保存"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).OnClick(submit)
+				action.Button(tr("取消"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() { a.closeSplitPresetModal(st) })
+				action.Button(tr("保存"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(submit)
 			})
 		})
 	})

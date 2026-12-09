@@ -26,6 +26,8 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
+
+	"binggantv/internal/netx"
 )
 
 const llmSystemPrompt = `You are a professional subtitle translator for live TV streams.
@@ -633,12 +635,9 @@ func requestGoogle(ctx context.Context, config TranslatorConfig, text string) (s
 	}
 	data, err := providerHTTP(ctx, http.MethodGet, endpoint, nil, nil)
 	if err != nil {
-		if code, ok := providerStatusCode(err); ok {
-			out := googleWebRequestError(code, nil)
-			copyRetryAfter(out, err)
-			return "", out
-		}
-		return "", err
+		return "", reclassifyProviderStatus(err, func(code int) *TranslationRequestError {
+			return googleWebRequestError(code, nil)
+		})
 	}
 	// Google's keyless endpoint answers abusive traffic with an HTML block or
 	// captcha page (sometimes with HTTP 200), never with its usual JSON array.
@@ -998,26 +997,9 @@ func requestDeepLWeb(ctx context.Context, config TranslatorConfig, text string) 
 	request.Params.Lang.SourceLangUserSelected = source
 	request.Params.Lang.TargetLang = deepLLanguage(config.TargetLang, true)
 	request.Params.CommonJobParams.Mode = "translate"
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return "", err
-	}
-	headers := http.Header{}
-	headers.Set("Content-Type", "application/json")
-	headers.Set("Accept", "*/*")
-	// The keyless endpoint expects a browser request.
-	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-	data, err := providerHTTP(ctx, http.MethodPost, deeplWebEndpoint(config), headers, payload)
-	if err != nil {
-		if code, ok := providerStatusCode(err); ok && code == http.StatusTooManyRequests {
-			out := &TranslationRequestError{
-				Code: TransErrRateLimited, Provider: ProviderDeepL, StatusCode: code,
-				Message: "DeepL web translation is rate limited (HTTP 429); set a DeepL authentication key or retry later",
-			}
-			copyRetryAfter(out, err)
-			return "", out
-		}
-		return "", err
+	headers := http.Header{
+		"Accept":     {"*/*"},
+		"User-Agent": {"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
 	}
 	var response struct {
 		Result *struct {
@@ -1030,8 +1012,17 @@ func requestDeepLWeb(ctx context.Context, config TranslatorConfig, text string) 
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return "", errors.New("invalid DeepL web translation response")
+	err := postJSONInto(ctx, deeplWebEndpoint(config), headers, request, &response, "invalid DeepL web translation response", func(code int) *TranslationRequestError {
+		if code != http.StatusTooManyRequests {
+			return nil
+		}
+		return &TranslationRequestError{
+			Code: TransErrRateLimited, Provider: ProviderDeepL, StatusCode: code,
+			Message: "DeepL web translation is rate limited (HTTP 429); set a DeepL authentication key or retry later",
+		}
+	})
+	if err != nil {
+		return "", err
 	}
 	if response.Error != nil {
 		if response.Error.Code == http.StatusTooManyRequests {
@@ -1153,10 +1144,6 @@ func requestTencent(ctx context.Context, config TranslatorConfig, text string) (
 		path = "/"
 	}
 	headers.Set("Authorization", signTencentTC3(config.TencentSecretID, config.TencentSecretKey, "tmt", endpoint.Host, path, timestamp, payload))
-	data, err := providerHTTP(ctx, http.MethodPost, endpoint.String(), headers, payload)
-	if err != nil {
-		return "", err
-	}
 	var response struct {
 		Response struct {
 			TargetText string
@@ -1165,8 +1152,8 @@ func requestTencent(ctx context.Context, config TranslatorConfig, text string) (
 			}
 		}
 	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return "", errors.New("invalid Tencent response")
+	if err := postRawJSONInto(ctx, endpoint.String(), headers, payload, &response, "invalid Tencent response", nil); err != nil {
+		return "", err
 	}
 	if response.Response.Error != nil {
 		code := response.Response.Error.Code
@@ -1281,8 +1268,7 @@ func parseEndpoint(endpoint string) (*url.URL, error) {
 		if err != nil || ascii == "" {
 			return nil, errors.New("provider endpoint has an invalid host")
 		}
-		switch strings.ToLower(strings.TrimSuffix(ascii, ".")) {
-		case "metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.internal", "instance-data", "instance-data.ec2.internal":
+		if netx.IsCloudMetadataHost(strings.ToLower(strings.TrimSuffix(ascii, "."))) {
 			return nil, errProviderMetadataEndpoint
 		}
 		if isProviderMetadataAddr(providerLiteralIP(ascii)) {
@@ -1295,50 +1281,12 @@ func parseEndpoint(endpoint string) (*url.URL, error) {
 // providerLiteralIP recognizes the legacy numeric IPv4 spellings some
 // resolvers and forward proxies accept as literals.
 func providerLiteralIP(host string) netip.Addr {
-	host = strings.TrimSuffix(host, ".")
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr
-	}
-	if host == "" || host[0] < '0' || host[0] > '9' {
-		return netip.Addr{}
-	}
-	parts := strings.SplitN(host, ".", 5)
-	if len(parts) > 4 {
-		return netip.Addr{}
-	}
-	var addr [4]byte
-	for i, part := range parts {
-		base := 10
-		if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
-			base, part = 16, part[2:]
-		} else if len(part) > 1 && part[0] == '0' {
-			base = 8
-		}
-		bits := 8
-		if i == len(parts)-1 {
-			bits *= len(addr) - i
-		}
-		value, err := strconv.ParseUint(part, base, bits)
-		if err != nil {
-			return netip.Addr{}
-		}
-		for j := i + bits/8 - 1; j >= i; j-- {
-			addr[j] = byte(value)
-			value >>= 8
-		}
-	}
-	return netip.AddrFrom4(addr)
+	return netx.ParseHostIPRaw(strings.TrimSuffix(host, "."))
 }
 
 var (
-	providerIPv4Metadata   = netip.MustParseAddr("100.100.100.200")
-	providerIPv6Metadata   = netip.MustParseAddr("fd00:ec2::254")
-	providerNAT64          = netip.MustParsePrefix("64:ff9b::/96")
-	providerNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
-	providerIPv4Compatible = netip.MustParsePrefix("::/96")
-	providerIPv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
-	provider6To4           = netip.MustParsePrefix("2002::/16")
-	providerTeredo         = netip.MustParsePrefix("2001::/32")
+	providerIPv4Metadata = netip.MustParseAddr("100.100.100.200")
+	providerIPv6Metadata = netip.MustParseAddr("fd00:ec2::254")
 )
 
 func isProviderMetadataAddr(addr netip.Addr) bool {
@@ -1349,36 +1297,12 @@ func isProviderMetadataAddr(addr netip.Addr) bool {
 	if !addr.Is6() {
 		return false
 	}
-	b := addr.As16()
-	isMetadataIPv4 := func(a, b, c, d byte) bool {
-		return a == 169 && b == 254 || netip.AddrFrom4([4]byte{a, b, c, d}) == providerIPv4Metadata
-	}
-	switch {
-	case providerNAT64.Contains(addr), providerIPv4Compatible.Contains(addr), providerIPv4Translated.Contains(addr):
-		if isMetadataIPv4(b[12], b[13], b[14], b[15]) {
-			return true
-		}
-	case providerNAT64Local.Contains(addr):
-		// The local-use prefix may carry IPv4 in the low bits or after
-		// a /48, /56, /64 or /96 operator prefix (RFC 6052 and RFC 8215).
-		if isMetadataIPv4(b[12], b[13], b[14], b[15]) || isMetadataIPv4(b[6], b[7], b[9], b[10]) ||
-			(b[8] == 0 && (isMetadataIPv4(b[7], b[9], b[10], b[11]) || isMetadataIPv4(b[9], b[10], b[11], b[12]))) {
-			return true
-		}
-	case provider6To4.Contains(addr):
-		if isMetadataIPv4(b[2], b[3], b[4], b[5]) {
-			return true
-		}
-	case providerTeredo.Contains(addr):
-		if isMetadataIPv4(b[4], b[5], b[6], b[7]) || isMetadataIPv4(^b[12], ^b[13], ^b[14], ^b[15]) {
+	for _, embedded := range netx.UnwrapEmbeddedIPv4s(addr, netx.EmbeddedIPv4NAT64LocalAll) {
+		if embedded.IsValid() && (embedded.IsLinkLocalUnicast() || embedded == providerIPv4Metadata) {
 			return true
 		}
 	}
-	// ISATAP carries IPv4 after the 0000:5efe or 0200:5efe interface marker.
-	// The marker is independent of the routing prefix, so it is checked even
-	// when the address also sits under a transition prefix above.
-	return (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe &&
-		isMetadataIPv4(b[12], b[13], b[14], b[15])
+	return false
 }
 
 func serviceEndpoint(override, base, path, name string) (string, error) {
@@ -1423,22 +1347,45 @@ func bearerHeaders(key string) http.Header {
 }
 
 func postJSON(ctx context.Context, endpoint string, headers http.Header, payload, output any) error {
+	return postJSONInto(ctx, endpoint, headers, payload, output, "invalid JSON translation response", nil)
+}
+
+func postJSONInto(ctx context.Context, endpoint string, headers http.Header, payload, output any, invalidMsg string, onStatus func(int) *TranslationRequestError) error {
 	if headers == nil {
 		headers = http.Header{}
 	}
-	headers.Set("Content-Type", "application/json")
+	if headers.Get("Content-Type") == "" {
+		headers.Set("Content-Type", "application/json")
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
+	return postRawJSONInto(ctx, endpoint, headers, body, output, invalidMsg, onStatus)
+}
+
+func postRawJSONInto(ctx context.Context, endpoint string, headers http.Header, body []byte, output any, invalidMsg string, onStatus func(int) *TranslationRequestError) error {
 	data, err := providerHTTP(ctx, http.MethodPost, endpoint, headers, body)
 	if err != nil {
-		return err
+		return reclassifyProviderStatus(err, onStatus)
 	}
 	if err := json.Unmarshal(data, output); err != nil {
-		return errors.New("invalid JSON translation response")
+		return errors.New(invalidMsg)
 	}
 	return nil
+}
+
+func reclassifyProviderStatus(err error, build func(int) *TranslationRequestError) error {
+	if err == nil || build == nil {
+		return err
+	}
+	if code, ok := providerStatusCode(err); ok {
+		if out := build(code); out != nil {
+			copyRetryAfter(out, err)
+			return out
+		}
+	}
+	return err
 }
 
 // providerStatusCode reports the HTTP status carried by a provider failure.

@@ -16,7 +16,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +29,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 )
 
@@ -46,90 +46,29 @@ type ProxyConfig struct {
 // When proxyType is empty (e.g. environment proxy variables), any supported scheme is accepted.
 func ParseProxyURL(proxyType, rawAddr string) (*url.URL, error) {
 	addr := strings.TrimSpace(rawAddr)
-	if addr == "" {
+	u, kind := netx.ParseProxyURL(proxyType, rawAddr, netx.ProxyURLOptions{AllowBareWithoutType: true})
+	switch kind {
+	case netx.ProxyValid:
+		return withDefaultSOCKSPort(u), nil
+	case netx.ProxyErrEmpty:
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "已启用自定义代理，但代理地址为空（请填写 host:port）"}
-	}
-	if strings.ContainsAny(addr, " \t\r\n") {
+	case netx.ProxyErrWhitespace:
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "自定义代理地址格式无效，不能包含空白字符"}
-	}
-	pt := strings.ToUpper(strings.TrimSpace(proxyType))
-	defaultScheme := "http"
-	switch pt {
-	case "HTTPS", "SOCKS5", "SOCKS5H":
-		defaultScheme = strings.ToLower(pt)
-	}
-	full := addr
-	if !strings.Contains(full, "://") {
-		full = defaultScheme + "://" + full
-	}
-	u, err := url.Parse(full)
-	if err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") ||
-		(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("自定义代理地址格式无效：%s", redactProxyAddr(addr))}
-	}
-	schemeLower := strings.ToLower(u.Scheme)
-	switch schemeLower {
-	case "http", "https", "socks5", "socks5h":
-	default:
+	case netx.ProxyErrUnsupportedScheme:
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("不支持的代理协议：%s", u.Scheme)}
-	}
-	switch pt {
-	case "SOCKS5", "SOCKS5H":
-		if schemeLower != "socks5" && schemeLower != "socks5h" {
-			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 %s 代理，地址协议与所选类型冲突：%s", pt, u.Scheme)}
+	case netx.ProxyErrTypeConflict:
+		pt := strings.ToUpper(strings.TrimSpace(proxyType))
+		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 %s 代理，地址协议与所选类型冲突：%s", pt, u.Scheme)}
+	case netx.ProxyErrInvalidPort:
+		if u != nil && u.Port() != "" {
+			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("自定义代理端口无效：%s", u.Port())}
 		}
-	case "HTTP", "HTTPS":
-		if schemeLower != "http" && schemeLower != "https" {
-			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 %s 代理，地址协议与所选类型冲突：%s", pt, u.Scheme)}
-		}
-	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n <= 0 || n > 65535 {
-			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("自定义代理端口无效：%s", port)}
-		}
-	} else if pt != "" && strings.HasPrefix(schemeLower, "socks5") {
+		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("自定义代理地址格式无效：%s", netx.RedactProxyURL(addr))}
+	case netx.ProxyErrSOCKS5PortRequired:
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "SOCKS5 代理地址必须包含端口号（格式 host:port）"}
+	default:
+		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("自定义代理地址格式无效：%s", netx.RedactProxyURL(addr))}
 	}
-	return withDefaultSOCKSPort(u), nil
-}
-
-func isValidURLScheme(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isAlpha {
-				return false
-			}
-		} else if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
-			return false
-		}
-	}
-	return true
-}
-
-// redactProxyAddr masks proxy credentials in raw address strings before reporting validation errors,
-// including malformed URLs where unescaped '/', '?', '#', '@', or '://' appear inside the password.
-func redactProxyAddr(raw string) string {
-	lead := 0
-	if i := strings.Index(raw, "://"); i > 0 && isValidURLScheme(raw[:i]) {
-		lead = i + 3
-	}
-	rest := raw[lead:]
-	at := strings.LastIndexByte(rest, '@')
-	if at < 0 {
-		return raw
-	}
-	userinfo := rest[:at]
-	if colon := strings.IndexByte(userinfo, ':'); colon >= 0 {
-		return raw[:lead+colon] + ":***" + rest[at:]
-	}
-	return raw[:lead] + "***" + rest[at:]
 }
 
 func withDefaultSOCKSPort(u *url.URL) *url.URL {
@@ -329,7 +268,7 @@ func retryableTransportError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	if matchesSocketError(err, syscall.ETIMEDOUT) || matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || matchesSocketError(err, syscall.ECONNABORTED) {
+	if netx.MatchesSocketError(err, syscall.ETIMEDOUT) || netx.MatchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || netx.MatchesSocketError(err, syscall.ECONNABORTED) {
 		return true
 	}
 	var netErr net.Error
@@ -1539,6 +1478,11 @@ func normalizeHostName(host string) string {
 // NormalizeMediaHost canonicalizes a hostname for comparisons by media destination guards.
 // An invalid IDNA name becomes empty so callers can reject it.
 func NormalizeMediaHost(host string) string {
+	// Zero-alloc fast path for plain lowercase ASCII DNS names (no punycode, no
+	// uppercase, no trailing-label numeric/IP forms, valid RFC 1035 label bounds).
+	if fast, ok := fastNormalizeASCIIDNSHost(host); ok {
+		return fast
+	}
 	if strings.IndexFunc(host, func(r rune) bool {
 		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
 	}) >= 0 {
@@ -1571,102 +1515,64 @@ func NormalizeMediaHost(host string) string {
 	return strings.ToLower(name)
 }
 
+// fastNormalizeASCIIDNSHost returns (name, true) when host is already a valid
+// lowercase ASCII LDH DNS hostname whose final label starts with [a-z] (so it
+// cannot be an IPv4/legacy numeric IP) and contains no reserved "--" at bytes
+// 2..3 (so IDNA/punycode labels always fall back to idna.Lookup.ToASCII).
+func fastNormalizeASCIIDNSHost(host string) (string, bool) {
+	n := len(host)
+	if n == 0 || n > 254 {
+		return "", false
+	}
+	trimmed := host
+	if trimmed[n-1] == '.' {
+		trimmed = trimmed[:n-1]
+		n--
+	}
+	if n == 0 || n > 253 {
+		return "", false
+	}
+	labelStart := 0
+	for i := 0; i <= n; i++ {
+		if i == n || trimmed[i] == '.' {
+			lLen := i - labelStart
+			if lLen == 0 || lLen > 63 {
+				return "", false
+			}
+			if trimmed[labelStart] == '-' || trimmed[i-1] == '-' {
+				return "", false
+			}
+			if lLen >= 4 && trimmed[labelStart+2] == '-' && trimmed[labelStart+3] == '-' {
+				return "", false
+			}
+			if i == n {
+				// Require the final label to start with [a-z] so numeric/hex IP literals
+				// (127.0.0.1, 0x7f000001, 127.1) never bypass parseHostIP.
+				if c := trimmed[labelStart]; c < 'a' || c > 'z' {
+					return "", false
+				}
+			}
+			labelStart = i + 1
+			continue
+		}
+		c := trimmed[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return "", false
+		}
+	}
+	return trimmed, true
+}
+
 // parseHostIP also recognizes legacy IPv4 spellings accepted by native resolvers.
 func parseHostIP(host string) netip.Addr {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Unmap()
-	}
-	if host == "" || host[0] < '0' || host[0] > '9' {
-		return netip.Addr{}
-	}
-	var addr [4]byte
-	parts := strings.SplitN(host, ".", 5)
-	if len(parts) > len(addr) {
-		return netip.Addr{}
-	}
-	for i, part := range parts {
-		if part == "" || part[0] < '0' || part[0] > '9' {
-			return netip.Addr{}
-		}
-		last := i == len(parts)-1
-		bits := 8
-		if last {
-			bits = 8 * (len(addr) - i)
-		}
-		base := 10
-		if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
-			part, base = part[2:], 16
-		} else if len(part) > 1 && part[0] == '0' {
-			base = 8
-		}
-		value, err := strconv.ParseUint(part, base, bits)
-		if err != nil {
-			return netip.Addr{}
-		}
-		if last {
-			for j := len(addr) - 1; j >= i; j-- {
-				addr[j] = byte(value)
-				value >>= 8
-			}
-		} else {
-			addr[i] = byte(value)
-		}
-	}
-	return netip.AddrFrom4(addr)
+	return netx.ParseHostIP(host)
 }
 
 var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
 var ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
 
-var (
-	// The well-known NAT64 prefix carries an IPv4 address in the low 32 bits (RFC 6052).
-	nat64WellKnownNAT64 = netip.MustParsePrefix("64:ff9b::/96")
-	// The local-use prefix permits operator-defined layouts (RFC 8215).
-	nat64LocalUse = netip.MustParsePrefix("64:ff9b:1::/48")
-	// Deprecated IPv4-compatible addresses carry IPv4 in the low 32 bits (RFC 4291).
-	ipv4Compatible = netip.MustParsePrefix("::/96")
-	// SIIT IPv4-translated addresses carry IPv4 in the low 32 bits (RFC 2765).
-	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
-	// sixToFourNAT64 embeds an IPv4 address in bits 16-47 (RFC 3056).
-	sixToFourNAT64 = netip.MustParsePrefix("2002::/16")
-	// Teredo carries both the server and the inverted client IPv4 address (RFC 4380).
-	teredoNAT64 = netip.MustParsePrefix("2001::/32")
-)
-
-// cloudMetadataHostNames are the well-known instance-metadata names. They answer from a
-// link-local address on the platform that defines them, so a media URL must never reach
-// one, even though the name itself resolves through ordinary DNS.
-var cloudMetadataHostNames = map[string]struct{}{
-	"metadata":                   {},
-	"metadata.google.internal":   {},
-	"metadata.goog":              {},
-	"metadata.azure.internal":    {},
-	"instance-data":              {},
-	"instance-data.ec2.internal": {},
-}
-
-// embeddedMediaIPv4 returns the IPv4 endpoints carried by a transition address.
-func embeddedMediaIPv4(addr netip.Addr) [3]netip.Addr {
-	var embedded [3]netip.Addr
-	if !addr.Is6() || addr.Is4In6() {
-		return embedded
-	}
-	b := addr.As16()
-	switch {
-	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr), ipv4Translated.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-	case sixToFourNAT64.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
-	case teredoNAT64.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
-		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
-	}
-	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
-	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
-		embedded[2] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-	}
-	return embedded
-}
+// The local-use prefix permits operator-defined layouts (RFC 8215).
+var nat64LocalUse = netip.MustParsePrefix("64:ff9b:1::/48")
 
 // isRestrictedMediaAddr reports whether addr reaches a host the media proxy must not
 // contact: loopback, RFC1918 / ULA, link-local (including cloud metadata), unspecified,
@@ -1683,7 +1589,7 @@ func isRestrictedMediaAddr(addr netip.Addr) bool {
 		carrierGradeNAT.Contains(addr) || nat64LocalUse.Contains(addr) {
 		return true
 	}
-	for _, embedded := range embeddedMediaIPv4(addr) {
+	for _, embedded := range netx.UnwrapEmbeddedIPv4s(addr, netx.EmbeddedIPv4Standard) {
 		if embedded.IsValid() && isRestrictedMediaAddr(embedded) {
 			return true
 		}
@@ -1710,8 +1616,7 @@ func isRestrictedNormalizedMediaHost(name string) bool {
 	if isLoopbackName(name) || name == "local" {
 		return true
 	}
-	_, metadata := cloudMetadataHostNames[name]
-	return metadata
+	return netx.IsCloudMetadataHost(name)
 }
 
 func isRestrictedPublicMediaHost(name string) bool {
@@ -1829,12 +1734,6 @@ func EffectiveSystemProxyForURLWithError(rawURL string) (string, error) {
 		return p.String(), nil
 	}
 	return "", nil
-}
-
-// SystemProxyTransportKey identifies the system proxy policy for a cached request.
-// A redirect can use a proxy even when the first hop bypasses it.
-func SystemProxyTransportKey(rawURL string) string {
-	return CaptureSystemProxySnapshot().TransportKey(rawURL)
 }
 
 func getEnvAny(keys ...string) string {

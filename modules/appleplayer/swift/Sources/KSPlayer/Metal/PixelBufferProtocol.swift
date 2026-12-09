@@ -12,9 +12,6 @@ import Foundation
 import Libavutil
 import simd
 import VideoToolbox
-#if canImport(UIKit)
-import UIKit
-#endif
 
 private let pixelBufferImageContext = CIContext()
 private let pixelBufferImageColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -169,11 +166,7 @@ extension CVPixelBuffer: PixelBufferProtocol {
 
     public var colorspace: CGColorSpace? {
         get {
-            #if os(macOS)
-            return CVImageBufferGetColorSpace(self)?.takeUnretainedValue() ?? attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
-            #else
-            return attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
-            #endif
+            CVImageBufferGetColorSpace(self)?.takeUnretainedValue() ?? attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
         }
         set {
             if let newValue {

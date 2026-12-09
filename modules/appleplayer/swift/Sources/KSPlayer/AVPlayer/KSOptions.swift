@@ -6,14 +6,8 @@
 //
 
 import AVFoundation
-#if os(tvOS) || os(xrOS)
-import DisplayCriteria
-#endif
 import OSLog
 
-#if canImport(UIKit)
-import UIKit
-#endif
 open class KSOptions {
     /// 最低缓存视频时间
     @Published
@@ -351,8 +345,18 @@ open class KSOptions {
         let packetCount = capacitys.map(\.packetCount).min() ?? 0
         let frameCount = capacitys.map(\.frameCount).min() ?? 0
         let isEndOfFile = capacitys.allSatisfy(\.isEndOfFile)
-        let loadedTime = capacitys.map(\.loadedTime).min() ?? 0
+        let sanitizedLoaded: (CapacityProtocol) -> TimeInterval = { capacity in
+            let raw = capacity.loadedTime
+            return raw.isFinite ? max(0, raw) : 0
+        }
+        let loadedTime = capacitys.map(sanitizedLoaded).min() ?? 0
         let hasVideoTrack = capacitys.contains { $0.mediaType == .video }
+        let safeForwardBuffer = (preferredForwardBufferDuration.isFinite && preferredForwardBufferDuration >= 0)
+            ? preferredForwardBufferDuration
+            : 0
+        let safeMaxBuffer = (maxBufferDuration.isFinite && maxBufferDuration > 0)
+            ? maxBufferDuration
+            : 0
         // On live multicast/IPTV streams with video, minor audio packet drops can
         // briefly drain the audio queue by 10-20 ms while video still has frames.
         // AudioEnginePlayer pads those few milliseconds with silence while
@@ -370,23 +374,37 @@ open class KSOptions {
                 // Fast initial live start under secondOpen (~150 ms / 3-4 frames);
                 // steady-state rebuffers (!isFirst) retain the 1.0-1.5 s cushion.
                 targetDuration = isSecondOpen
-                    ? min(preferredForwardBufferDuration, 0.15)
-                    : preferredForwardBufferDuration
+                    ? min(safeForwardBuffer, 0.15)
+                    : (hasVideoTrack ? safeForwardBuffer : safeForwardBuffer / 2)
             } else if isSeek {
-                targetDuration = preferredForwardBufferDuration / 2
+                targetDuration = safeForwardBuffer / 2
             } else {
                 // Mid-playback live rebuffer: cap wait time so a 1.0x broadcast does
                 // not freeze for 3-5 seconds waiting for a VOD-sized buffer.
-                targetDuration = min(preferredForwardBufferDuration, isSecondOpen ? 1.0 : 1.5)
+                targetDuration = min(safeForwardBuffer, isSecondOpen ? 1.0 : 1.5)
             }
         } else {
             if isFirst, isSecondOpen {
                 targetDuration = 0
             } else if isSeek {
-                targetDuration = preferredForwardBufferDuration / 2
+                targetDuration = safeForwardBuffer / 2
+            } else if isFirst, !hasVideoTrack {
+                targetDuration = safeForwardBuffer / 2
             } else {
-                targetDuration = preferredForwardBufferDuration
+                targetDuration = safeForwardBuffer
             }
+        }
+        // Prevent circular-wait deadlock during A+V audio dropouts: when video
+        // has decoded frames and its bounded packet queue is approaching capacity
+        // (or live video has already buffered past maxBufferDuration), holding
+        // playback paused for missing audio would stall the demuxer indefinitely.
+        let videoCanBreakAudioDropoutDeadlock = hasVideoTrack && capacitys.contains { capacity in
+            guard capacity.mediaType == .video, capacity.frameCount >= 2 else { return false }
+            if capacity.isPacketQueueApproachingCapacity {
+                return true
+            }
+            let videoLoaded = sanitizedLoaded(capacity)
+            return isLiveStream && !isFirst && safeMaxBuffer > 0 && videoLoaded >= max(targetDuration, safeMaxBuffer)
         }
         let progress = targetDuration == 0 ? 100 : loadedTime * 100.0 / targetDuration
         let isPlayable = capacitys.allSatisfy { capacity in
@@ -396,9 +414,15 @@ open class KSOptions {
             // Do not let lagging IPTV audio packets hold back initial video
             // playback; audio joins smoothly via clock sync once its first
             // frame decodes. Audio-only streams (!hasVideoTrack) and mid-stream
-            // rebuffers (!isFirst) still gate on decoded audio frames.
-            if capacity.mediaType == .audio, isFirst, hasVideoTrack {
-                return true
+            // rebuffers (!isFirst) still gate on decoded audio frames unless
+            // video is approaching bounded-queue saturation during an audio dropout.
+            if capacity.mediaType == .audio, hasVideoTrack {
+                if isFirst {
+                    return true
+                }
+                if !capacity.isEndOfFile, videoCanBreakAudioDropoutDeadlock {
+                    return true
+                }
             }
             guard capacity.frameCount >= 2 else {
                 return false
@@ -409,20 +433,22 @@ open class KSOptions {
             if (syncDecodeVideo && capacity.mediaType == .video) || (syncDecodeAudio && capacity.mediaType == .audio) {
                 return true
             }
+            if capacity.isPacketQueueApproachingCapacity {
+                return true
+            }
+            let capLoaded = sanitizedLoaded(capacity)
             if isFirst || isSeek {
-                // 让纯音频能更快的打开
+                if isSecondOpen, isFirst {
+                    return isLiveStream ? capLoaded >= targetDuration : true
+                }
                 if capacity.mediaType == .audio {
-                    return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
+                    return capLoaded >= min(targetDuration, safeForwardBuffer / 2)
                 }
                 if isSecondOpen {
-                    if isFirst {
-                        return isLiveStream ? capacity.loadedTime >= targetDuration : true
-                    } else {
-                        return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
-                    }
+                    return capLoaded >= safeForwardBuffer / 2
                 }
             }
-            return capacity.loadedTime >= targetDuration
+            return capLoaded >= targetDuration
         }
         return LoadingState(loadedTime: loadedTime, progress: progress, packetCount: packetCount,
                             frameCount: frameCount, isEndOfFile: isEndOfFile, isPlayable: isPlayable,
@@ -651,22 +677,7 @@ open class KSOptions {
     }
 
     @MainActor
-    open func updateVideo(refreshRate: Float, isDovi: Bool, formatDescription: CMFormatDescription?) {
-        #if os(tvOS) || os(xrOS)
-        /**
-         快速更改preferredDisplayCriteria，会导致isDisplayModeSwitchInProgress变成true。
-         例如退出一个视频，然后在3s内重新进入的话。所以不判断isDisplayModeSwitchInProgress了
-         */
-        guard let displayManager = UIApplication.shared.windows.first?.avDisplayManager,
-              displayManager.isDisplayCriteriaMatchingEnabled
-        else {
-            return
-        }
-        if let dynamicRange = isDovi ? .dolbyVision : formatDescription?.dynamicRange {
-            displayManager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: refreshRate, videoDynamicRange: dynamicRange.rawValue)
-        }
-        #endif
-    }
+    open func updateVideo(refreshRate _: Float, isDovi _: Bool, formatDescription _: CMFormatDescription?) {}
 
     open func videoClockSync(main: KSClock, nextVideoTime: TimeInterval, fps: Double, frameCount: Int) -> (Double, ClockProcessType) {
         let fps = fps.isFinite && fps > 0 ? fps : 24
@@ -715,35 +726,10 @@ open class KSOptions {
     }
 
     open func availableDynamicRange(_ contentRange: DynamicRange?) -> DynamicRange? {
-        #if canImport(UIKit)
-        let availableHDRModes = AVPlayer.availableHDRModes
-        if let preferedDynamicRange = destinationDynamicRange {
-            // value of 0 indicates that no HDR modes are supported.
-            if availableHDRModes == AVPlayer.HDRMode(rawValue: 0) {
-                return .sdr
-            } else if availableHDRModes.contains(preferedDynamicRange.hdrMode) {
-                return preferedDynamicRange
-            } else if let contentRange,
-                      availableHDRModes.contains(contentRange.hdrMode)
-            {
-                return contentRange
-            } else if preferedDynamicRange != .sdr { // trying update to HDR mode
-                return availableHDRModes.dynamicRange
-            }
-        }
-        return contentRange
-        #else
-        return destinationDynamicRange ?? contentRange
-        #endif
+        destinationDynamicRange ?? contentRange
     }
 
-    open func playerLayerDeinit() {
-        #if os(tvOS) || os(xrOS)
-        runOnMainThread {
-            UIApplication.shared.windows.first?.avDisplayManager.preferredDisplayCriteria = nil
-        }
-        #endif
-    }
+    open func playerLayerDeinit() {}
 
     open func liveAdaptivePlaybackRate(loadingState _: LoadingState) -> Float? {
         nil
@@ -952,6 +938,8 @@ public extension KSOptions {
     static var canStartPictureInPictureAutomaticallyFromInline = true
     static var preferredFrame = true
     static var useSystemHTTPProxy = false
+    static var animateDelayTimeInterval = TimeInterval(5)
+    static var canBackgroundPlay = false
     /// 日志级别
     static var logLevel = LogLevel.warning
     static var logger: LogHandler = OSLog(lable: "KSPlayer")
@@ -962,67 +950,7 @@ public extension KSOptions {
         return Int(ncpu)
     }
 
-    static func setAudioSession() {
-        #if os(macOS)
-//        try? AVAudioSession.sharedInstance().setRouteSharingPolicy(.longFormAudio)
-        #else
-        var category = AVAudioSession.sharedInstance().category
-        if category != .playAndRecord {
-            category = .playback
-        }
-        #if os(tvOS)
-        try? AVAudioSession.sharedInstance().setCategory(category, mode: .moviePlayback, policy: .longFormAudio)
-        #else
-        try? AVAudioSession.sharedInstance().setCategory(category, mode: .moviePlayback, policy: .longFormVideo)
-        #endif
-        try? AVAudioSession.sharedInstance().setActive(true)
-        #endif
-    }
-
-    #if !os(macOS)
-    static func isSpatialAudioEnabled(channelCount _: AVAudioChannelCount) -> Bool {
-        if #available(tvOS 15.0, iOS 15.0, *) {
-            let isSpatialAudioEnabled = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.isSpatialAudioEnabled }
-            try? AVAudioSession.sharedInstance().setSupportsMultichannelContent(isSpatialAudioEnabled)
-            return isSpatialAudioEnabled
-        } else {
-            return false
-        }
-    }
-
-    static func outputNumberOfChannels(channelCount: AVAudioChannelCount) -> AVAudioChannelCount {
-        let maximumOutputNumberOfChannels = AVAudioChannelCount(AVAudioSession.sharedInstance().maximumOutputNumberOfChannels)
-        let preferredOutputNumberOfChannels = AVAudioChannelCount(AVAudioSession.sharedInstance().preferredOutputNumberOfChannels)
-        let isSpatialAudioEnabled = isSpatialAudioEnabled(channelCount: channelCount)
-        let isUseAudioRenderer = KSOptions.audioPlayerType == AudioRendererPlayer.self
-        KSLog("[audio] maximumOutputNumberOfChannels: \(maximumOutputNumberOfChannels), preferredOutputNumberOfChannels: \(preferredOutputNumberOfChannels), isSpatialAudioEnabled: \(isSpatialAudioEnabled), isUseAudioRenderer: \(isUseAudioRenderer) ")
-        let maxRouteChannelsCount = AVAudioSession.sharedInstance().currentRoute.outputs.compactMap {
-            $0.channels?.count
-        }.max() ?? 2
-        KSLog("[audio] currentRoute max channels: \(maxRouteChannelsCount)")
-        var channelCount = channelCount
-        if channelCount > 2 {
-            let minChannels = min(maximumOutputNumberOfChannels, channelCount)
-            #if os(tvOS) || targetEnvironment(simulator)
-            if !(isUseAudioRenderer && isSpatialAudioEnabled) {
-                // 不要用maxRouteChannelsCount来判断，有可能会不准。导致多音道设备也返回2（一开始播放一个2声道，就容易出现），也不能用outputNumberOfChannels来判断，有可能会返回2
-//                channelCount = AVAudioChannelCount(min(AVAudioSession.sharedInstance().outputNumberOfChannels, maxRouteChannelsCount))
-                channelCount = minChannels
-            }
-            #else
-            // iOS 外放是会自动有空间音频功能，但是蓝牙耳机有可能没有空间音频功能或者把空间音频给关了，。所以还是需要处理。
-            if !isSpatialAudioEnabled {
-                channelCount = minChannels
-            }
-            #endif
-        } else {
-            channelCount = 2
-        }
-        // 不在这里设置setPreferredOutputNumberOfChannels,因为这个方法会在获取音轨信息的时候，进行调用。
-        KSLog("[audio] outputNumberOfChannels: \(AVAudioSession.sharedInstance().outputNumberOfChannels) output channelCount: \(channelCount)")
-        return channelCount
-    }
-    #endif
+    static func setAudioSession() {}
 }
 
 public enum LogLevel: Int32, CustomStringConvertible {

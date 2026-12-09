@@ -48,45 +48,95 @@ func stripNonHTTPChannelLogo(ch model.Channel) {
 // catchup defaults, and provider context onto both the primary channel and every alternate route
 // (SubChannels) so standalone snapshots like Favorites and Recently Played enforce identical policy.
 func SnapshotChannelWithSource(ch model.Channel, src *model.Config) model.Channel {
-	sctx := newMergeSourceContext(src)
+	return SnapshotChannelWithContext(ch, src, NewMergeSourceContext(src))
+}
+
+// SnapshotChannelWithContext is the hoisted-context variant of SnapshotChannelWithSource so
+// callers iterating over large channel lists can precompute MergeSourceContext once per config.
+func SnapshotChannelWithContext(ch model.Channel, cfg *model.Config, sctx *MergeSourceContext) model.Channel {
+	if sctx == nil {
+		sctx = NewMergeSourceContext(cfg)
+	}
 	snapshot := func(ch model.Channel) model.Channel {
-		cp := materializeSourceContext(ch, src, sctx)
+		cp := materializeSourceContext(ch, cfg, *sctx)
 		if strings.TrimSpace(cp[model.KeyStalkerCmd]) != "" {
 			cp.RecomputeKey()
 		}
 		return cp
 	}
 	cp := snapshot(ch.Clone())
-	if subs := ch.SubChannels(); len(subs) > 0 {
-		for i, sub := range subs {
-			subs[i] = snapshot(sub)
+	if ch[model.KeySubChannels] != "" {
+		if subs := ch.SubChannels(); len(subs) > 0 {
+			for i, sub := range subs {
+				subs[i] = snapshot(sub)
+			}
+			cp.SetSubChannels(subs)
 		}
-		cp.SetSubChannels(subs)
 	}
 	return cp
 }
 
-// SnapshotChannelKeyWithSource computes the exact same source-materialized channel key as
-// SnapshotChannelWithSource(ch, src).RecomputeKey() without cloning ch or unmarshaling/re-marshaling
-// KeySubChannels.
-func SnapshotChannelKeyWithSource(ch model.Channel, src *model.Config) string {
-	return snapshotChannelKeyWithContext(ch, src, newMergeSourceContext(src))
+// SnapshotChannelInPlaceWithContext mutates ch in place with source context materialized,
+// matching SnapshotChannelWithContext without cloning the primary channel map. Callers must
+// own ch exclusively (e.g. a scratch channel map decoded during a read-only scan).
+func SnapshotChannelInPlaceWithContext(ch model.Channel, cfg *model.Config, sctx *MergeSourceContext) model.Channel {
+	if sctx == nil {
+		sctx = NewMergeSourceContext(cfg)
+	}
+	snapshot := func(route model.Channel) model.Channel {
+		cp := materializeSourceContext(route, cfg, *sctx)
+		if strings.TrimSpace(cp[model.KeyStalkerCmd]) != "" {
+			cp.RecomputeKey()
+		}
+		return cp
+	}
+	cp := snapshot(ch)
+	if cp[model.KeySubChannels] != "" {
+		if subs := cp.SubChannels(); len(subs) > 0 {
+			for i, sub := range subs {
+				subs[i] = snapshot(sub)
+			}
+			cp.SetSubChannels(subs)
+		}
+	}
+	return cp
 }
 
-func snapshotChannelKeyWithContext(ch model.Channel, src *model.Config, sctx mergeSourceContext) string {
-	var stalkerPortal, stalkerMAC, httpHeader, httpUA, httpRef string
-	if ch != nil {
-		stalkerPortal = ch[model.KeyStalkerPortal]
-		stalkerMAC = ch[model.KeyStalkerMAC]
-		httpHeader = ch[model.KeyHTTPHeader]
-		httpUA = ch[model.KeyHTTPUserAgent]
-		httpRef = ch[model.KeyHTTPReferrer]
+// ForEachMaterializedRouteHeaders invokes fn for ch and each alternate route in SubChannels
+// with its source-materialized (httpHeader, httpUA, httpRef) without cloning ch or
+// re-marshaling SubChannels.
+func ForEachMaterializedRouteHeaders(ch model.Channel, cfg *model.Config, sctx *MergeSourceContext, fn func(route model.Channel, httpHeader, httpUA, httpRef string)) {
+	if len(ch) == 0 {
+		return
 	}
+	if sctx == nil {
+		sctx = NewMergeSourceContext(cfg)
+	}
+	h, ua, ref := materializedRouteHeadersWithContext(ch, cfg, *sctx)
+	fn(ch, h, ua, ref)
+	if ch[model.KeySubChannels] != "" {
+		for _, sub := range ch.SubChannels() {
+			if len(sub) == 0 {
+				continue
+			}
+			sh, sua, sref := materializedRouteHeadersWithContext(sub, cfg, *sctx)
+			fn(sub, sh, sua, sref)
+		}
+	}
+}
+
+func materializedRouteHeadersWithContext(ch model.Channel, src *model.Config, sctx MergeSourceContext) (httpHeader, httpUA, httpRef string) {
+	if ch == nil {
+		return "", "", ""
+	}
+	httpHeader = ch[model.KeyHTTPHeader]
+	httpUA = ch[model.KeyHTTPUserAgent]
+	httpRef = ch[model.KeyHTTPReferrer]
 	if src != nil && !IsDetachedSourceSnapshot(src, ch) {
 		if sctx.prep != nil {
 			applyPrep := sctx.prep
 			if src.Type == model.ConfigTypeStalker && strings.TrimSpace(ch[model.KeyStalkerCmd]) == "" {
-				if sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(ch, sctx.stalkerPortalOrigin) {
+				if sctx.safePrep != sctx.prep && (sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(ch, sctx.stalkerPortalOrigin)) {
 					applyPrep = sctx.safePrep
 				}
 			}
@@ -107,6 +157,34 @@ func snapshotChannelKeyWithContext(ch model.Channel, src *model.Config, sctx mer
 				httpRef = ""
 			}
 		}
+	}
+	return httpHeader, httpUA, httpRef
+}
+
+// SnapshotChannelKeyWithSource computes the exact same source-materialized channel key as
+// SnapshotChannelWithSource(ch, src).RecomputeKey() without cloning ch or unmarshaling/re-marshaling
+// KeySubChannels.
+func SnapshotChannelKeyWithSource(ch model.Channel, src *model.Config) string {
+	return SnapshotChannelKeyWithContext(ch, src, NewMergeSourceContext(src))
+}
+
+// SnapshotChannelKeyWithContext computes the exact same source-materialized channel key as
+// SnapshotChannelWithContext(ch, cfg, sctx).RecomputeKey() using a precomputed MergeSourceContext.
+func SnapshotChannelKeyWithContext(ch model.Channel, cfg *model.Config, sctx *MergeSourceContext) string {
+	if sctx == nil {
+		sctx = NewMergeSourceContext(cfg)
+	}
+	return snapshotChannelKeyWithContext(ch, cfg, *sctx)
+}
+
+func snapshotChannelKeyWithContext(ch model.Channel, src *model.Config, sctx MergeSourceContext) string {
+	var stalkerPortal, stalkerMAC string
+	if ch != nil {
+		stalkerPortal = ch[model.KeyStalkerPortal]
+		stalkerMAC = ch[model.KeyStalkerMAC]
+	}
+	httpHeader, httpUA, httpRef := materializedRouteHeadersWithContext(ch, src, sctx)
+	if src != nil && !IsDetachedSourceSnapshot(src, ch) {
 		if src.Type == model.ConfigTypeStalker && strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
 			if strings.TrimSpace(stalkerPortal) == "" && strings.TrimSpace(src.RemoteURL) != "" {
 				stalkerPortal = strings.TrimSpace(src.RemoteURL)
@@ -119,12 +197,157 @@ func snapshotChannelKeyWithContext(ch model.Channel, src *model.Config, sctx mer
 	return ch.KeyWithOverrides(stalkerPortal, stalkerMAC, httpHeader, httpUA, httpRef)
 }
 
+// parseXtreamLiveChannelCreds is a zero-allocation fast path equivalent to
+// checking DetectURL(rawURL).Kind == URLKindXtreamChannel and returning
+// (det.Username, det.Password, true). Unusual URLs (percent-escapes, dot
+// segments, IPv6 brackets, userinfo, or get.php queries) fall back to DetectURL.
+func parseXtreamLiveChannelCreds(rawURL string) (user, pass string, ok bool) {
+	raw := rawURL
+	// Fast ASCII trim; fall back if leading/trailing byte is non-ASCII whitespace.
+	start, end := 0, len(raw)
+	for start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r' || raw[start] == '\v' || raw[start] == '\f') {
+		start++
+	}
+	for end > start && (raw[end-1] == ' ' || raw[end-1] == '\t' || raw[end-1] == '\n' || raw[end-1] == '\r' || raw[end-1] == '\v' || raw[end-1] == '\f') {
+		end--
+	}
+	if start < end && (raw[start] >= 0x80 || raw[end-1] >= 0x80) {
+		raw = strings.TrimSpace(raw)
+	} else {
+		raw = raw[start:end]
+	}
+	var schemeLen int
+	switch {
+	case len(raw) > 7 &&
+		(raw[0]|0x20) == 'h' && (raw[1]|0x20) == 't' && (raw[2]|0x20) == 't' && (raw[3]|0x20) == 'p' &&
+		raw[4] == ':' && raw[5] == '/' && raw[6] == '/':
+		schemeLen = 7
+	case len(raw) > 8 &&
+		(raw[0]|0x20) == 'h' && (raw[1]|0x20) == 't' && (raw[2]|0x20) == 't' && (raw[3]|0x20) == 'p' && (raw[4]|0x20) == 's' &&
+		raw[5] == ':' && raw[6] == '/' && raw[7] == '/':
+		schemeLen = 8
+	default:
+		return "", "", false
+	}
+	rest := raw[schemeLen:]
+	hasPct := strings.IndexByte(rest, '%') >= 0
+	if !hasPct && strings.Index(rest, "/live/") < 0 {
+		return "", "", false
+	}
+	if hasPct {
+		if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+			return det.Username, det.Password, true
+		}
+		return "", "", false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+				return det.Username, det.Password, true
+			}
+			return "", "", false
+		}
+	}
+	slashIdx := -1
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '/' {
+			slashIdx = i
+			break
+		}
+		if c == '?' || c == '#' {
+			return "", "", false
+		}
+		if c == '@' || c == '[' || c == ']' || c == ' ' {
+			if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+				return det.Username, det.Password, true
+			}
+			return "", "", false
+		}
+	}
+	if slashIdx <= 0 {
+		return "", "", false
+	}
+	auth := rest[:slashIdx]
+	if colon := strings.IndexByte(auth, ':'); colon >= 0 {
+		for i := colon + 1; i < len(auth); i++ {
+			if auth[i] < '0' || auth[i] > '9' {
+				if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+					return det.Username, det.Password, true
+				}
+				return "", "", false
+			}
+		}
+	}
+	urlPath := rest[slashIdx:]
+	hasQuery := false
+	for i := 0; i < len(urlPath); i++ {
+		if urlPath[i] == '?' {
+			hasQuery = true
+			urlPath = urlPath[:i]
+			break
+		}
+		if urlPath[i] == '#' {
+			urlPath = urlPath[:i]
+			break
+		}
+	}
+	if (len(urlPath) > 1 && urlPath[len(urlPath)-1] == '/') || strings.Contains(urlPath, "//") || strings.Contains(urlPath, "/.") {
+		if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+			return det.Username, det.Password, true
+		}
+		return "", "", false
+	}
+	s3 := strings.LastIndexByte(urlPath, '/')
+	if s3 <= 0 || s3 == len(urlPath)-1 {
+		return "", "", false
+	}
+	stream := urlPath[s3+1:]
+	if hasQuery && strings.EqualFold(stream, "get.php") {
+		if det := DetectURL(raw); det.Kind == URLKindXtreamChannel {
+			return det.Username, det.Password, true
+		}
+		return "", "", false
+	}
+	s2 := strings.LastIndexByte(urlPath[:s3], '/')
+	if s2 <= 0 || s2+1 == s3 {
+		return "", "", false
+	}
+	s1 := strings.LastIndexByte(urlPath[:s2], '/')
+	if s1 < 0 || s1+1 == s2 {
+		return "", "", false
+	}
+	if !strings.HasSuffix(urlPath[:s1+1], "/live/") {
+		return "", "", false
+	}
+	return urlPath[s1+1 : s2], urlPath[s2+1 : s3], true
+}
+
 // IsDetachedSourceSnapshot reports whether ch carries Stalker or Xtream identity
 // that belongs to a different source type or account. Detached routes use their
 // own request context, including when stored in Favorites or Recently Played.
 func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 	if src == nil || ch == nil {
 		return false
+	}
+	// Fast pigeonhole path for minimal {name, url} channels: when len(ch) == 2 and
+	// both KeyName and KeyURL are present, no Stalker/Xtream/StreamID key can exist.
+	if len(ch) == 2 {
+		if _, ok1 := ch[model.KeyName]; ok1 {
+			if rawURL, ok2 := ch[model.KeyURL]; ok2 {
+				if src.Type == model.ConfigTypeMerge || src.Type == model.ConfigTypeStalker {
+					_, _, isXtream := parseXtreamLiveChannelCreds(rawURL)
+					return isXtream
+				}
+				if src.Type == model.ConfigTypeXtream {
+					if u, p, isXtream := parseXtreamLiveChannelCreds(rawURL); isXtream {
+						return u != strings.TrimSpace(src.Username) || p != strings.TrimSpace(src.Password)
+					}
+				}
+				return false
+			}
+		}
 	}
 	stalker := ch[model.KeyStalkerCmd] != "" || ch[model.KeyStalkerPortal] != "" || ch[model.KeyStalkerMAC] != ""
 	if src.Type != model.ConfigTypeStalker && stalker {
@@ -137,9 +360,10 @@ func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 	if src.Type != model.ConfigTypeXtream && (xIdentity || (!stalker && strings.TrimSpace(ch[model.KeyStreamID]) != "")) {
 		return true
 	}
-	if !stalker && (src.Type == model.ConfigTypeMerge || src.Type == model.ConfigTypeStalker) &&
-		DetectURL(ch.URL()).Kind == URLKindXtreamChannel {
-		return true
+	if !stalker && (src.Type == model.ConfigTypeMerge || src.Type == model.ConfigTypeStalker) {
+		if _, _, isXtream := parseXtreamLiveChannelCreds(ch.URL()); isXtream {
+			return true
+		}
 	}
 	if src.Type == model.ConfigTypeStalker {
 		if chPortal := strings.TrimSpace(ch[model.KeyStalkerPortal]); chPortal != "" && chPortal != strings.TrimSpace(src.RemoteURL) {
@@ -164,8 +388,8 @@ func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 		}
 		if !xIdentity {
 			// Xtream server_info can advertise a different host or port for media URLs.
-			if det := DetectURL(ch.URL()); det.Kind == URLKindXtreamChannel {
-				return det.Username != strings.TrimSpace(src.Username) || det.Password != strings.TrimSpace(src.Password)
+			if u, p, isXtream := parseXtreamLiveChannelCreds(ch.URL()); isXtream {
+				return u != strings.TrimSpace(src.Username) || p != strings.TrimSpace(src.Password)
 			}
 		}
 	}
@@ -235,21 +459,29 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 	return prep
 }
 
-// mergeSourceContext caches per-source normalized headers and canonical portal origins
+// MergeSourceContext caches per-source normalized headers and canonical portal origins
 // so materializing thousands of channels never recomputes them inside the channel loop.
-type mergeSourceContext struct {
+type MergeSourceContext struct {
 	prep                *mergeSourceHeaders
 	safePrep            *mergeSourceHeaders
 	stalkerPortalOrigin string
 	xtreamPortalOrigin  string
 }
 
-func newMergeSourceContext(src *model.Config) mergeSourceContext {
+// NewMergeSourceContext precomputes normalized headers and canonical portal origins once
+// for cfg so callers can reuse it across large channel loops via SnapshotChannelWithContext
+// and SnapshotChannelKeyWithContext.
+func NewMergeSourceContext(cfg *model.Config) *MergeSourceContext {
+	sctx := newMergeSourceContext(cfg)
+	return &sctx
+}
+
+func newMergeSourceContext(src *model.Config) MergeSourceContext {
 	if src == nil {
-		return mergeSourceContext{}
+		return MergeSourceContext{}
 	}
 	prep := newMergeSourceHeaders(src)
-	sctx := mergeSourceContext{prep: prep}
+	sctx := MergeSourceContext{prep: prep}
 	switch src.Type {
 	case model.ConfigTypeStalker:
 		sctx.stalkerPortalOrigin = CanonicalOrigin(stalkerConfigPortalURL(src))
@@ -452,6 +684,9 @@ func safeOnlyMergeSourceHeaders(prep *mergeSourceHeaders) *mergeSourceHeaders {
 	if safe.userAgent == "" && !safe.clearUserAgent && len(safe.headers) == 0 {
 		return nil
 	}
+	if prep.referer == "" && !prep.clearReferer && len(safeHdrs) == len(prep.headers) {
+		return prep
+	}
 	return safe
 }
 
@@ -491,7 +726,7 @@ func stalkerConfigPortalURL(src *model.Config) string {
 
 // materializeSourceContextWithHeaders mutates a route owned by its caller.
 func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
-	sctx := mergeSourceContext{prep: prep}
+	sctx := MergeSourceContext{prep: prep}
 	if src != nil {
 		switch src.Type {
 		case model.ConfigTypeStalker:
@@ -507,7 +742,7 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 }
 
 // materializeSourceContext mutates a route owned by its caller using precomputed source context.
-func materializeSourceContext(cp model.Channel, src *model.Config, sctx mergeSourceContext) model.Channel {
+func materializeSourceContext(cp model.Channel, src *model.Config, sctx MergeSourceContext) model.Channel {
 	if cp == nil {
 		cp = model.Channel{}
 	}
@@ -518,7 +753,7 @@ func materializeSourceContext(cp model.Channel, src *model.Config, sctx mergeSou
 	if sctx.prep != nil {
 		applyPrep := sctx.prep
 		if src.Type == model.ConfigTypeStalker && strings.TrimSpace(cp[model.KeyStalkerCmd]) == "" {
-			if sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(cp, sctx.stalkerPortalOrigin) {
+			if sctx.safePrep != sctx.prep && (sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(cp, sctx.stalkerPortalOrigin)) {
 				applyPrep = sctx.safePrep
 			}
 		}
@@ -589,6 +824,9 @@ func ApplySourceCatchupDefaults(ch model.Channel, src *model.Config) {
 }
 
 func materializeCatchupDefaults(ch model.Channel, src *model.Config) {
+	if src.Catchup == "" && src.CatchupSource == "" {
+		return
+	}
 	_, template := ch.CatchupRule(src.Catchup, src.CatchupSource)
 	if mode := strings.TrimSpace(src.Catchup); strings.TrimSpace(ch[model.KeyCatchup]) == "" && mode != "" {
 		ch[model.KeyCatchup] = mode

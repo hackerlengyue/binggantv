@@ -125,6 +125,32 @@ func (l *cleanStampLock) tryUpgradeToExclusive() (bool, error) {
 	return l.tryLockExclusive()
 }
 
+func openRegularNoFollow(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, errors.New("invalid file descriptor")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("path is not a regular file")
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func (l *cleanStampLock) Close() error {
 	if l == nil || l.file == nil {
 		return nil

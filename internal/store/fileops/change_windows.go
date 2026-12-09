@@ -382,30 +382,18 @@ type clearedDestinationAttrs struct {
 	identity   destinationFileIdentity
 }
 
-// clearDestinationReadOnly removes FILE_ATTRIBUTE_READONLY from dst through a
-// handle opened relative to root, so neither a reparse point nor a concurrent
-// path rename can redirect the change. FILE_WRITE_ATTRIBUTES is requested
-// because that is the access the attribute write requires, and SYNCHRONIZE is
-// required by FILE_SYNCHRONOUS_IO_NONALERT. The handle is closed before the
-// caller retries the rename: legacy file systems that refuse to rename a file
-// while another handle to it is open would otherwise fail the retry with a
-// sharing violation. The original attributes and volume/file identity are
-// returned so a failed retry can verify the reopened handle still refers to
-// the same file before restoring them; after a successful rename (or a
-// concurrent replacement by another writer) the replacement must not be made
-// read-only.
-func clearDestinationReadOnly(root *os.Root, dst string) (clearedDestinationAttrs, error) {
+func openDestinationAttrsHandle(root *os.Root, dst string) (windows.Handle, destinationFileIdentity, error) {
 	if !filepath.IsLocal(dst) || dst != filepath.Base(dst) {
-		return clearedDestinationAttrs{}, os.ErrInvalid
+		return 0, destinationFileIdentity{}, os.ErrInvalid
 	}
 	dir, err := root.Open(".")
 	if err != nil {
-		return clearedDestinationAttrs{}, err
+		return 0, destinationFileIdentity{}, err
 	}
 	defer dir.Close()
 	name, err := windows.NewNTUnicodeString(dst)
 	if err != nil {
-		return clearedDestinationAttrs{}, err
+		return 0, destinationFileIdentity{}, err
 	}
 	attr := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
 	attr.Length = uint32(unsafe.Sizeof(attr))
@@ -415,17 +403,31 @@ func clearDestinationReadOnly(root *os.Root, dst string) (clearedDestinationAttr
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if err != nil {
-		return clearedDestinationAttrs{}, attributeError(dst, err)
+		return 0, destinationFileIdentity{}, err
 	}
 	var fileInfo windows.ByHandleFileInformation
 	if err := getFileInformationByHandle(handle, &fileInfo); err != nil {
 		_ = ntCloseHandle(handle)
-		return clearedDestinationAttrs{}, attributeError(dst, err)
+		return 0, destinationFileIdentity{}, err
 	}
 	id := destinationFileIdentity{
 		volumeSerial: fileInfo.VolumeSerialNumber,
 		fileIndexHi:  fileInfo.FileIndexHigh,
 		fileIndexLo:  fileInfo.FileIndexLow,
+	}
+	return handle, id, nil
+}
+
+// clearDestinationReadOnly removes FILE_ATTRIBUTE_READONLY from dst through a
+// handle opened relative to root, closing the handle before returning so the
+// retry rename never hits a sharing violation on legacy filesystems.
+func clearDestinationReadOnly(root *os.Root, dst string) (clearedDestinationAttrs, error) {
+	handle, id, err := openDestinationAttrsHandle(root, dst)
+	if err != nil {
+		if errors.Is(err, os.ErrInvalid) {
+			return clearedDestinationAttrs{}, err
+		}
+		return clearedDestinationAttrs{}, attributeError(dst, err)
 	}
 	var basic fileBasicInfo
 	if err := getFileInformationByEx(handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); err != nil {
@@ -452,44 +454,19 @@ func clearDestinationReadOnly(root *os.Root, dst string) (clearedDestinationAttr
 // restoreDestinationReadOnly puts the attributes captured by
 // clearDestinationReadOnly back through a fresh handle relative to root, only
 // after confirming the reopened handle has the same volume serial number and
-// file index. If another writer replaced or removed dst before rollback ran,
-// the replacement is left untouched.
+// file index.
 func restoreDestinationReadOnly(root *os.Root, dst string, saved clearedDestinationAttrs) error {
-	if !filepath.IsLocal(dst) || dst != filepath.Base(dst) {
-		return os.ErrInvalid
-	}
-	dir, err := root.Open(".")
+	handle, current, err := openDestinationAttrsHandle(root, dst)
 	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	name, err := windows.NewNTUnicodeString(dst)
-	if err != nil {
-		return err
-	}
-	attr := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
-	attr.Length = uint32(unsafe.Sizeof(attr))
-	var status windows.IO_STATUS_BLOCK
-	var handle windows.Handle
-	err = ntCreateFile(&handle, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, &attr, &status, nil, 0,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
-		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
-	if err != nil {
+		if errors.Is(err, os.ErrInvalid) {
+			return err
+		}
 		if statusIs(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) || statusIs(err, windows.STATUS_OBJECT_PATH_NOT_FOUND) {
 			return nil
 		}
 		return attributeError(dst, err)
 	}
 	defer ntCloseHandle(handle)
-	var fileInfo windows.ByHandleFileInformation
-	if err := getFileInformationByHandle(handle, &fileInfo); err != nil {
-		return attributeError(dst, err)
-	}
-	current := destinationFileIdentity{
-		volumeSerial: fileInfo.VolumeSerialNumber,
-		fileIndexHi:  fileInfo.FileIndexHigh,
-		fileIndexLo:  fileInfo.FileIndexLow,
-	}
 	if current != saved.identity {
 		return nil
 	}
@@ -497,18 +474,61 @@ func restoreDestinationReadOnly(root *os.Root, dst string, saved clearedDestinat
 	return attributeError(dst, setFileInformationByHandle(handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&payload)), uint32(unsafe.Sizeof(payload))))
 }
 
-func normalizeWindowsLongPath(path string) (string, error) {
+// NormalizeWindowsLongPath expands path to an absolute Windows path and adds
+// the \\?\ (or \\?\UNC\) extended-length prefix when needed, preserving paths
+// that already carry a device or NT namespace prefix. When alwaysPrefixUNC is
+// true, every resolved UNC share receives the \\?\UNC\ prefix regardless of
+// length.
+func NormalizeWindowsLongPath(path string, alwaysPrefixUNC bool) (string, error) {
 	if path == "" {
 		return "", os.ErrInvalid
 	}
-	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`) {
+	if WindowsPathHasDevicePrefix(path) {
 		return path, nil
 	}
 	full, err := fullPathFn(path)
 	if err != nil {
 		return "", err
 	}
+	if WindowsPathHasDevicePrefix(full) {
+		return full, nil
+	}
+	if alwaysPrefixUNC && strings.HasPrefix(full, `\\`) {
+		return `\\?\UNC\` + full[2:], nil
+	}
 	return addWindowsLongPathPrefix(full), nil
+}
+
+func normalizeWindowsLongPath(path string) (string, error) {
+	return NormalizeWindowsLongPath(path, false)
+}
+
+// RenameNoReplace atomically moves src to dst with MoveFileEx without
+// MOVEFILE_REPLACE_EXISTING so an existing destination is never overwritten.
+func RenameNoReplace(src, dst string) error {
+	srcPath, err := NormalizeWindowsLongPath(src, true)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	dstPath, err := NormalizeWindowsLongPath(dst, true)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	from, err := windows.UTF16PtrFromString(srcPath)
+	if err != nil {
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(dstPath)
+	if err != nil {
+		return err
+	}
+	if err := windows.MoveFileEx(from, to, 0); err != nil {
+		if err == windows.ERROR_ALREADY_EXISTS || err == windows.ERROR_FILE_EXISTS {
+			return &os.LinkError{Op: "rename", Old: src, New: dst, Err: os.ErrExist}
+		}
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	return nil
 }
 
 // RestoreNoClobber renames src to dst only when dst does not exist. The link is

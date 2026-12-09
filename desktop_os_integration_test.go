@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"image"
 	"image/png"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -1072,5 +1075,404 @@ func TestQuickPlayRejectedNetworkShareDropDoesNotCancelPendingVideo(t *testing.T
 	}
 	if imported != 0 || len(openedVideos) != 0 {
 		t.Fatalf("rejected UNC drop unexpectedly routed: imported=%d videos=%d", imported, len(openedVideos))
+	}
+}
+
+// ============================================================================
+// R8: Restored Property Tests for Windows Drive-Relative Paths, Drop-Import
+// Restore Epochs, and UNC / Network-Share Drop Isolation
+// ============================================================================
+
+func TestPropWindowsDriveRelativePath(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xd417e7e1, 0x31415926))
+
+	letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	relSegs := []string{"clip.mp4", "movie.mkv", "list.m3u", "sub", "dir_1", "a b", "..", "."}
+	urlSchemes := []string{"http", "https", "file", "rtsp", "rtmp", "binggantv", "aptv"}
+
+	for trial := range 320 {
+		drvChar := letters[rng.IntN(len(letters))]
+		upperDrv := strings.ToUpper(string(drvChar)) + ":"
+		otherChar := letters[(strings.IndexByte(letters, drvChar)+1)%26]
+		otherUpperDrv := strings.ToUpper(string(otherChar)) + ":"
+
+		nSeg := rng.IntN(4)
+		parts := make([]string, nSeg)
+		for i := range nSeg {
+			parts[i] = relSegs[rng.IntN(len(relSegs))]
+		}
+		sep := `\`
+		if rng.IntN(2) == 0 {
+			sep = "/"
+		}
+		rel := strings.Join(parts, sep)
+		driveRel := string(drvChar) + ":" + rel
+
+		// 1. isWindowsDriveRelativePath MUST accept X: and X:rel (e.g. C:foo.m3u).
+		if !isWindowsDriveRelativePath(driveRel) {
+			t.Fatalf("trial %d: isWindowsDriveRelativePath(%q) = false, want true", trial, driveRel)
+		}
+
+		// 2. Rejects X:\abs, X:/abs, \rooted (\bar.mp4), \\unc, //unc, \\?\UNC\..., POSIX /abs, URLs, invalid drive prefixes.
+		rejects := []string{
+			string(drvChar) + `:\` + rel,
+			string(drvChar) + ":/" + rel,
+			`\` + rel,
+			`\bar.mp4`,
+			`\\server\share\` + rel,
+			"//server/share/" + rel,
+			`\\?\UNC\server\share\` + rel,
+			"/" + rel,
+			rel,
+			"",
+			"1:" + rel,
+			":" + rel,
+			urlSchemes[rng.IntN(len(urlSchemes))] + "://example.test/" + rel,
+			"file:///" + upperDrv + "/" + rel,
+		}
+		for _, rej := range rejects {
+			if isWindowsDriveRelativePath(rej) {
+				t.Fatalf("trial %d: isWindowsDriveRelativePath(%q) = true, want false", trial, rej)
+			}
+			if got, ok := resolveWindowsDriveRelativePath(rej, upperDrv+`\work`, nil); ok || got != "" {
+				t.Fatalf("trial %d: resolveWindowsDriveRelativePath(%q) = (%q, %v), want (\"\", false)", trial, rej, got, ok)
+			}
+		}
+
+		// Root-relative \bar.mp4 is not drive-relative and not Windows-absolute; UNC paths are rejected by drop filter.
+		if isWindowsAbsPath(`\bar.mp4`) {
+			t.Fatalf("trial %d: isWindowsAbsPath(`\\bar.mp4`) = true, want false", trial)
+		}
+		for _, unc := range []string{`\\srv\share\` + rel, "//srv/share/" + rel, `\\?\UNC\srv\share\` + rel} {
+			if !isRejectedDropPath(unc) {
+				t.Fatalf("trial %d: isRejectedDropPath(%q) = false, want true", trial, unc)
+			}
+		}
+
+		// 3. Resolution invariants:
+		//    (a) Same-drive workingDir wins over lookupDriveDir.
+		sameWD := strings.ToLower(upperDrv) + `\Users\Media\Base`
+		lookupCalled := false
+		resSame, ok := resolveWindowsDriveRelativePath(driveRel, sameWD, func(d string) string {
+			lookupCalled = true
+			return d + `\ShouldNotUse`
+		})
+		if !ok {
+			t.Fatalf("trial %d: resolve(%q, sameWD) returned ok=false", trial, driveRel)
+		}
+		if lookupCalled {
+			t.Fatalf("trial %d: lookupDriveDir was called despite same-drive workingDir %q", trial, sameWD)
+		}
+		if !isWindowsAbsPath(resSame) {
+			t.Fatalf("trial %d: resolved path %q is not Windows absolute", trial, resSame)
+		}
+		if !strings.EqualFold(windowsVolumeName(resSame), upperDrv) {
+			t.Fatalf("trial %d: resolved volume %q != %q", trial, windowsVolumeName(resSame), upperDrv)
+		}
+		if isWindowsDriveRelativePath(resSame) {
+			t.Fatalf("trial %d: resolved path %q is still drive-relative", trial, resSame)
+		}
+		if again, ok2 := resolveWindowsDriveRelativePath(resSame, sameWD, nil); ok2 || again != "" {
+			t.Fatalf("trial %d: re-resolving %q returned (%q, %v), want (\"\", false)", trial, resSame, again, ok2)
+		}
+
+		//    (b) Different-drive workingDir delegates to lookupDriveDir(upperDrv).
+		diffWD := otherUpperDrv + `\Other`
+		gotLookupDrive := ""
+		resLookup, ok := resolveWindowsDriveRelativePath(driveRel, diffWD, func(d string) string {
+			gotLookupDrive = d
+			return d + `\PerDriveDir`
+		})
+		if !ok || gotLookupDrive != upperDrv || !isWindowsAbsPath(resLookup) {
+			t.Fatalf("trial %d: lookup resolution failed: ok=%v drive=%q res=%q", trial, ok, gotLookupDrive, resLookup)
+		}
+		if !strings.EqualFold(windowsVolumeName(resLookup), upperDrv) {
+			t.Fatalf("trial %d: lookup resolved volume %q != %q", trial, windowsVolumeName(resLookup), upperDrv)
+		}
+
+		//    (c) Mismatched-drive or empty lookup falls back to DRIVE:\ root.
+		resFallback, ok := resolveWindowsDriveRelativePath(driveRel, diffWD, func(d string) string {
+			if trial%2 == 0 {
+				return ""
+			}
+			return otherUpperDrv + `\WrongDrive`
+		})
+		if !ok || !isWindowsAbsPath(resFallback) || !strings.HasPrefix(strings.ToUpper(resFallback), upperDrv+`\`) {
+			t.Fatalf("trial %d: fallback resolution failed: ok=%v res=%q", trial, ok, resFallback)
+		}
+	}
+}
+
+func TestProp_DropImportEpochsAndNetworkShareRejection(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xde0be90c, 0x9e3779b9))
+
+	dir := t.TempDir()
+	playlistFiles := []string{
+		filepath.Join(dir, "live1.m3u"),
+		filepath.Join(dir, "live2.m3u8"),
+		filepath.Join(dir, "live3.txt"),
+	}
+	videoFiles := []string{
+		filepath.Join(dir, "clip1.mp4"),
+		filepath.Join(dir, "clip2.mkv"),
+		filepath.Join(dir, "clip3.mov"),
+	}
+	for _, p := range append(append([]string(nil), playlistFiles...), videoFiles...) {
+		if err := os.WriteFile(p, []byte("#EXTM3U\n"), 0o600); err != nil {
+			t.Fatalf("seed file %s: %v", p, err)
+		}
+	}
+	uncPaths := []string{
+		`\\srv\share\list.m3u`,
+		`\\fileserver\media\movie.mp4`,
+		`//nas/iptv/channels.m3u8`,
+		`//nas/videos/clip.mkv`,
+		`\\?\UNC\srv\share\list.m3u`,
+		`\\?\UNC\srv\share\clip.mp4`,
+		"   ",
+	}
+
+	// 1. Property check on filterDroppedFiles: UNC / network share paths NEVER survive filtering,
+	//    while valid local files in mixed drops are preserved intact.
+	for trial := range 150 {
+		var mixed []string
+		wantValid := 0
+		nUNC := 1 + rng.IntN(3)
+		for range nUNC {
+			mixed = append(mixed, uncPaths[rng.IntN(len(uncPaths))])
+		}
+		if rng.IntN(2) == 0 {
+			mixed = append(mixed, videoFiles[rng.IntN(len(videoFiles))])
+			wantValid++
+		}
+		if rng.IntN(2) == 0 {
+			mixed = append(mixed, playlistFiles[rng.IntN(len(playlistFiles))])
+			wantValid++
+		}
+		rng.Shuffle(len(mixed), func(i, j int) { mixed[i], mixed[j] = mixed[j], mixed[i] })
+
+		got := filterDroppedFiles(context.Background(), mixed, os.Stat)
+		if len(got) != wantValid {
+			t.Fatalf("trial %d: filterDroppedFiles(%v) returned %d files (%+v), want %d", trial, mixed, len(got), got, wantValid)
+		}
+		for _, f := range got {
+			if isRejectedDropPath(f.path) {
+				t.Fatalf("trial %d: rejected UNC path %q slipped past filterDroppedFiles", trial, f.path)
+			}
+		}
+	}
+
+	// 2. Randomized stateful drop-queue + restore-epoch PBT across Main / Player / QuickPlay scopes.
+	oldImporter := droppedPlaylistImporter
+	oldVideo := droppedLocalVideoOpener
+	oldMain := droppedMainWindowOpener
+	t.Cleanup(func() {
+		droppedPlaylistImporter = oldImporter
+		droppedLocalVideoOpener = oldVideo
+		droppedMainWindowOpener = oldMain
+	})
+
+	freshUNCChecks := 0
+	for trial := range 80 {
+		a := newApp()
+		a.storeEpoch.Store(1)
+		a.playbackIntentGen.Store(1)
+
+		type queuedJob struct {
+			scope windowScope
+			epoch uint64
+			kind  string // "playlist", "video", "unc"
+			fn    func()
+		}
+		jobsCh := make(chan func(), 64)
+		a.dispatchFn = func(fn func()) { jobsCh <- fn }
+		a.dispatchUIFn = func(changes uiChange, fn func()) {
+			if changes == changeNotices {
+				fn()
+				return
+			}
+			jobsCh <- fn
+		}
+
+		var importedPaths []string
+		var openedVideos []string
+		droppedPlaylistImporter = func(_ *app, p string, _ uint64) {
+			importedPaths = append(importedPaths, p)
+		}
+		droppedLocalVideoOpener = func(_ *app, ch model.Channel, _ []model.Channel, _ int) {
+			openedVideos = append(openedVideos, ch.URL())
+		}
+		droppedMainWindowOpener = func(*windowManager) {}
+
+		wm := &windowManager{app: a}
+		var pending []queuedJob
+		scopes := []windowScope{winScopeMain, winScopePlayer, winScopeQuick}
+
+		// Track an active pending valid video drop on Player scope to prove UNC drops on ANY
+		// unrelated scope NEVER cancel it or bump playbackIntentGen / launchFileCancel.
+		var trackedVideoSnap *dropPlaybackSnapshot
+		trackedVideoAlive := false
+		launchCancelled := false
+		a.launchFileCancel = func() { launchCancelled = true }
+
+		dispatchDrop := func(scope windowScope, paths []string) {
+			switch scope {
+			case winScopeMain:
+				wm.handleMainWindowFileDrop(&mygo.FileDropEvent{Paths: paths}, 1)
+			case winScopePlayer:
+				wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{Paths: paths})
+			case winScopeQuick:
+				wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: paths})
+			}
+		}
+
+		collectJobs := func(scope windowScope, epoch uint64, kind string) {
+			select {
+			case fn := <-jobsCh:
+				pending = append(pending, queuedJob{scope: scope, epoch: epoch, kind: kind, fn: fn})
+			case <-time.After(2 * time.Second):
+				t.Fatalf("trial %d: timed out waiting for queued %s drop callback on scope %v", trial, kind, scope)
+			}
+		}
+
+		for step := range 20 {
+			switch rng.IntN(6) {
+			case 0: // Enqueue pre-restore playlist drop on a random scope.
+				sc := scopes[rng.IntN(len(scopes))]
+				ep := a.storeEpoch.Load()
+				p := playlistFiles[rng.IntN(len(playlistFiles))]
+				dispatchDrop(sc, []string{p})
+				collectJobs(sc, ep, "playlist")
+
+			case 1: // Arm a pending valid video drop on Player scope and track its freshness snapshot.
+				ep := a.storeEpoch.Load()
+				v := videoFiles[rng.IntN(len(videoFiles))]
+				dispatchDrop(winScopePlayer, []string{v})
+				snap := dropPlaybackSnapshot{
+					intentGen:  a.playbackIntentGen.Load(),
+					loadReqID:  a.player.loadReqID,
+					storeEpoch: ep,
+				}
+				trackedVideoSnap = &snap
+				trackedVideoAlive = true
+				launchCancelled = false
+				a.launchFileCancel = func() { launchCancelled = true }
+				collectJobs(winScopePlayer, ep, "video")
+
+			case 2, 3: // Drop pure UNC / network-share paths on Main or QuickPlay (unrelated scope to pending Player video).
+				sc := winScopeQuick
+				if rng.IntN(2) == 0 {
+					sc = winScopeMain
+				}
+				beforeIntent := a.playbackIntentGen.Load()
+				beforeLaunchCancelled := launchCancelled
+				wasFreshBefore := trackedVideoAlive && trackedVideoSnap != nil && a.isVideoDropFresh(*trackedVideoSnap)
+				unc := uncPaths[rng.IntN(len(uncPaths)-1)] // non-empty UNC so withDroppedFiles runs
+				dispatchDrop(sc, []string{unc})
+				if a.playbackIntentGen.Load() != beforeIntent {
+					t.Fatalf("trial %d step %d: UNC drop %q advanced playbackIntentGen (%d -> %d)",
+						trial, step, unc, beforeIntent, a.playbackIntentGen.Load())
+				}
+				if launchCancelled != beforeLaunchCancelled {
+					t.Fatalf("trial %d step %d: UNC drop %q cancelled unrelated launchFileCancel", trial, step, unc)
+				}
+				if wasFreshBefore {
+					freshUNCChecks++
+					if !a.isVideoDropFresh(*trackedVideoSnap) {
+						t.Fatalf("trial %d step %d: UNC drop %q invalidated pending valid video drop snapshot", trial, step, unc)
+					}
+				}
+				collectJobs(sc, a.storeEpoch.Load(), "unc")
+
+			case 4: // Begin or complete a Replace backup restore (advancing storeEpoch!).
+				if !a.storeRestorePending.Load() {
+					a.storeRestorePending.Store(true)
+				} else {
+					a.storeEpoch.Add(1)
+					a.storeRestorePending.Store(false)
+				}
+
+			case 5: // Deliver one pending drop callback in random order and assert invariants!
+				if len(pending) == 0 {
+					continue
+				}
+				idx := rng.IntN(len(pending))
+				job := pending[idx]
+				pending = append(pending[:idx], pending[idx+1:]...)
+
+				importedBefore := len(importedPaths)
+				curEpoch := a.storeEpoch.Load()
+				restorePending := a.storeRestorePending.Load()
+
+				job.fn()
+
+				// Invariant: pre-restore or restore-pending playlist drops MUST NEVER commit!
+				if job.kind == "playlist" && (restorePending || job.epoch != curEpoch) {
+					if len(importedPaths) != importedBefore {
+						t.Fatalf("trial %d step %d: stale playlist drop (jobEpoch=%d curEpoch=%d restorePending=%t) committed!",
+							trial, step, job.epoch, curEpoch, restorePending)
+					}
+				}
+				if job.kind == "video" && job.scope == winScopePlayer {
+					trackedVideoAlive = false
+				}
+			}
+		}
+
+		// Finish any active restore and advance epoch; then flush ALL remaining pre-restore playlist
+		// callbacks and prove ZERO of them commit after Replace restore!
+		a.storeEpoch.Add(1)
+		a.storeRestorePending.Store(false)
+		importedBeforeFlush := len(importedPaths)
+		for _, job := range pending {
+			job.fn()
+		}
+		if len(importedPaths) != importedBeforeFlush {
+			t.Fatalf("trial %d: %d pre-restore queued playlist drop(s) committed after Replace restore epoch bump!",
+				trial, len(importedPaths)-importedBeforeFlush)
+		}
+
+		// A fresh post-restore playlist drop at the current epoch MUST still commit normally.
+		freshEpoch := a.storeEpoch.Load()
+		wm.handleMainWindowFileDrop(&mygo.FileDropEvent{Paths: []string{playlistFiles[0]}}, 1)
+		select {
+		case fn := <-jobsCh:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("trial %d: post-restore playlist drop callback not dispatched", trial)
+		}
+		if len(importedPaths) != importedBeforeFlush+1 {
+			t.Fatalf("trial %d: post-restore playlist drop at current epoch %d failed to commit (got %d imports, want %d)",
+				trial, freshEpoch, len(importedPaths), importedBeforeFlush+1)
+		}
+	}
+	if freshUNCChecks < 20 {
+		t.Fatalf("expected >= 20 UNC drops tested while a valid video drop was fresh, got %d", freshUNCChecks)
+	}
+
+	// 3. Live SQLite store verification: pre-restore importDroppedFileForEpochAsync cannot write across Replace restore.
+	a := newTestAppWithStore(t)
+	jobs := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	m3uPath := filepath.Join(dir, "live_replace_check.m3u")
+	if err := os.WriteFile(m3uPath, []byte("#EXTM3U\n#EXTINF:-1,Stale Ch\nhttps://example.test/stale.m3u8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preEpoch := a.storeEpoch.Load()
+	a.importDroppedFileForEpochAsync(m3uPath, 0, preEpoch)
+	var commitFn func()
+	select {
+	case commitFn = <-jobs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async playlist parse")
+	}
+	a.storeEpoch.Add(1) // Simulate Replace restore committing before parse callback runs.
+	commitFn()
+	cfgs, err := a.store.ListConfigs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgs) != 0 {
+		t.Fatalf("pre-restore dropped playlist committed into SQLite after epoch bump: %+v", cfgs)
 	}
 }

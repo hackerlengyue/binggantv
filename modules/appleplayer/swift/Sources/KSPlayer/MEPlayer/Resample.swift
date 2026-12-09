@@ -529,11 +529,7 @@ public class AudioDescriptor: Equatable {
         // AVAudioSourceNode and NewTimePitch require a supported PCM rate.
         outputSampleRate = (8_000 ... 384_000).contains(sourceSampleRate) ? sourceSampleRate : Self.defaultSampleRate
         self.sampleFormat = sampleFormat
-        #if os(macOS)
         let channelCount = AVAudioChannelCount(2)
-        #else
-        let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: outChannel.safeChannelCount))
-        #endif
         storedAudioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
     }
 
@@ -628,11 +624,7 @@ public class AudioDescriptor: Equatable {
     }
 
     public func updateAudioFormat() {
-        #if os(macOS)
         let channelCount = AVAudioChannelCount(2)
-        #else
-        let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: channel.safeChannelCount))
-        #endif
         outputLock.withLock {
             storedAudioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
         }

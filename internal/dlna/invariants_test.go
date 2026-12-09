@@ -2,12 +2,18 @@ package dlna
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -632,47 +638,61 @@ func TestBFS_SessionResourcesRelayConservation(t *testing.T) {
 	t.Logf("BFS proven states (sessionResources RelayConservation, 0 leaks / exact 1-close): %d", len(visited))
 }
 
-// TestProp_UnauthenticatedSOAPRedaction proves GetMediaInfo and GetPositionInfo
-// never echo stream URLs, credentials, query tokens, or sender DIDL-Lite titles.
+// TestProp_UnauthenticatedSOAPRedaction proves GetMediaInfo, GetPositionInfo,
+// GetTransportInfo, GetDeviceCapabilities, and GetTransportSettings never echo
+// randomized stream URLs, credentials, query tokens, or sender DIDL-Lite titles.
 func TestProp_UnauthenticatedSOAPRedaction(t *testing.T) {
-	secrets := []string{
-		"super-secret-token-998877",
-		"admin:hunter2@",
-		"PrivateHomeTitleSecret",
-		"198.51.100.77:8443/private/live.m3u8",
-	}
-	rawURI := "http://admin:hunter2@198.51.100.77:8443/private/live.m3u8?auth=super-secret-token-998877"
-	didl := BuildDIDLLite("PrivateHomeTitleSecret", rawURI)
-
-	var received ReceivedMedia
-	run := &receiverRun{
-		udn:          "uuid:redaction-prop-test",
-		friendlyName: "TestReceiver",
-		transport:    "NO_MEDIA_PRESENT",
-		httpAddr:     &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18999},
-		onReceive:    func(m ReceivedMedia) { received = m },
-	}
-
-	_, _, fault := run.applyAction("SetAVTransportURI", map[string]string{
-		"CurrentURI":         rawURI,
-		"CurrentURIMetaData": didl,
-	})
-	if fault != nil {
-		t.Fatalf("SetAVTransportURI fault: %+v", fault)
-	}
-	// Local UI still receives the validated title and URL via OnReceive/run.media:
-	if received.Title == "" && run.media.Title != "PrivateHomeTitleSecret" {
-		t.Fatalf("local media title = %q, want PrivateHomeTitleSecret", run.media.Title)
-	}
-
-	for _, action := range []string{"GetMediaInfo", "GetPositionInfo"} {
-		respXML, aFault, aborted := run.executeSOAPAction(t.Context(), action, map[string]string{"InstanceID": "0"})
-		if aborted || aFault != nil {
-			t.Fatalf("%s aborted=%v fault=%+v", action, aborted, aFault)
+	rng := rand.New(rand.NewPCG(0xD2A1, 0x50A9))
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	randToken := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[rng.IntN(len(alphabet))]
 		}
-		for _, secret := range secrets {
-			if strings.Contains(respXML, secret) {
-				t.Fatalf("unauthenticated SOAP %s leaked secret %q in response:\n%s", action, secret, respXML)
+		return string(b)
+	}
+
+	actions := []string{"GetMediaInfo", "GetPositionInfo", "GetTransportInfo", "GetDeviceCapabilities", "GetTransportSettings"}
+	for trial := 0; trial < 100; trial++ {
+		user := "u" + randToken(8)
+		pass := "p" + randToken(10)
+		token := "tok_" + randToken(16)
+		title := "SecretTitle_" + randToken(12)
+		host := fmt.Sprintf("198.51.100.%d:%d", 10+rng.IntN(200), 8000+rng.IntN(1000))
+		pathSeg := "priv_" + randToken(8)
+		rawURI := fmt.Sprintf("http://%s:%s@%s/%s/live.m3u8?auth=%s", user, pass, host, pathSeg, token)
+		didl := BuildDIDLLite(title, rawURI)
+		secrets := []string{user, pass, token, title, host, pathSeg}
+
+		var received ReceivedMedia
+		run := &receiverRun{
+			udn:          fmt.Sprintf("uuid:redaction-prop-%d", trial),
+			friendlyName: "TestReceiver",
+			transport:    "NO_MEDIA_PRESENT",
+			httpAddr:     &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18999},
+			onReceive:    func(m ReceivedMedia) { received = m },
+		}
+
+		_, _, fault := run.applyAction("SetAVTransportURI", map[string]string{
+			"CurrentURI":         rawURI,
+			"CurrentURIMetaData": didl,
+		})
+		if fault != nil {
+			t.Fatalf("trial %d SetAVTransportURI fault: %+v", trial, fault)
+		}
+		if received.Title == "" && run.media.Title != title {
+			t.Fatalf("trial %d local media title = %q, want %q", trial, run.media.Title, title)
+		}
+
+		for _, action := range actions {
+			respXML, aFault, aborted := run.executeSOAPAction(t.Context(), action, map[string]string{"InstanceID": "0"})
+			if aborted || aFault != nil {
+				t.Fatalf("trial %d %s aborted=%v fault=%+v", trial, action, aborted, aFault)
+			}
+			for _, secret := range secrets {
+				if strings.Contains(respXML, secret) {
+					t.Fatalf("trial %d unauthenticated SOAP %s leaked secret %q in response:\n%s", trial, action, secret, respXML)
+				}
 			}
 		}
 	}
@@ -808,5 +828,828 @@ func TestProp_ReceiverHostAndUploadGuards(t *testing.T) {
 	}
 	if got := sanitizeMediaUploadTitle("   \x00\u202e\r\n  "); got != defaultUploadTitle {
 		t.Fatalf("all-control title = %q, want %q", got, defaultUploadTitle)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func makeXMLResponse(status int, body []byte) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"text/xml; charset=utf-8"}},
+		Body:       io.NopCloser(bytes.NewReader(body)),
+	}
+}
+
+func makeSOAPFaultResponse(code int, desc string) *http.Response {
+	body := BuildSOAPEnvelope("http://schemas.xmlsoap.org/soap/envelope/", "Fault",
+		fmt.Sprintf(`<faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>%d</errorCode><errorDescription>%s</errorDescription></UPnPError></detail>`,
+			code, desc))
+	return makeXMLResponse(http.StatusInternalServerError, body)
+}
+
+// TestBFS_DLNAAbsTimeFallbackAndTrackAdvance (BFS-7B) exhaustively explores the
+// full state space over (Fault710 ∈ {false,true}, NrTracks ∈ {0,1,2},
+// Track ∈ {0,1,2}, TrackURI ∈ {T1,T2,Empty}, MediaURI ∈ {T1,T2,Empty},
+// BoundExpectedURI ∈ {false,true}) against real *Controller.Seek, proving
+// Counterexample CE-7.4 is eliminated:
+//   - ABS_TIME is sent iff Fault710 && NrTracks == 1 && Track == 1 &&
+//     URI matches expectedURI (and neither TrackURI nor MediaURI conflicts).
+//   - NrTracks == 0 or Track == 0 (stopped/empty medium) NEVER triggers ABS_TIME.
+//   - A track advance discovered during the fault-710 probe (TrackURI == T2, or
+//     TrackURI == Empty && MediaURI == T2, including Track > 1 with T2)
+//     promotes the relay, publishes the advance, and returns ErrStaleTrack
+//     instead of masking the track advance as SOAP 710.
+func TestBFS_DLNAAbsTimeFallbackAndTrackAdvance(t *testing.T) {
+	const (
+		uriEmpty uint8 = iota
+		uriT1
+		uriT2
+	)
+	const (
+		rawA   = "https://origin.example/t1.mp4"
+		rawB   = "https://origin.example/t2.mp4"
+		relayA = "http://192.168.1.50:19011/t1.mp4"
+		relayB = "http://192.168.1.50:19012/t2.mp4"
+	)
+	uriStr := func(kind uint8) string {
+		switch kind {
+		case uriT1:
+			return relayA
+		case uriT2:
+			return relayB
+		default:
+			return ""
+		}
+	}
+
+	type state struct {
+		fault710    bool
+		nrTracks    uint8 // 0, 1, 2
+		track       uint8 // 0, 1, 2
+		trackURI    uint8 // Empty, T1, T2
+		mediaURI    uint8 // Empty, T1, T2
+		boundExpect bool
+	}
+
+	// Exhaustive BFS over the 6-dimensional discrete state graph.
+	start := state{}
+	visited := map[state]struct{}{start: {}}
+	queue := []state{start}
+
+	enqueue := func(s state) {
+		if _, seen := visited[s]; !seen {
+			visited[s] = struct{}{}
+			queue = append(queue, s)
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		// Verify this concrete state against a real *Controller.
+		var (
+			mu            sync.Mutex
+			seekUnits     []string
+			postSeekPhase bool
+		)
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			msg, err := decodeSOAP(body)
+			if err != nil {
+				return makeXMLResponse(http.StatusBadRequest, []byte(err.Error())), nil
+			}
+			args, _ := soapArgumentValues(msg.Element)
+			mu.Lock()
+			inPostSeek := postSeekPhase
+			mu.Unlock()
+
+			switch msg.XMLName.Local {
+			case "SetAVTransportURI", "SetNextAVTransportURI", "Play", "Stop":
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, msg.XMLName.Local+"Response", "")), nil
+			case "GetTransportInfo":
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetTransportInfoResponse",
+					"<CurrentTransportState>PLAYING</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>")), nil
+			case "GetMediaInfo":
+				nr := "1"
+				mURI := relayA
+				if inPostSeek {
+					nr = fmt.Sprintf("%d", cur.nrTracks)
+					mURI = uriStr(cur.mediaURI)
+				}
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetMediaInfoResponse",
+					fmt.Sprintf("<NrTracks>%s</NrTracks><MediaDuration>00:05:00</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>",
+						nr, mURI))), nil
+			case "GetPositionInfo":
+				tr := "1"
+				tURI := relayA
+				if inPostSeek {
+					tr = fmt.Sprintf("%d", cur.track)
+					tURI = uriStr(cur.trackURI)
+				}
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetPositionInfoResponse",
+					fmt.Sprintf("<Track>%s</Track><TrackDuration>00:05:00</TrackDuration><TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI><RelTime>00:00:15</RelTime>",
+						tr, tURI))), nil
+			case "Seek":
+				unit := args["Unit"]
+				mu.Lock()
+				seekUnits = append(seekUnits, unit)
+				if unit == seekUnitRelTime {
+					// Simulate renderer state observed right after REL_TIME faults.
+					postSeekPhase = true
+				}
+				mu.Unlock()
+				if unit == seekUnitRelTime && cur.fault710 {
+					return makeSOAPFaultResponse(upnpErrorSeekModeNotSupported, "Seek mode not supported"), nil
+				}
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "SeekResponse", "")), nil
+			default:
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, msg.XMLName.Local+"Response", "")), nil
+			}
+		})
+
+		c := NewController(NewClient(&http.Client{Transport: rt}))
+		c.SetPollInterval(time.Hour)
+		var relayAClosed, relayBClosed atomic.Bool
+		relayFn := func(_ context.Context, rawURL string, _ map[string]string) (string, func(), error) {
+			if rawURL == rawA {
+				return relayA, func() { relayAClosed.Store(true) }, nil
+			}
+			return relayB, func() { relayBClosed.Store(true) }, nil
+		}
+		var (
+			pubMu  sync.Mutex
+			pubURI string
+		)
+		c.SetOnPositionUpdate(func(_ uint64, pos PositionInfo) {
+			pubMu.Lock()
+			pubURI = pos.TrackURI
+			pubMu.Unlock()
+		})
+		dev := Device{ID: "uuid:bfs-7b", FriendlyName: "BFS-7B TV", AVTransportURL: "http://127.0.0.1:18080/avtransport"}
+		if err := c.Cast(t.Context(), dev, "T1", rawA, nil, true, relayFn); err != nil {
+			c.Close()
+			t.Fatalf("state %+v Cast: %v", cur, err)
+		}
+		if err := c.SetNext(t.Context(), "T2", rawB, nil, true, relayFn); err != nil {
+			c.Close()
+			t.Fatalf("state %+v SetNext: %v", cur, err)
+		}
+
+		seekCtx := t.Context()
+		if cur.boundExpect {
+			seekCtx = WithExpectedTrackURI(WithExpectedCastID(seekCtx, c.ActiveCastID()), relayA)
+		}
+		seekErr := c.Seek(seekCtx, 30*time.Second)
+
+		mu.Lock()
+		units := append([]string(nil), seekUnits...)
+		mu.Unlock()
+		pubMu.Lock()
+		gotPub := pubURI
+		pubMu.Unlock()
+
+		wantTrackAdvance := cur.fault710 && (cur.trackURI == uriT2 || (cur.trackURI == uriEmpty && cur.mediaURI == uriT2))
+		wantAbsTime := cur.fault710 &&
+			!wantTrackAdvance &&
+			cur.nrTracks == 1 &&
+			cur.track == 1 &&
+			(cur.trackURI == uriT1 || cur.mediaURI == uriT1) &&
+			cur.trackURI != uriT2 &&
+			cur.mediaURI != uriT2
+
+		sentAbsTime := len(units) == 2 && units[0] == seekUnitRelTime && units[1] == seekUnitAbsTime
+		if sentAbsTime != wantAbsTime {
+			c.Close()
+			t.Fatalf("CE-7.4 violation on state %+v: sentAbsTime=%v (units=%v), want %v", cur, sentAbsTime, units, wantAbsTime)
+		}
+		if wantAbsTime && seekErr != nil {
+			c.Close()
+			t.Fatalf("state %+v: ABS_TIME fallback failed: %v", cur, seekErr)
+		}
+		if wantTrackAdvance {
+			if !errors.Is(seekErr, ErrStaleTrack) {
+				c.Close()
+				t.Fatalf("CE-7.4 violation on state %+v: err=%v, want ErrStaleTrack (must not mask track advance as 710)", cur, seekErr)
+			}
+			if !SameMediaURI(gotPub, relayB) {
+				c.Close()
+				t.Fatalf("CE-7.4 violation on state %+v: published TrackURI=%q, want %q", cur, gotPub, relayB)
+			}
+			if !relayAClosed.Load() || relayBClosed.Load() {
+				c.Close()
+				t.Fatalf("state %+v: relay promotion wrong (A closed=%v, B closed=%v)", cur, relayAClosed.Load(), relayBClosed.Load())
+			}
+		} else if cur.fault710 && !wantAbsTime {
+			if !isSOAPFaultCode(seekErr, upnpErrorSeekModeNotSupported) {
+				c.Close()
+				t.Fatalf("state %+v: err=%v, want SOAP fault 710", cur, seekErr)
+			}
+		} else if !cur.fault710 && seekErr != nil {
+			c.Close()
+			t.Fatalf("state %+v: unexpected seek error: %v", cur, seekErr)
+		}
+		c.Close()
+
+		// Expand all single-coordinate neighbor transitions in BFS.
+		if !cur.fault710 {
+			n := cur
+			n.fault710 = true
+			enqueue(n)
+		}
+		if cur.nrTracks < 2 {
+			n := cur
+			n.nrTracks++
+			enqueue(n)
+		}
+		if cur.track < 2 {
+			n := cur
+			n.track++
+			enqueue(n)
+		}
+		if cur.trackURI < uriT2 {
+			n := cur
+			n.trackURI++
+			enqueue(n)
+		}
+		if cur.mediaURI < uriT2 {
+			n := cur
+			n.mediaURI++
+			enqueue(n)
+		}
+		if !cur.boundExpect {
+			n := cur
+			n.boundExpect = true
+			enqueue(n)
+		}
+	}
+
+	const wantStates = 2 * 3 * 3 * 3 * 3 * 2 // 324 states
+	if len(visited) != wantStates {
+		t.Fatalf("BFS-7B explored %d states, want exact %d", len(visited), wantStates)
+	}
+	t.Logf("BFS-7B proven states (DLNA Fault-710 ABS_TIME fallback & TrackAdvance CE-7.4): %d", len(visited))
+}
+
+// TestProp_ControllerStatefulSeekAbsTimeAndOpenHome (D1) drives real *Controller
+// instances through randomized command sequences covering AVTransport Fault 710
+// ABS_TIME fallback, stale-track Seek detection, relay close-once conservation,
+// and OpenHome Playlist ownership guards.
+func TestProp_ControllerStatefulSeekAbsTimeAndOpenHome(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xD101, 0xCE74))
+
+	// Part A: Randomized AVTransport stateful sequences.
+	for trial := 0; trial < 40; trial++ {
+		var (
+			mu          sync.Mutex
+			curTrack    = "http://192.168.1.50:19100/t0.mp4"
+			nextTrack   = ""
+			nrTracks    = 1
+			trackNum    = 1
+			relFault    = 0
+			seekHistory []string
+		)
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			msg, err := decodeSOAP(body)
+			if err != nil {
+				return makeXMLResponse(http.StatusBadRequest, []byte(err.Error())), nil
+			}
+			args, _ := soapArgumentValues(msg.Element)
+			mu.Lock()
+			defer mu.Unlock()
+			switch msg.XMLName.Local {
+			case "SetAVTransportURI":
+				curTrack = args["CurrentURI"]
+				nextTrack = ""
+				nrTracks = 1
+				trackNum = 1
+			case "SetNextAVTransportURI":
+				nextTrack = args["NextURI"]
+			case "GetTransportInfo":
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetTransportInfoResponse",
+					"<CurrentTransportState>PLAYING</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>")), nil
+			case "GetMediaInfo":
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetMediaInfoResponse",
+					fmt.Sprintf("<NrTracks>%d</NrTracks><MediaDuration>00:10:00</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData><NextURI>%s</NextURI><NextURIMetaData></NextURIMetaData>",
+						nrTracks, curTrack, nextTrack))), nil
+			case "GetPositionInfo":
+				return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetPositionInfoResponse",
+					fmt.Sprintf("<Track>%d</Track><TrackDuration>00:10:00</TrackDuration><TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI><RelTime>00:00:20</RelTime>",
+						trackNum, curTrack))), nil
+			case "Seek":
+				unit := args["Unit"]
+				seekHistory = append(seekHistory, unit)
+				if unit == seekUnitRelTime && relFault != 0 {
+					return makeSOAPFaultResponse(relFault, "Seek fault"), nil
+				}
+			}
+			return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(avTransportType, msg.XMLName.Local+"Response", "")), nil
+		})
+
+		c := NewController(NewClient(&http.Client{Transport: rt}))
+		c.SetPollInterval(time.Hour)
+		var relayMu sync.Mutex
+		var relayCloses []*atomic.Int32
+		relaySeq := 0
+		relayFn := func(_ context.Context, _ string, _ map[string]string) (string, func(), error) {
+			relayMu.Lock()
+			defer relayMu.Unlock()
+			relaySeq++
+			cnt := new(atomic.Int32)
+			relayCloses = append(relayCloses, cnt)
+			uri := fmt.Sprintf("http://192.168.1.50:19100/r_%d_%d.mp4", trial, relaySeq)
+			return uri, func() { cnt.Add(1) }, nil
+		}
+
+		dev := Device{ID: fmt.Sprintf("uuid:d1-av-%d", trial), FriendlyName: "D1 TV", AVTransportURL: "http://127.0.0.1:18080/av"}
+		if err := c.Cast(t.Context(), dev, "Init", "https://origin.example/init.mp4", nil, true, relayFn); err != nil {
+			c.Close()
+			t.Fatalf("trial %d Cast: %v", trial, err)
+		}
+		castID := c.ActiveCastID()
+		knownTrack := c.Status().StreamURL
+
+		for step := 0; step < 8; step++ {
+			switch rng.IntN(4) {
+			case 0: // SetNext a fresh relay track
+				_ = c.SetNext(t.Context(), "Next", fmt.Sprintf("https://origin.example/n_%d.mp4", step), nil, true, relayFn)
+			case 1: // Autonomous renderer track advance if queued
+				mu.Lock()
+				if nextTrack != "" {
+					curTrack = nextTrack
+					nextTrack = ""
+				}
+				mu.Unlock()
+			case 2: // Randomize fault mode & track counts, then Seek
+				faultChoices := []int{0, 710, 701, 711}
+				fCode := faultChoices[rng.IntN(len(faultChoices))]
+				nTr := rng.IntN(3) // 0, 1, 2
+				cTr := rng.IntN(3) // 0, 1, 2
+				mu.Lock()
+				relFault = fCode
+				nrTracks = nTr
+				trackNum = cTr
+				live := curTrack
+				beforeLen := len(seekHistory)
+				mu.Unlock()
+
+				seekCtx := WithExpectedTrackURI(WithExpectedCastID(t.Context(), castID), knownTrack)
+				err := c.Seek(seekCtx, time.Duration(10+step)*time.Second)
+
+				mu.Lock()
+				deltaUnits := append([]string(nil), seekHistory[beforeLen:]...)
+				mu.Unlock()
+
+				if !SameMediaURI(live, knownTrack) {
+					if !errors.Is(err, ErrStaleTrack) {
+						c.Close()
+						t.Fatalf("trial %d step %d: stale track seek err=%v, want ErrStaleTrack", trial, step, err)
+					}
+					if len(deltaUnits) != 0 {
+						c.Close()
+						t.Fatalf("trial %d step %d: stale track sent Seek units %v", trial, step, deltaUnits)
+					}
+					knownTrack = live
+				} else {
+					wantAbs := fCode == 710 && nTr == 1 && cTr == 1
+					gotAbs := len(deltaUnits) == 2 && deltaUnits[1] == seekUnitAbsTime
+					if gotAbs != wantAbs {
+						c.Close()
+						t.Fatalf("trial %d step %d (fault=%d,nr=%d,tr=%d): gotAbs=%v units=%v, want %v",
+							trial, step, fCode, nTr, cTr, gotAbs, deltaUnits, wantAbs)
+					}
+				}
+			case 3: // Sync knownTrack via LastPosition if updated
+				if pos, ok := c.LastPosition(castID); ok && pos.TrackURI != "" {
+					knownTrack = pos.TrackURI
+				}
+			}
+		}
+
+		c.Close()
+		relayMu.Lock()
+		for i, cnt := range relayCloses {
+			if cnt.Load() != 1 {
+				t.Fatalf("trial %d relay %d close count = %d, want exact 1", trial, i, cnt.Load())
+			}
+		}
+		relayMu.Unlock()
+	}
+
+	// Part B: Randomized OpenHome Playlist ownership & DeleteId invariants.
+	for trial := 0; trial < 30; trial++ {
+		ownedID := uint64(1 + rng.IntN(50))
+		currentIDVal := fmt.Sprintf("%d", ownedID)
+		mode := rng.IntN(3) // 0=owned, 1=hijacked by another ID, 2=invalid/non-numeric
+		if mode == 1 {
+			currentIDVal = fmt.Sprintf("%d", ownedID+100)
+		} else if mode == 2 {
+			currentIDVal = "not-a-number"
+		}
+
+		var (
+			mu          sync.Mutex
+			actions     []string
+			deletedIDs  []string
+			seekedValue string
+		)
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPAction"), `"`), "#")
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			actions = append(actions, action)
+			var reply string
+			switch action {
+			case "Insert":
+				reply = fmt.Sprintf("<NewId>%d</NewId>", ownedID)
+			case "Id":
+				reply = "<Value>" + currentIDVal + "</Value>"
+			case "SeekSecondAbsolute":
+				if _, after, ok := strings.Cut(string(body), "<Value>"); ok {
+					seekedValue, _, _ = strings.Cut(after, "</Value>")
+				}
+			case "DeleteId":
+				if _, after, ok := strings.Cut(string(body), "<Value>"); ok {
+					idStr, _, _ := strings.Cut(after, "</Value>")
+					deletedIDs = append(deletedIDs, idStr)
+				}
+			}
+			mu.Unlock()
+			return makeXMLResponse(http.StatusOK, BuildSOAPEnvelope(OpenHomePlaylistServiceType, action+"Response", reply)), nil
+		})
+
+		c := NewController(NewClient(&http.Client{Transport: rt}))
+		c.SetPollInterval(time.Hour)
+		dev := Device{ID: fmt.Sprintf("uuid:d1-oh-%d", trial), OpenHomePlaylistControlURL: "http://127.0.0.1:18080/oh"}
+		if err := c.Cast(t.Context(), dev, "Radio", "http://198.51.100.10/r.mp3", nil, false, nil); err != nil {
+			c.Close()
+			t.Fatalf("openhome trial %d Cast: %v", trial, err)
+		}
+
+		seekSec := 10 + rng.IntN(300)
+		seekErr := c.Seek(t.Context(), time.Duration(seekSec)*time.Second)
+		if mode == 0 {
+			if seekErr != nil {
+				c.Close()
+				t.Fatalf("openhome trial %d owned Seek failed: %v", trial, seekErr)
+			}
+			mu.Lock()
+			gotSeek := seekedValue
+			mu.Unlock()
+			if gotSeek != fmt.Sprintf("%d", seekSec) {
+				c.Close()
+				t.Fatalf("openhome trial %d SeekSecondAbsolute = %q, want %d", trial, gotSeek, seekSec)
+			}
+		} else {
+			if seekErr == nil {
+				c.Close()
+				t.Fatalf("openhome trial %d mode=%d Seek unexpectedly succeeded", trial, mode)
+			}
+			if mode == 1 && !errors.Is(seekErr, ErrNoActiveCast) {
+				c.Close()
+				t.Fatalf("openhome trial %d hijacked Seek err=%v, want ErrNoActiveCast", trial, seekErr)
+			}
+		}
+
+		stopErr := c.Stop(t.Context())
+		if mode == 2 && stopErr == nil {
+			c.Close()
+			t.Fatalf("openhome trial %d invalid Id Stop unexpectedly succeeded", trial)
+		}
+		if mode != 2 && stopErr != nil {
+			c.Close()
+			t.Fatalf("openhome trial %d mode=%d Stop failed: %v", trial, mode, stopErr)
+		}
+		c.Close()
+
+		mu.Lock()
+		gotDeletes := append([]string(nil), deletedIDs...)
+		gotActions := append([]string(nil), actions...)
+		mu.Unlock()
+
+		wantIDStr := fmt.Sprintf("%d", ownedID)
+		if len(gotDeletes) == 0 || gotDeletes[0] != wantIDStr {
+			t.Fatalf("openhome trial %d DeleteId = %v, want [%s] (actions=%v)", trial, gotDeletes, wantIDStr, gotActions)
+		}
+		if mode != 0 {
+			for _, act := range gotActions {
+				if act == "SeekSecondAbsolute" || act == "Stop" {
+					t.Fatalf("openhome trial %d mode=%d sent forbidden %s when not owner (actions=%v)", trial, mode, act, gotActions)
+				}
+			}
+		}
+	}
+}
+
+// FuzzSanitizeCurrentURIMetaData (D2) fuzzes strict DIDL-Lite XML sanitization,
+// enforcing byte budget, idempotence, zero surviving control/bidi runes, and
+// strict XML validity on every accepted output.
+func FuzzSanitizeCurrentURIMetaData(f *testing.F) {
+	valid := BuildDIDLLite("Episode 1", "http://198.51.100.10/ep1.mp4")
+	f.Add(valid)
+	f.Add("\xef\xbb\xbf" + valid)
+	f.Add(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="1"><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">OK</dc:title></item></DIDL-Lite>`)
+	f.Add(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item>&#x202e;evil</item></DIDL-Lite>`)
+	f.Add(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item>&#x85;c1</item></DIDL-Lite>`)
+	f.Add(`<NotDIDL><item/></NotDIDL>`)
+	f.Add("   <?xml version=\"1.0\"?>" + valid)
+	f.Add("<DIDL-Lite>\x00</DIDL-Lite>")
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		out := sanitizeCurrentURIMetaData(raw)
+		if out == "" {
+			return
+		}
+		if len(out) > maxStoredMetadataBytes {
+			t.Fatalf("sanitized metadata exceeded budget: %d > %d", len(out), maxStoredMetadataBytes)
+		}
+		if again := sanitizeCurrentURIMetaData(out); again != out {
+			t.Fatalf("sanitizeCurrentURIMetaData not idempotent: %q != %q", again, out)
+		}
+		for _, r := range out {
+			if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') ||
+				(r >= 0x7f && r <= 0x9f) ||
+				r == 0x061c || r == 0x200e || r == 0x200f ||
+				(r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+				t.Fatalf("sanitized metadata retained disallowed rune U+%04X in %q", r, out)
+			}
+		}
+		doc, err := parseStrictXMLWithOptions([]byte(out), strictXMLOptions{})
+		if err != nil || doc == nil || doc.Root == nil || doc.Root.Local != "DIDL-Lite" {
+			t.Fatalf("sanitized metadata failed strict XML re-parse: err=%v out=%q", err, out)
+		}
+	})
+}
+
+// TestPropNormalizeMediaURI (D2) tests idempotence, equivalence-class closure,
+// RFC 3986 unreserved percent-decoding, reserved percent-escape preservation,
+// and SameMediaURI reflexivity/symmetry/transitivity across randomized URIs.
+func TestPropNormalizeMediaURI(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xD202, 0x3986))
+	schemes := []string{"http", "HTTP", "Http", "https", "HTTPS", "hTtPs"}
+	hosts := []string{
+		"192.168.1.50", "Example.COM", "CDN.Media.Test", "[2001:DB8::1]", "[::1]",
+	}
+	unreserved := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+	reservedHex := []string{"%2f", "%2F", "%3f", "%3F", "%26", "%3d", "%3D", "%2b", "%2B", "%20"}
+
+	for trial := 0; trial < 400; trial++ {
+		scheme := schemes[rng.IntN(len(schemes))]
+		host := hosts[rng.IntN(len(hosts))]
+		lowScheme := strings.ToLower(scheme)
+		var portVariant string
+		if rng.IntN(3) == 0 {
+			if lowScheme == "http" {
+				portVariant = ":80"
+			} else {
+				portVariant = ":443"
+			}
+		} else if rng.IntN(2) == 0 {
+			portVariant = fmt.Sprintf(":%d", 8080+rng.IntN(20))
+		}
+
+		// Build a path with both unreserved percent-escapes and reserved escapes.
+		ch := unreserved[rng.IntN(len(unreserved))]
+		res := reservedHex[rng.IntN(len(reservedHex))]
+		pathA := fmt.Sprintf("/seg/%c/item%sfile", ch, strings.ToUpper(res))
+		pathB := fmt.Sprintf("/seg/%%%02x/item%sfile", ch, strings.ToLower(res))
+		if rng.IntN(5) == 0 {
+			pathA, pathB = "", "/"
+		}
+		queryA := fmt.Sprintf("k=%c&r=%s", ch, strings.ToUpper(res))
+		queryB := fmt.Sprintf("k=%%%02X&r=%s", ch, strings.ToLower(res))
+
+		uA := fmt.Sprintf("  %s://%s%s%s?%s  ", lowScheme, strings.ToLower(host), "", pathA, queryA)
+		uB := fmt.Sprintf("%s://%s%s%s?%s", scheme, host, portVariant, pathB, queryB)
+		if portVariant != "" && portVariant != ":80" && portVariant != ":443" {
+			uA = fmt.Sprintf("  %s://%s%s%s?%s  ", lowScheme, strings.ToLower(host), portVariant, pathA, queryA)
+		}
+
+		nA := NormalizeMediaURI(uA)
+		nB := NormalizeMediaURI(uB)
+
+		// 1. Idempotence.
+		if NormalizeMediaURI(nA) != nA || NormalizeMediaURI(nB) != nB {
+			t.Fatalf("trial %d NormalizeMediaURI not idempotent: nA=%q nB=%q", trial, nA, nB)
+		}
+		// 2. Equivalent spellings must normalize identically & satisfy SameMediaURI.
+		if nA != nB {
+			t.Fatalf("trial %d equivalent URIs diverged:\n uA=%q -> %q\n uB=%q -> %q", trial, uA, nA, uB, nB)
+		}
+		if !SameMediaURI(uA, uB) || !SameMediaURI(uB, uA) || !SameMediaURI(uA, uA) {
+			t.Fatalf("trial %d SameMediaURI equivalence failed for %q and %q", trial, uA, uB)
+		}
+		// 3. Reserved %2F must NEVER collapse to literal '/'.
+		uSlash := fmt.Sprintf("%s://%s/a/b", lowScheme, strings.ToLower(host))
+		uPct2F := fmt.Sprintf("%s://%s/a%%2fb", lowScheme, strings.ToLower(host))
+		if SameMediaURI(uSlash, uPct2F) {
+			t.Fatalf("trial %d %q conflated with %q", trial, uSlash, uPct2F)
+		}
+	}
+
+	// Empty and non-HTTP(S) edge cases.
+	if SameMediaURI("", "") || SameMediaURI("   ", "   ") {
+		t.Fatal("empty URIs must never compare equal under SameMediaURI")
+	}
+	if got := NormalizeMediaURI("  rtsp://Example.COM/live  "); got != "rtsp://Example.COM/live" {
+		t.Fatalf("non-HTTP NormalizeMediaURI altered input: %q", got)
+	}
+}
+
+// TestProp_UPnPXMLDepthSSDPCapAndNICPriority (D3) verifies randomized nested UPnP
+// device descriptions (depth 0..16), SSDP 128-device cap (with updates to known
+// UDNs still accepted), and physical-vs-virtual NIC priority selection.
+func TestProp_UPnPXMLDepthSSDPCapAndNICPriority(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xD303, 0x1280))
+
+	// 1. Randomized nested UPnP XML depth (0..16).
+	makeRendererFields := func(id string) string {
+		return fmt.Sprintf(
+			"<UDN>uuid:%s</UDN><friendlyName>%s</friendlyName><serviceList><service><serviceType>%s</serviceType><controlURL>/ctrl/%s</controlURL></service></serviceList>",
+			id, id, avTransportType, id,
+		)
+	}
+	for depth := 0; depth <= 16; depth++ {
+		var sb strings.Builder
+		sb.WriteString("<root><device>")
+		// Place a renderer at root (depth 0) AND one at target depth.
+		sb.WriteString(makeRendererFields(fmt.Sprintf("root-d%d", depth)))
+		for d := 1; d <= depth; d++ {
+			sb.WriteString("<deviceList><device>")
+			if d == depth || rng.IntN(3) == 0 {
+				sb.WriteString(makeRendererFields(fmt.Sprintf("node-d%d-at%d", depth, d)))
+			}
+		}
+		for d := 1; d <= depth; d++ {
+			sb.WriteString("</device></deviceList>")
+		}
+		sb.WriteString("</device></root>")
+
+		devices, err := parseDeviceDescriptions("http://192.168.1.50:8080/desc.xml", []byte(sb.String()), nil)
+		if err != nil {
+			t.Fatalf("depth %d parseDeviceDescriptions error: %v", depth, err)
+		}
+		found := make(map[string]bool, len(devices))
+		for _, dev := range devices {
+			found[dev.ID] = true
+		}
+		if !found[fmt.Sprintf("uuid:root-d%d", depth)] {
+			t.Fatalf("depth %d missing root renderer", depth)
+		}
+		deepID := fmt.Sprintf("uuid:node-d%d-at%d", depth, depth)
+		if depth > 0 {
+			wantDeep := depth < maxDescriptionDepth
+			if found[deepID] != wantDeep {
+				t.Fatalf("depth %d: found deep renderer %s = %v, want %v (maxDescriptionDepth=%d)",
+					depth, deepID, found[deepID], wantDeep, maxDescriptionDepth)
+			}
+		}
+	}
+
+	// 2. Randomized SSDP 128-device cap (known-UDN updates still accepted at cap).
+	for trial := 0; trial < 30; trial++ {
+		byID := make(map[string]Device)
+		total := maxDiscoveredDevices + 20 + rng.IntN(80)
+		batch := make([]Device, total)
+		for i := 0; i < total; i++ {
+			batch[i] = Device{
+				ID:           fmt.Sprintf("uuid:cap-%04d", i),
+				FriendlyName: fmt.Sprintf("TV %04d", i),
+				Location:     fmt.Sprintf("http://192.168.1.%d:8080/z_desc_%04d.xml", 10+(i%200), i),
+				Peer:         PeerLink{Addr: netip.MustParseAddr(fmt.Sprintf("192.168.1.%d", 10+(i%200)))},
+			}
+		}
+		rng.Shuffle(len(batch), func(i, j int) { batch[i], batch[j] = batch[j], batch[i] })
+		mergeDiscoveredDevices(byID, batch)
+		if len(byID) != maxDiscoveredDevices {
+			t.Fatalf("trial %d len(byID) = %d, want exact %d", trial, len(byID), maxDiscoveredDevices)
+		}
+
+		// Pick a known UDN and verify BOTH smaller Location AND stronger PeerLink
+		// scope updates are STILL accepted at cap, while brand-new UDNs are dropped.
+		var known Device
+		for _, d := range byID {
+			known = d
+			break
+		}
+		scopedUpdate := known
+		scopedUpdate.Peer.InterfaceIndex = 7
+		scopedUpdate.Peer.Interface = "en0"
+		betterLoc := known
+		betterLoc.Location = "http://10.0.0.1:8080/a_better.xml"
+		overflow := Device{
+			ID:           "uuid:overflow-new-device",
+			FriendlyName: "Overflow",
+			Location:     "http://192.168.1.2:8080/a.xml",
+		}
+		mergeDiscoveredDevices(byID, []Device{scopedUpdate, overflow})
+		if len(byID) != maxDiscoveredDevices {
+			t.Fatalf("trial %d cap exceeded after scoped update + overflow: %d", trial, len(byID))
+		}
+		if _, leaked := byID[overflow.ID]; leaked {
+			t.Fatalf("trial %d overflow UDN admitted past cap", trial)
+		}
+		if byID[known.ID].Peer.InterfaceIndex != 7 {
+			t.Fatalf("trial %d scoped PeerLink update rejected for known UDN at cap", trial)
+		}
+		mergeDiscoveredDevices(byID, []Device{betterLoc})
+		if byID[known.ID].Location != betterLoc.Location {
+			t.Fatalf("trial %d lower Location update rejected for known UDN at cap: got %q", trial, byID[known.ID].Location)
+		}
+	}
+
+	// 3. Randomized physical-vs-virtual NIC priority PBT.
+	physNames := []string{"en0", "en1", "eth0", "wlan0", "Ethernet"}
+	virtNames := []string{"docker0", "utun0", "veth1234", "vmnet1", "tailscale0", "br-abcdef", "tun0"}
+	for trial := 0; trial < 80; trial++ {
+		var cands []ssdpInterfaceCandidate
+		var wantPriv, wantOther, wantAuto, wantVirt int
+		nIfaces := 1 + rng.IntN(10)
+		for i := 0; i < nIfaces; i++ {
+			kind := rng.IntN(6) // 0=priv, 1=other, 2=autoIP, 3=virtual, 4=loopback/down/p2p, 5=mixed
+			var name string
+			var ip net.IP
+			flags := net.FlagUp | net.FlagMulticast
+			switch kind {
+			case 0:
+				name = fmt.Sprintf("%s-%d", physNames[rng.IntN(len(physNames))], i)
+				ip = net.IPv4(192, 168, byte(1+i), 10)
+				wantPriv++
+			case 1:
+				name = fmt.Sprintf("%s-%d", physNames[rng.IntN(len(physNames))], i)
+				ip = net.IPv4(198, 51, 100, byte(10+i))
+				wantOther++
+			case 2:
+				name = fmt.Sprintf("%s-%d", physNames[rng.IntN(len(physNames))], i)
+				ip = net.IPv4(169, 254, byte(10+i), 20)
+				wantAuto++
+			case 3:
+				name = virtNames[rng.IntN(len(virtNames))]
+				ip = net.IPv4(172, 17, byte(i), 1)
+				wantVirt++
+			case 4:
+				name = fmt.Sprintf("bad-%d", i)
+				ip = net.IPv4(192, 168, 99, byte(10+i))
+				switch rng.IntN(3) {
+				case 0:
+					flags |= net.FlagLoopback
+				case 1:
+					flags |= net.FlagPointToPoint
+				case 2:
+					flags = net.FlagMulticast // down
+				}
+			case 5:
+				// Physical NIC with both Auto-IP and Private IP -> private IP wins.
+				name = fmt.Sprintf("%s-%d", physNames[rng.IntN(len(physNames))], i)
+				cands = append(cands, ssdpInterfaceCandidate{
+					device: net.Interface{Index: i + 1, Name: name, Flags: flags},
+					addrs: []net.Addr{
+						&net.IPNet{IP: net.IPv4(169, 254, 5, byte(10+i)), Mask: net.CIDRMask(16, 32)},
+						&net.IPNet{IP: net.IPv4(10, 0, byte(i), 5), Mask: net.CIDRMask(24, 32)},
+					},
+				})
+				wantPriv++
+				continue
+			}
+			cands = append(cands, ssdpInterfaceCandidate{
+				device: net.Interface{Index: i + 1, Name: name, Flags: flags},
+				addrs:  []net.Addr{&net.IPNet{IP: ip, Mask: net.CIDRMask(24, 32)}},
+			})
+		}
+
+		selected := selectSSDPInterfaces(cands)
+		hasPhys := wantPriv+wantOther+wantAuto > 0
+		if hasPhys {
+			if len(selected) != wantPriv+wantOther+wantAuto {
+				t.Fatalf("trial %d physical count = %d, want %d", trial, len(selected), wantPriv+wantOther+wantAuto)
+			}
+			// Verify strict priority bucket ordering: private (0) <= other (1) <= autoIP (2), zero virtual.
+			prevRank := 0
+			for _, s := range selected {
+				if strings.HasPrefix(s.device.Name, "bad-") {
+					t.Fatalf("trial %d selected excluded interface %s", trial, s.device.Name)
+				}
+				ip := net.IP(s.ip[:])
+				rank := 1 // other
+				if ip.IsPrivate() {
+					rank = 0
+				} else if isAutoIPAddr(netip.AddrFrom4(s.ip)) {
+					rank = 2
+				}
+				if rank < prevRank {
+					t.Fatalf("trial %d NIC priority order violated: rank %d after %d", trial, rank, prevRank)
+				}
+				prevRank = rank
+			}
+		} else if len(selected) != wantVirt {
+			t.Fatalf("trial %d virtual-only fallback count = %d, want %d", trial, len(selected), wantVirt)
+		}
 	}
 }

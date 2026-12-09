@@ -287,253 +287,29 @@ func stalkerRawItemUsable(raw stdjson.RawMessage) bool {
 // and byte caps. The returned page reports the bytes consumed by this page so
 // callers can carry one cumulative budget across every page and nested request.
 func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page stalkerRawPage, err error) {
-	if maxEntries <= 0 {
-		maxEntries = maxCatalogEntries
-	}
-	if maxBytes <= 0 {
-		maxBytes = maxCatalogParsedBytes
-	}
-	lr := &catalogLimitReader{r: r, limit: maxBytes}
-	br := newBOMStrippingReader(lr)
-	dec := newCatalogJSONDecoder(br)
-
-	classifyErr := func(parseErr error, detail string) error {
-		if lr.exceeded {
-			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
+	meta, err := decodeStalkerJSONPage(r, stalkerPageDecodeOpts{
+		itemLabel:       "媒体",
+		apiLabel:        "Stalker 接口",
+		allowObjectData: true,
+		maxEntries:      maxEntries,
+		maxBytes:        maxBytes,
+	}, func(val []byte) (int64, error) {
+		rawElem := stdjson.RawMessage(bytes.Clone(val))
+		if stalkerRawItemUsable(rawElem) {
+			page.usableItems++
 		}
-		if lr.err != nil {
-			return &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 媒体列表失败", Err: scrubURLError(lr.err)}
-		}
-		return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: detail, Err: parseErr}
-	}
-
-	var entries int
-	var parsedBytes int64
-	defer func() {
-		// Keep usage even when decoding returns an empty page on error.
-		page.entries = entries
-		page.bytes = max(lr.read, parsedBytes)
-	}()
-
-	for {
-		first, err := br.Peek(1)
-		if errors.Is(err, io.EOF) {
-			page.blank = true
-			return page, nil
-		}
-		if err != nil {
-			return stalkerRawPage{}, classifyErr(err, "Stalker 接口返回无效 JSON")
-		}
-		if first[0] == '{' {
-			break
-		}
-		if strings.ContainsRune(" \t\r\n", rune(first[0])) {
-			_, _ = br.Discard(1)
-			continue
-		}
-		snippet, err := io.ReadAll(io.LimitReader(br, 256))
-		if err == nil {
-			if errText, ok := stalkerErrorText(snippet); ok && isStalkerAuthErrorText(errText) {
-				return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-			}
-		}
-		return stalkerRawPage{}, classifyErr(err, "Stalker 接口返回无效 JSON")
-	}
-
-	decodePageField := func(key string) error {
-		page.explicitList = true
-		count, err := readCatalogIntField(dec)
-		if err != nil {
-			return err
-		}
-		if count > 0 {
-			if key == "total_items" {
-				page.totalItems = count
-			} else {
-				page.maxPageItems = count
-			}
-		}
-		return nil
-	}
-
-	decodeItems := func(open jsontext.Kind) error {
-		endKind := jsontext.Kind(']')
-		if open == '{' {
-			endKind = '}'
-		}
-		for dec.PeekKind() != endKind {
-			entries++
-			if entries > maxEntries {
-				return &model.SourceError{
-					Kind:   model.ErrKindInvalidContent,
-					Stage:  "stalker",
-					Detail: fmt.Sprintf("Stalker 媒体数量超过上限（最大 %d）", maxEntries),
-				}
-			}
-			if open == '{' {
-				if _, err := dec.ReadToken(); err != nil {
-					return classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-			}
-			val, err := dec.ReadValue()
-			if err != nil {
-				return classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-			rawElem := stdjson.RawMessage(bytes.Clone(val))
-			parsedBytes += int64(len(rawElem))
-			if parsedBytes > maxBytes || lr.exceeded {
-				return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
-			}
-			if stalkerRawItemUsable(rawElem) {
-				page.usableItems++
-			}
-			page.items = append(page.items, rawElem)
-		}
-		endTok, err := dec.ReadToken()
-		if err != nil {
-			return classifyErr(err, "Stalker 媒体列表 JSON 被截断")
-		}
-		if endTok.Kind() != endKind {
-			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
-		}
-		return nil
-	}
-
-	tok, err := dec.ReadToken()
+		page.items = append(page.items, rawElem)
+		return 0, nil
+	})
 	if err != nil {
-		return stalkerRawPage{}, classifyErr(err, "Stalker 接口返回无效 JSON")
+		return stalkerRawPage{entries: meta.entries, bytes: meta.bytes}, err
 	}
-	if tok.Kind() != '{' {
-		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回格式无效"}
-	}
-
-	for dec.PeekKind() != '}' {
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-		}
-		if keyTok.Kind() != '"' {
-			return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回无效字段名"}
-		}
-		switch key := keyTok.String(); key {
-		case "total_items", "max_page_items":
-			if err := decodePageField(key); err != nil {
-				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-		case "error", "message":
-			if dec.PeekKind() == '"' {
-				valTok, err := dec.ReadToken()
-				if err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-				if isStalkerAuthErrorText(valTok.String()) {
-					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-				}
-			} else if err := dec.SkipValue(); err != nil {
-				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-		case "js":
-			switch dec.PeekKind() {
-			case '"':
-				valTok, err := dec.ReadToken()
-				if err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-				if isStalkerAuthErrorText(valTok.String()) {
-					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-				}
-			case '[':
-				if _, err := dec.ReadToken(); err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-				if err := decodeItems('['); err != nil {
-					return stalkerRawPage{}, err
-				}
-			case '{':
-				if _, err := dec.ReadToken(); err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-				for dec.PeekKind() != '}' {
-					subKeyTok, err := dec.ReadToken()
-					if err != nil {
-						return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-					}
-					if subKeyTok.Kind() != '"' {
-						return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回无效字段名"}
-					}
-					switch subKey := subKeyTok.String(); subKey {
-					case "total_items", "max_page_items":
-						if err := decodePageField(subKey); err != nil {
-							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-						}
-					case "error", "message":
-						if dec.PeekKind() == '"' {
-							subValTok, err := dec.ReadToken()
-							if err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-							if isStalkerAuthErrorText(subValTok.String()) {
-								return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-							}
-						} else if err := dec.SkipValue(); err != nil {
-							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-						}
-					case "data":
-						page.explicitList = true
-						switch dataKind := dec.PeekKind(); dataKind {
-						case '[', '{':
-							if _, err := dec.ReadToken(); err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-							if err := decodeItems(dataKind); err != nil {
-								return stalkerRawPage{}, err
-							}
-						default:
-							if err := dec.SkipValue(); err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-						}
-					default:
-						if err := dec.SkipValue(); err != nil {
-							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-						}
-					}
-				}
-				endJS, err := dec.ReadToken()
-				if err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 被截断")
-				}
-				if endJS.Kind() != '}' {
-					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
-				}
-			default:
-				if err := dec.SkipValue(); err != nil {
-					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-				}
-			}
-		default:
-			if err := dec.SkipValue(); err != nil {
-				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-		}
-	}
-
-	endObj, err := dec.ReadToken()
-	if err != nil {
-		return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 被截断")
-	}
-	if endObj.Kind() != '}' {
-		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表包含多余或截断数据")
-	}
-	if lr.exceeded {
-		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
-	}
-	if lr.err != nil {
-		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 媒体列表失败", Err: scrubURLError(lr.err)}
-	}
+	page.blank = meta.blank
+	page.explicitList = meta.explicitList
+	page.totalItems = meta.totalItems
+	page.maxPageItems = meta.maxPageItems
+	page.entries = meta.entries
+	page.bytes = meta.bytes
 	return page, nil
 }
 
@@ -844,148 +620,152 @@ func (s *StalkerClient) fetchStalkerMediaCatalog(ctx context.Context, mediaType,
 	return portalURL, mac, catMap, catOrder, paged, nil
 }
 
-// FetchVOD fetches VOD categories and movies from a Stalker / Ministra portal.
-func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error) {
+type stalkerCatalogItemInfo struct {
+	fields    stalkerMediaItemFields
+	portalURL string
+	mac       string
+	name      string
+	group     string
+	artwork   string
+	year      string
+	rating    string
+}
+
+func (s *StalkerClient) fetchStalkerMediaCatalogItems(
+	ctx context.Context,
+	mediaType, errDetail string,
+	keep func(stalkerMediaItemFields) bool,
+	visit func(stalkerCatalogItemInfo),
+) (categories []string, incomplete bool, totalCount int, err error) {
 	ctx, cancel := playlistDownloadContext(ctx)
 	defer cancel()
 	if err := s.acquireOp(ctx); err != nil {
-		return nil, downloadError("stalker", "Stalker 请求已取消", err)
+		return nil, false, 0, downloadError("stalker", "Stalker 请求已取消", err)
 	}
 	defer s.releaseOp()
 	defer s.guardedCache.closeIdle()
 
-	portalURL, mac, catMap, catOrder, paged, err := s.fetchStalkerMediaCatalog(ctx, "vod", "获取 Stalker 点播列表失败")
+	portalURL, mac, catMap, catOrder, paged, err := s.fetchStalkerMediaCatalog(ctx, mediaType, errDetail)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
-	rawItems := paged.items
-
-	items := make([]model.Channel, 0, len(rawItems))
 	usedCats := make(map[string]struct{})
-	fallbackGroups := make([]string, 0, len(rawItems))
+	fallbackGroups := make([]string, 0, len(paged.items))
 	parsedLogoBase, hasLogoBase := portalLogoBaseURL(portalURL)
 	var itemReader bytes.Reader
 	itemDec := newCatalogJSONDecoder(&itemReader)
 
-	for _, raw := range rawItems {
+	for _, raw := range paged.items {
 		f := decodeStalkerMediaItem(&itemReader, itemDec, raw)
-		if f.cmd == "" {
+		if !keep(f) {
 			continue
 		}
-		name := firstNonEmptyXtream(f.name, f.oName, model.DefaultUntitledChannel)
 		group := catMap[f.catID]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
 		}
 		usedCats[group] = struct{}{}
 		fallbackGroups = append(fallbackGroups, group)
+		visit(stalkerCatalogItemInfo{
+			fields:    f,
+			portalURL: portalURL,
+			mac:       mac,
+			name:      firstNonEmptyXtream(f.name, f.oName, model.DefaultUntitledChannel),
+			group:     group,
+			artwork:   resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, firstNonEmptyXtream(f.screenshotURI, f.logo, f.pic)),
+			year:      extractVODYear(f.year, f.added),
+			rating:    firstNonEmptyXtream(f.ratingIMDB, f.ratingKinopoisk, f.rating),
+		})
+	}
+	return orderUsedCategories(catOrder, usedCats, fallbackGroups), paged.incomplete, paged.totalCount, nil
+}
 
-		listedURL := guardStalkerAbsoluteLink(stripStalkerCmdPrefix(f.cmd), portalURL)
-		poster := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, firstNonEmptyXtream(f.screenshotURI, f.logo, f.pic))
-		year := extractVODYear(f.year, f.added)
-		rating := firstNonEmptyXtream(f.ratingIMDB, f.ratingKinopoisk, f.rating)
-
-		ch := make(model.Channel, 14)
-		ch[model.KeyName] = name
-		ch[model.KeyURL] = listedURL
-		ch[model.KeyStalkerCmd] = f.cmd
-		ch[model.KeyStalkerPortal] = portalURL
-		ch[model.KeyStalkerMAC] = mac
-		ch[model.KeyStalkerMediaType] = "vod"
-		ch[model.KeyGroupTitle] = group
-		ch[model.KeyMediaMode] = "vod"
-		if f.id != "" {
-			ch[model.KeyStreamID] = f.id
-		}
-		if poster != "" {
-			ch[model.KeyTvgLogo] = poster
-		}
-		if f.description != "" {
-			ch[model.KeyVODPlot] = model.LimitVODMetadata(f.description)
-		}
-		if year != "" {
-			ch[model.KeyVODYear] = year
-		}
-		if rating != "" {
-			ch[model.KeyVODRating] = model.LimitVODMetadata(rating)
-		}
-		if f.added != "" {
-			ch[model.KeyVODAdded] = model.LimitVODMetadata(f.added)
-		}
-		if f.durationMin > 0 && f.durationMin <= maxPanelDurationSec/60 {
-			ch[model.KeyMediaDurationSec] = strconv.FormatInt(f.durationMin*60, 10)
-		}
-		ch.EnsureKey()
-		items = append(items, ch)
+// FetchVOD fetches VOD categories and movies from a Stalker / Ministra portal.
+func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error) {
+	var items []model.Channel
+	cats, incomplete, totalCount, err := s.fetchStalkerMediaCatalogItems(
+		ctx, "vod", "获取 Stalker 点播列表失败",
+		func(f stalkerMediaItemFields) bool { return f.cmd != "" },
+		func(info stalkerCatalogItemInfo) {
+			f := info.fields
+			ch := make(model.Channel, 14)
+			ch[model.KeyName] = info.name
+			ch[model.KeyURL] = guardStalkerAbsoluteLink(stripStalkerCmdPrefix(f.cmd), info.portalURL)
+			ch[model.KeyStalkerCmd] = f.cmd
+			ch[model.KeyStalkerPortal] = info.portalURL
+			ch[model.KeyStalkerMAC] = info.mac
+			ch[model.KeyStalkerMediaType] = "vod"
+			ch[model.KeyGroupTitle] = info.group
+			ch[model.KeyMediaMode] = "vod"
+			if f.id != "" {
+				ch[model.KeyStreamID] = f.id
+			}
+			if info.artwork != "" {
+				ch[model.KeyTvgLogo] = info.artwork
+			}
+			if f.description != "" {
+				ch[model.KeyVODPlot] = model.LimitVODMetadata(f.description)
+			}
+			if info.year != "" {
+				ch[model.KeyVODYear] = info.year
+			}
+			if info.rating != "" {
+				ch[model.KeyVODRating] = model.LimitVODMetadata(info.rating)
+			}
+			if f.added != "" {
+				ch[model.KeyVODAdded] = model.LimitVODMetadata(f.added)
+			}
+			if f.durationMin > 0 && f.durationMin <= maxPanelDurationSec/60 {
+				ch[model.KeyMediaDurationSec] = strconv.FormatInt(f.durationMin*60, 10)
+			}
+			ch.EnsureKey()
+			items = append(items, ch)
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 	model.AssignPlaylistEntryIDs(items)
-
 	return &MediaCatalogResult{
 		Items:      items,
-		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
-		Incomplete: paged.incomplete,
-		TotalCount: paged.totalCount,
+		Categories: cats,
+		Incomplete: incomplete,
+		TotalCount: totalCount,
 	}, nil
 }
 
 // FetchSeries fetches Series categories and TV show catalog entries from a Stalker / Ministra portal.
 func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, error) {
-	ctx, cancel := playlistDownloadContext(ctx)
-	defer cancel()
-	if err := s.acquireOp(ctx); err != nil {
-		return nil, downloadError("stalker", "Stalker 请求已取消", err)
-	}
-	defer s.releaseOp()
-	defer s.guardedCache.closeIdle()
-
-	portalURL, mac, catMap, catOrder, paged, err := s.fetchStalkerMediaCatalog(ctx, "series", "获取 Stalker 剧集列表失败")
+	var items []SeriesItem
+	cats, incomplete, totalCount, err := s.fetchStalkerMediaCatalogItems(
+		ctx, "series", "获取 Stalker 剧集列表失败",
+		func(f stalkerMediaItemFields) bool { return f.id != "" },
+		func(info stalkerCatalogItemInfo) {
+			f := info.fields
+			items = append(items, SeriesItem{
+				SeriesID:      f.id,
+				Name:          info.name,
+				Cover:         info.artwork,
+				Plot:          model.LimitVODMetadata(f.description),
+				Cast:          f.actors,
+				Genre:         firstNonEmptyXtream(f.genresStr, info.group),
+				ReleaseDate:   info.year,
+				Rating:        model.LimitVODMetadata(info.rating),
+				CategoryName:  info.group,
+				StalkerPortal: info.portalURL,
+				StalkerMAC:    info.mac,
+				StalkerCmd:    f.cmd,
+			})
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
-	rawItems := paged.items
-
-	items := make([]SeriesItem, 0, len(rawItems))
-	usedCats := make(map[string]struct{})
-	fallbackGroups := make([]string, 0, len(rawItems))
-	parsedLogoBase, hasLogoBase := portalLogoBaseURL(portalURL)
-	var itemReader bytes.Reader
-	itemDec := newCatalogJSONDecoder(&itemReader)
-
-	for _, raw := range rawItems {
-		f := decodeStalkerMediaItem(&itemReader, itemDec, raw)
-		if f.id == "" {
-			continue
-		}
-		name := firstNonEmptyXtream(f.name, f.oName, model.DefaultUntitledChannel)
-		group := catMap[f.catID]
-		if group == "" {
-			group = model.DefaultUncategorizedGroup
-		}
-		usedCats[group] = struct{}{}
-		fallbackGroups = append(fallbackGroups, group)
-
-		cover := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, firstNonEmptyXtream(f.screenshotURI, f.logo, f.pic))
-		items = append(items, SeriesItem{
-			SeriesID:      f.id,
-			Name:          name,
-			Cover:         cover,
-			Plot:          model.LimitVODMetadata(f.description),
-			Cast:          f.actors,
-			Genre:         firstNonEmptyXtream(f.genresStr, group),
-			ReleaseDate:   extractVODYear(f.year, f.added),
-			Rating:        model.LimitVODMetadata(firstNonEmptyXtream(f.ratingIMDB, f.ratingKinopoisk, f.rating)),
-			CategoryName:  group,
-			StalkerPortal: portalURL,
-			StalkerMAC:    mac,
-			StalkerCmd:    f.cmd,
-		})
-	}
-
 	return &SeriesCatalogResult{
 		Items:      items,
-		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
-		Incomplete: paged.incomplete,
-		TotalCount: paged.totalCount,
+		Categories: cats,
+		Incomplete: incomplete,
+		TotalCount: totalCount,
 	}, nil
 }
 

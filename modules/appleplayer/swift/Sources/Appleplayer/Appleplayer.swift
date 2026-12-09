@@ -36,18 +36,18 @@ func safeInt64(_ value: Double) -> Int64 {
     return Int64(exactly: truncated) ?? (truncated.sign == .minus ? .min : .max)
 }
 
-private func clampedRate(_ rate: Double) -> Double {
+func clampedRate(_ rate: Double) -> Double {
     guard rate.isFinite, rate > 0 else { return 1.0 }
     return max(0.25, min(4.0, rate))
 }
 
-private func clampedVolume(_ volume: Double) -> Double {
+func clampedVolume(_ volume: Double) -> Double {
     guard volume.isFinite else { return 1.0 }
     return max(0.0, min(2.0, volume))
 }
 
 /// clampedZoom keeps the free zoom inside the engine's supported 50%-300%.
-private func clampedZoom(_ zoom: Double) -> Double {
+func clampedZoom(_ zoom: Double) -> Double {
     guard zoom.isFinite, zoom > 0 else { return 1.0 }
     return max(0.5, min(3.0, zoom))
 }
@@ -905,6 +905,11 @@ final class ApplePlayerView: NSView, Player {
     private let embeddedSubtitles = EmbeddedSubtitleView(frame: .zero)
     private weak var selectedEmbeddedTrack: (any SubtitleInfo)?
     private(set) var pendingAudioTrackID: Int?
+    /// User's selected audio track intent for the currently open stream.
+    /// Persists across mid-stream engine cutovers (e.g. KSAVPlayer -> KSMEPlayer)
+    /// and AVPlayerItem replacements, and is cleared only on full layer teardown
+    /// (open / stop / close).
+    private(set) var preferredAudioTrackID: Int?
     private var currentOptions: KSOptions?
     private var currentRequest: OpenRequest?
 
@@ -1251,6 +1256,7 @@ final class ApplePlayerView: NSView, Player {
         // Enumerating before readyToPlay can therefore race that mutation or
         // dereference a freed AVStream*, so defer selection until readyToPlay.
         guard !closed else { return }
+        preferredAudioTrackID = trackID
         if let av = playerLayer?.player as? KSAVPlayer {
             bindAVPlayerTracksReady(av)
         }
@@ -2687,9 +2693,15 @@ final class ApplePlayerView: NSView, Player {
         guard av.onTracksReady == nil else { return }
         av.onTracksReady = { [weak self, weak av] in
             guard let self, let av, (self.playerLayer?.player as? KSAVPlayer) === av else { return }
-            if let pendingID = self.pendingAudioTrackID,
-               self.applyAudioTrackSelection(trackID: pendingID, on: av, emitSnapshot: true) {
-                self.pendingAudioTrackID = nil
+            if let pendingID = self.pendingAudioTrackID {
+                if self.applyAudioTrackSelection(trackID: pendingID, on: av, emitSnapshot: true) {
+                    self.pendingAudioTrackID = nil
+                }
+            } else if let preferredID = self.preferredAudioTrackID {
+                let tracks = av.tracks(mediaType: .audio)
+                if let target = tracks.first(where: { Int($0.trackID) == preferredID }), !target.isEnabled {
+                    _ = self.applyAudioTrackSelection(trackID: preferredID, on: av, emitSnapshot: true)
+                }
             }
         }
     }
@@ -2924,6 +2936,7 @@ final class ApplePlayerView: NSView, Player {
     private func teardownLayer(resetState: Bool) {
         selectedEmbeddedTrack = nil
         pendingAudioTrackID = nil
+        preferredAudioTrackID = nil
         embeddedSubtitles.clear()
         embeddedSubtitles.removeFromSuperview()
         desiredPlaying = false
@@ -3490,6 +3503,12 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             selectedEmbeddedTrack = nil
             embeddedSubtitles.clear()
             invalidateTrackCache()
+            // Preserve the user's selected audio track across mid-stream engine
+            // cutover (e.g. KSAVPlayer -> KSMEPlayer) so the replacement engine
+            // applies it as soon as it becomes ready.
+            if pendingAudioTrackID == nil, let preferredID = preferredAudioTrackID {
+                pendingAudioTrackID = preferredID
+            }
             // The route picker retains the previous AVQueuePlayer until rebound.
             bindAirPlayPickerPlayer()
             if pipPanel == nil {

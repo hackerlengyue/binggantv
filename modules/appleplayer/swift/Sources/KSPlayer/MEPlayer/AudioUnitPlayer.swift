@@ -70,12 +70,7 @@ public final class AudioUnitPlayer: AudioOutput {
         var descriptionForOutput = AudioComponentDescription()
         descriptionForOutput.componentType = kAudioUnitType_Output
         descriptionForOutput.componentManufacturer = kAudioUnitManufacturer_Apple
-        #if os(macOS)
         descriptionForOutput.componentSubType = kAudioUnitSubType_HALOutput
-        #else
-        descriptionForOutput.componentSubType = kAudioUnitSubType_RemoteIO
-        refreshOutputLatency()
-        #endif
         var instance: AudioUnit?
         guard let component = findOutputComponent(&descriptionForOutput),
               AudioComponentInstanceNew(component, &instance) == noErr,
@@ -118,10 +113,6 @@ public final class AudioUnitPlayer: AudioOutput {
             state.format = nil
             state.sampleSize = 0
         }
-        #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
-        KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
-        #endif
         var description = audioFormat.formatDescription.audioStreamBasicDescription
         guard AudioUnitSetProperty(unit,
                                    kAudioUnitProperty_StreamFormat,
@@ -160,9 +151,6 @@ public final class AudioUnitPlayer: AudioOutput {
         let resume = isPlaying
         guard stopOutput(unit) else { return }
         resetRender()
-        #if !os(macOS)
-        refreshOutputLatency()
-        #endif
         if resume { startOutput(unit) }
     }
 
@@ -193,13 +181,6 @@ public final class AudioUnitPlayer: AudioOutput {
         }
         withExtendedLifetime(previousFrame) {}
     }
-
-    #if !os(macOS)
-    private func refreshOutputLatency() {
-        let latency = AVAudioSession.sharedInstance().outputLatency
-        renderState.withLock { $0.outputLatency = latency }
-    }
-    #endif
 
     deinit {
         // The render callback and the post-render notify both reference `self`

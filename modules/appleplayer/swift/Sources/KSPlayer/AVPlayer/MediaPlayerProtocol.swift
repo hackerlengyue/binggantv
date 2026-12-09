@@ -5,14 +5,10 @@
 //  Created by kintan on 2018/3/9.
 //
 
+import AppKit
 import AVFoundation
 import CFNetwork
 import Foundation
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-#endif
 
 public protocol MediaPlayback: AnyObject {
     var duration: TimeInterval { get }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"maps"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -172,10 +173,8 @@ type pagesExtraState struct {
 	batchDeleteIDs         []string
 	batchDeleteCount       int
 
-	// Two-step inline delete confirmation of the category manager, and the search text it was
-	// last cleared on.
+	// Two-step inline delete confirmation of the category manager.
 	catDeleteConfirmName string
-	catSearchSeen        string
 
 	// The row chosen on the Configs page, by config ID, kept across frames.
 	configsSelectedID string
@@ -196,24 +195,33 @@ type pagesExtraState struct {
 	// The query the global search strip limits belong to, and its normalized form.
 	globalSearchQuerySeen string
 	globalSearchQueryNorm string
-	searchQueryRevision   uint64
 	// Horizontal scroll positions of the per-config search strips, by config ID.
 	// A new query resets them so its first hits show from the start.
-	searchStrips       map[string]*ui.ScrollState
-	favSearchQuerySeen string
-	favGroupFilterSeen string
+	searchStrips map[string]*ui.ScrollState
 
 	// Per-frame network fingerprint and the probe keys memoized under it.
 	probeNetSig string
 	probeKeys   map[pagesProbeKey]string
 
-	homeProjKey     pagesHomeProjectionKey
-	homeProjUntil   time.Time
-	homeScrollScope pagesHomeScrollScope
-	homeProj        pagesChannelProjection
-	homeProjOK      bool
-	homeSortMode    string
-	homeFilterMask  uint8
+	homeProjKey    pagesHomeProjectionKey
+	homeProjUntil  time.Time
+	homeProj       pagesChannelProjection
+	homeProjOK     bool
+	homeSortMode   string
+	homeFilterMask uint8
+
+	// Reusable scratch slices and flat key caches for homeChannelsProjection.
+	homeProbeSliceKey      pagesHomeProbeSliceKey
+	homeProbeSlice         []string
+	homeProbeSliceOK       bool
+	homeIPv6SliceKey       pagesChannelLowerKey
+	homeIPv6Slice          []string
+	homeIPv6SliceOK        bool
+	homeCandIdx            []int
+	homeProbeKeys          []string
+	homeFilterSnaps        []preview.FilterStateSnapshot
+	homeIPv6Hosts          []string
+	homeLatencySortEntries []pagesLatencySortEntry
 
 	favProjKey pagesFavProjectionKey
 	favProj    pagesChannelProjection
@@ -268,16 +276,6 @@ type pagesExtraState struct {
 	marqueeWraps   map[string]ui.Element
 	marqueeWrapRTL map[string]bool
 
-	// Cached batch selected counts per page projection + selection revision so hover/scroll
-	// frames in batch mode avoid scanning all N channels or allocating selected slices.
-	homeBatchCountKey pagesHomeBatchCountKey
-	homeBatchCount    int
-	homeBatchCountOK  bool
-
-	favBatchCountKey pagesFavBatchCountKey
-	favBatchCount    int
-	favBatchCountOK  bool
-
 	// Monotonic revision bumped on every channel projection rebuild for O(1) dragOrderGuard.
 	projRev uint64
 
@@ -328,16 +326,6 @@ type decodedLogoResult struct {
 	img          image.Image
 	lightAdapted image.Image
 	darkAdapted  image.Image
-}
-
-type pagesHomeBatchCountKey struct {
-	projKey      pagesHomeProjectionKey
-	selectionRev uint64
-}
-
-type pagesFavBatchCountKey struct {
-	projKey      pagesFavProjectionKey
-	selectionRev uint64
 }
 
 type pagesCategoryCountsKey struct {
@@ -451,15 +439,12 @@ type pagesChannelProjection struct {
 	rev     uint64
 }
 
-// indexOf returns the listed position of the entry with id, or -1.
-func (p *pagesChannelProjection) indexOf(id string) int {
-	if p == nil || id == "" {
-		return -1
-	}
-	if i, ok := p.index[id]; ok {
-		return i
-	}
-	return -1
+type pagesHomeProbeSliceKey struct {
+	config   *model.Config
+	cfgRev   int64
+	memRev   uint64
+	channels int
+	netSig   string
 }
 
 type pagesHomeProjectionKey struct {
@@ -478,12 +463,10 @@ type pagesHomeProjectionKey struct {
 	canProbe   bool
 }
 
-type pagesHomeScrollScope struct {
-	configID   string
-	filter     string
-	query      string
-	sortMode   string
-	filterMask uint8
+type pagesLatencySortEntry struct {
+	ch      model.Channel
+	tier    int
+	delayMs int
 }
 
 type pagesFavProjectionKey struct {
@@ -862,15 +845,6 @@ func (a *app) retrySearchHydration(cfgs []*model.Config) {
 	a.ensureSearchScopeChannels(pending)
 }
 
-// consumeMarqueeClickSuppress reports whether a drag-box selection armed the click
-// suppression, clearing it: a drag that selected cards must not also toggle the card it
-// started on.
-func (e *pagesExtraState) consumeMarqueeClickSuppress() bool {
-	armed := e.marqueeClickSuppress
-	e.marqueeClickSuppress = false
-	return armed
-}
-
 var pagesExtraByApp sync.Map // map[*app]*pagesExtraState
 
 // pagesExtra returns this app's page-local state, creating it on first use.
@@ -981,9 +955,8 @@ func pagesProbeKeyLimit(cfg *model.Config) int {
 	return max(4096, len(cfg.Channels)+256)
 }
 
-func (a *app) probeUsesUAExpression(cfg *model.Config, ch model.Channel) bool {
-	if netx.HasUAExpressionSyntax(a.settings.customUserAgent) || netx.HasUAExpressionSyntax(a.settings.customHTTPHeaders) ||
-		netx.HasUAExpressionSyntax(ch[model.KeyHTTPUserAgent]) || netx.HasUAExpressionSyntax(ch[model.KeyHTTPHeader]) {
+func (a *app) probeUsesGlobalOrConfigUAExpr(cfg *model.Config) bool {
+	if netx.HasUAExpressionSyntax(a.settings.customUserAgent) || netx.HasUAExpressionSyntax(a.settings.customHTTPHeaders) {
 		return true
 	}
 	if cfg != nil {
@@ -994,6 +967,12 @@ func (a *app) probeUsesUAExpression(cfg *model.Config, ch model.Channel) bool {
 		}
 	}
 	return false
+}
+
+func (a *app) probeUsesUAExpression(cfg *model.Config, ch model.Channel) bool {
+	return a.probeUsesGlobalOrConfigUAExpr(cfg) ||
+		netx.HasUAExpressionSyntax(ch[model.KeyHTTPUserAgent]) ||
+		netx.HasUAExpressionSyntax(ch[model.KeyHTTPHeader])
 }
 
 // loweredChannelsForConfig caches lowercased (name, group) pairs per config revision so typing
@@ -1051,53 +1030,6 @@ func (a *app) loweredFavorites() []pagesLoweredChannel {
 	extra.favLowerItems = lowered
 	extra.favLowerOK = true
 	return lowered
-}
-
-// homeBatchSelectedCount caches the number of selected channels among the currently listed
-// Home items by (homeProjKey, batchSelectionRev) so idle/hover/scroll frames in batch
-// mode avoid rescanning all N items and allocating selected slices.
-func (a *app) homeBatchSelectedCount(items []model.Channel) int {
-	if !a.batchSelectMode || len(a.batchSelected) == 0 || len(items) == 0 {
-		return 0
-	}
-	extra := a.pagesExtra()
-	key := pagesHomeBatchCountKey{projKey: extra.homeProjKey, selectionRev: a.batchSelectionRev}
-	if extra.homeBatchCountOK && extra.homeBatchCountKey == key {
-		return extra.homeBatchCount
-	}
-	count := 0
-	for i := range items {
-		if a.batchSelected[items[i].EntryID()] {
-			count++
-		}
-	}
-	extra.homeBatchCountKey = key
-	extra.homeBatchCount = count
-	extra.homeBatchCountOK = true
-	return count
-}
-
-// favBatchSelectedCount caches the number of selected channels among the currently listed
-// Favorites items by (favProjKey, batchSelectionRev).
-func (a *app) favBatchSelectedCount(items []model.Channel) int {
-	if !a.batchSelectMode || len(a.batchSelected) == 0 || len(items) == 0 {
-		return 0
-	}
-	extra := a.pagesExtra()
-	key := pagesFavBatchCountKey{projKey: extra.favProjKey, selectionRev: a.batchSelectionRev}
-	if extra.favBatchCountOK && extra.favBatchCountKey == key {
-		return extra.favBatchCount
-	}
-	count := 0
-	for i := range items {
-		if a.batchSelected[itemSelectionID(items[i], true)] {
-			count++
-		}
-	}
-	extra.favBatchCountKey = key
-	extra.favBatchCount = count
-	extra.favBatchCountOK = true
-	return count
 }
 
 // materializeSelectedChannels collects the selected listed channels on demand when a batch
@@ -1176,10 +1108,7 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 		return &extra.homeProj
 	}
 	items := cfg.Channels
-	var latencyProbeKeys []string
-	if sortMode == homeSortLatency {
-		latencyProbeKeys = make([]string, 0, len(items))
-	}
+	var latencySortEntries []pagesLatencySortEntry
 	if netSig != "" && len(extra.probeKeys)+len(items) > pagesProbeKeyLimit(cfg) {
 		// Leave room for the full playlist while retaining this generation's keys.
 		maps.DeleteFunc(extra.probeKeys, func(k pagesProbeKey, _ string) bool {
@@ -1193,83 +1122,297 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 			extra.homeProjUntil = deadline
 		}
 	}
-	// Keep admissions per build below the managers' queue bounds. Probe
-	// completions and the retry deadline let later candidates take their turn.
-	const probeBudget = 8
-	latencyBudget, resolutionBudget := probeBudget, probeBudget
 	if key.filter != "" || key.query != "" || key.banned != 0 || filterMask != 0 || probeMask != 0 {
 		banned := groupSet(cfg.BanCategoryList)
 		var lowered []pagesLoweredChannel
 		if query != "" {
 			lowered = a.loweredChannelsForConfig(cfg)
 		}
-		items = make([]model.Channel, 0, len(cfg.Channels))
-		cloned = true
-		for i, ch := range cfg.Channels {
-			group := ch.Group()
-			if banned[group] || (key.filter != "" && group != key.filter) {
-				continue
+		needPreviewSnap := a.previewMgr != nil && probeMask&(homeFilterReachable|homeFilterHD) != 0
+		needIPv6 := probeMask&homeFilterIPv6 != 0
+		var ipv6Det pagesIPv6Checker
+		var batchIPv6Det *netx.IPv6Detector
+		if needIPv6 {
+			ipv6Det = a.ipv6Detector()
+			batchIPv6Det, _ = ipv6Det.(*netx.IPv6Detector)
+		}
+
+		// Pass 1: apply static filters and collect candidate indices + batch lookup keys
+		// into reusable scratch buffers (0 B/op in steady state).
+		hasGroupFilter := banned != nil || key.filter != ""
+		hasStaticFilter := hasGroupFilter || query != "" || filterMask&homeFilterCatchup != 0
+		probeSliceKey := pagesHomeProbeSliceKey{
+			config:   cfg,
+			cfgRev:   cfg.Rev,
+			memRev:   key.memRev,
+			channels: len(cfg.Channels),
+			netSig:   netSig,
+		}
+		probeSliceReady := needPreviewSnap && extra.homeProbeSliceOK &&
+			extra.homeProbeSliceKey == probeSliceKey &&
+			len(extra.homeProbeSlice) == len(cfg.Channels) &&
+			len(extra.probeKeys) >= len(cfg.Channels)
+		ipv6SliceKey := pagesChannelLowerKey{
+			config:   cfg,
+			cfgRev:   cfg.Rev,
+			memRev:   key.memRev,
+			channels: len(cfg.Channels),
+		}
+		ipv6SliceReady := batchIPv6Det != nil && extra.homeIPv6SliceOK &&
+			extra.homeIPv6SliceKey == ipv6SliceKey &&
+			len(extra.homeIPv6Slice) == len(cfg.Channels)
+
+		var candIdx []int
+		var probeKeys []string
+		var ipv6Hosts []string
+		candCount := len(cfg.Channels)
+
+		if !hasStaticFilter && (!needPreviewSnap || probeSliceReady) && (batchIPv6Det == nil || ipv6SliceReady) {
+			// Fast path: no static filters and lookup keys already cached in flat slices.
+			if needPreviewSnap {
+				probeKeys = extra.homeProbeSlice
 			}
-			if query != "" && !lowered[i].matches(query) {
-				continue
+			if batchIPv6Det != nil {
+				ipv6Hosts = extra.homeIPv6Slice
 			}
-			// Apply static filters first. A missing capability for one probe
-			// must never prevent this channel's other probes from being scheduled.
-			if filterMask&homeFilterCatchup != 0 {
-				cfgCatchup, cfgSource := catchupConfigDefaults(cfg, ch)
-				if !player.SupportsCatchup(ch, cfgCatchup, cfgSource) {
+		} else {
+			candIdx = extra.homeCandIdx[:0]
+			oldProbeLen := len(extra.homeProbeKeys)
+			if needPreviewSnap {
+				probeKeys = extra.homeProbeKeys[:0]
+			}
+			oldIPv6Len := len(extra.homeIPv6Hosts)
+			if batchIPv6Det != nil {
+				ipv6Hosts = extra.homeIPv6Hosts[:0]
+			}
+			probeKeyTemplate := pagesProbeKey{cfgID: cfg.ID, cfgRev: cfg.Rev, memRev: key.memRev, netSig: netSig}
+			canCacheProbeSlice := needPreviewSnap && !hasStaticFilter && !probeSliceReady
+			if canCacheProbeSlice && a.uaSession != nil && a.probeUsesGlobalOrConfigUAExpr(cfg) {
+				canCacheProbeSlice = false
+			}
+			for i, ch := range cfg.Channels {
+				if hasGroupFilter {
+					group := ch.Group()
+					if banned[group] || (key.filter != "" && group != key.filter) {
+						continue
+					}
+				}
+				if query != "" && !lowered[i].matches(query) {
 					continue
 				}
+				// Apply static filters first. A missing capability for one probe
+				// must never prevent this channel's other probes from being scheduled.
+				if filterMask&homeFilterCatchup != 0 {
+					cfgCatchup, cfgSource := catchupConfigDefaults(cfg, ch)
+					if !player.SupportsCatchup(ch, cfgCatchup, cfgSource) {
+						continue
+					}
+				}
+				candIdx = append(candIdx, i)
+				if needPreviewSnap {
+					var pk string
+					if probeSliceReady {
+						pk = extra.homeProbeSlice[i]
+					} else if eid := ch.EntryID(); eid != "" {
+						probeKeyTemplate.entryID = eid
+						if cached, ok := extra.probeKeys[probeKeyTemplate]; ok {
+							pk = cached
+						} else {
+							pk = a.channelProbeCacheKeyCached(cfg, ch, eid)
+						}
+						if canCacheProbeSlice && a.uaSession != nil &&
+							(netx.HasUAExpressionSyntax(ch[model.KeyHTTPUserAgent]) || netx.HasUAExpressionSyntax(ch[model.KeyHTTPHeader])) {
+							canCacheProbeSlice = false
+						}
+					} else {
+						pk = a.channelProbeCacheKey(cfg, ch)
+						canCacheProbeSlice = false
+					}
+					probeKeys = append(probeKeys, pk)
+				}
+				if batchIPv6Det != nil {
+					if ipv6SliceReady {
+						ipv6Hosts = append(ipv6Hosts, extra.homeIPv6Slice[i])
+					} else {
+						ipv6Hosts = append(ipv6Hosts, extractChannelIPv6BatchHost(ch))
+					}
+				}
 			}
+			extra.homeCandIdx = candIdx
+			candCount = len(candIdx)
+			if needPreviewSnap {
+				if len(probeKeys) < oldProbeLen {
+					clear(extra.homeProbeKeys[len(probeKeys):oldProbeLen])
+				}
+				extra.homeProbeKeys = probeKeys
+				if canCacheProbeSlice && len(probeKeys) == len(cfg.Channels) && len(extra.probeKeys) >= len(cfg.Channels) {
+					extra.homeProbeSliceKey = probeSliceKey
+					extra.homeProbeSlice = append(extra.homeProbeSlice[:0], probeKeys...)
+					extra.homeProbeSliceOK = true
+				}
+			}
+			if batchIPv6Det != nil {
+				if len(ipv6Hosts) < oldIPv6Len {
+					clear(extra.homeIPv6Hosts[len(ipv6Hosts):oldIPv6Len])
+				}
+				extra.homeIPv6Hosts = ipv6Hosts
+				if !hasStaticFilter && !ipv6SliceReady && len(ipv6Hosts) == len(cfg.Channels) {
+					extra.homeIPv6SliceKey = ipv6SliceKey
+					extra.homeIPv6Slice = append(extra.homeIPv6Slice[:0], ipv6Hosts...)
+					extra.homeIPv6SliceOK = true
+				}
+			}
+		}
+
+		// Single-lock batch snapshots for preview states and IPv6 cache states.
+		var snaps []preview.FilterStateSnapshot
+		if needPreviewSnap && candCount > 0 {
+			snaps = a.previewMgr.SnapshotFilterStatesInto(extra.homeFilterSnaps, probeKeys, now)
+			extra.homeFilterSnaps = snaps
+		}
+		var ipv6States []uint8
+		if batchIPv6Det != nil && candCount > 0 {
+			ipv6States = batchIPv6Det.CachedHasIPv6Hosts(ipv6Hosts, now)
+		}
+
+		// Keep admissions per build below the managers' queue bounds. Probe
+		// completions and the retry deadline let later candidates take their turn.
+		const probeBudget = 8
+		var latencyBudget, resolutionBudget, ipv6Budget int
+		if canProbe {
+			if probeMask&homeFilterReachable != 0 {
+				latencyBudget = probeBudget
+			}
+			if probeMask&homeFilterHD != 0 && !cfg.NoPreview {
+				resolutionBudget = probeBudget
+			}
+			if needIPv6 {
+				ipv6Budget = probeBudget
+			}
+		}
+		hasDispatcher := canProbe && needIPv6 && a.hasDispatcher()
+		retryDeadlineTracked := false
+		ipv6TTLTracked := false
+		var cfgProxyErr error
+		cfgProxyResolved := false
+		proxyAllowed := func(ch model.Channel) bool {
+			if channelHasOwnProxyOverride(cfg, ch) {
+				_, err := a.resolveProxyURLForChannel(cfg, ch)
+				return err == nil
+			}
+			if !cfgProxyResolved {
+				_, cfgProxyErr = a.resolveProxyURLForConfig(cfg)
+				cfgProxyResolved = true
+			}
+			return cfgProxyErr == nil
+		}
+		admitIPv6Probe := func(normHost, rawURL string) {
+			if ipv6Budget > 0 && a.tryStartIPv6Probe(extra, ipv6Det, normHost, rawURL) {
+				ipv6Budget--
+				return
+			}
+			if !retryDeadlineTracked {
+				trackDeadline(now.Add(time.Second))
+				retryDeadlineTracked = true
+			}
+		}
+
+		initCap := candCount
+		if filterMask != 0 {
+			initCap = min(initCap, 512)
+		}
+		items = make([]model.Channel, 0, initCap)
+		cloned = true
+		if sortMode == homeSortLatency {
+			latencySortEntries = extra.homeLatencySortEntries[:0]
+		}
+
+		// Pass 2: evaluate capability filters, bounded probe admissions, and sort keys.
+		for ci := range candCount {
+			chIdx := ci
+			if candIdx != nil {
+				chIdx = candIdx[ci]
+			}
+			ch := cfg.Channels[chIdx]
 			var probeKey string
-			var missing uint8
-			if a.previewMgr != nil && probeMask&(homeFilterReachable|homeFilterHD) != 0 {
-				probeKey = a.channelProbeCacheKeyCached(cfg, ch, ch.EntryID())
+			var snapPtr *preview.FilterStateSnapshot
+			if needPreviewSnap {
+				probeKey = probeKeys[ci]
+				snapPtr = &snaps[ci]
 			}
+			var missing uint8
 			reachable, hd, ipv6 := false, false, false
 			if probeMask&homeFilterReachable != 0 && probeKey != "" {
-				if entry, ok := a.previewMgr.GetLatency(probeKey); ok {
-					trackDeadline(entry.ExpiresAt())
-					reachable = entry.Reachable && entry.DelayMs > 0
+				if snapPtr.HasLatency {
+					trackDeadline(snapPtr.Latency.ExpiresAt())
+					reachable = snapPtr.Latency.Reachable && snapPtr.Latency.DelayMs > 0
 				} else {
 					missing |= homeFilterReachable
 				}
 			}
 			if probeMask&homeFilterHD != 0 {
 				var known bool
-				hd, known = a.channelHDKeyed(ch, probeKey)
+				hd, known = channelHDFromSnapshot(ch, snapPtr)
 				if !known && probeKey != "" && !cfg.NoPreview {
 					missing |= homeFilterHD
 				}
 			}
-			if probeMask&homeFilterIPv6 != 0 {
-				var deadline time.Time
-				ipv6, _, deadline = a.channelIPv6(ch, canProbe)
-				trackDeadline(deadline)
+			if needIPv6 {
+				if batchIPv6Det != nil {
+					switch ipv6States[ci] {
+					case netx.IPv6LookupTrue:
+						ipv6 = true
+						fallthrough
+					case netx.IPv6LookupFalse:
+						if !ipv6TTLTracked && !retryDeadlineTracked && isIPv6DomainHost(ipv6Hosts[ci]) {
+							trackDeadline(now.Add(netx.DefaultIPv6CacheTTL))
+							ipv6TTLTracked = true
+						}
+					default:
+						if host := ipv6Hosts[ci]; host != "" && hasDispatcher && (ipv6Budget > 0 || !retryDeadlineTracked) {
+							if ipv6Budget > 0 {
+								admitIPv6Probe(normalizeIPv6ProbeHost(host), canonicalChannelHTTPURL(ch.URL()))
+							} else {
+								trackDeadline(now.Add(time.Second))
+								retryDeadlineTracked = true
+							}
+						}
+					}
+				} else {
+					var deadline time.Time
+					var unknownHost, unknownRawURL string
+					ipv6, deadline, unknownHost, unknownRawURL = a.checkChannelIPv6NonBatch(ipv6Det, ch)
+					trackDeadline(deadline)
+					if unknownHost != "" && hasDispatcher && (ipv6Budget > 0 || !retryDeadlineTracked) {
+						admitIPv6Probe(unknownHost, unknownRawURL)
+					}
+				}
 			}
-			if canProbe && missing != 0 {
-				thumbBusy, latencyBusy := a.previewMgr.IsPendingOrCooling(probeKey)
-				wantLatency := missing&homeFilterReachable != 0 && !latencyBusy && preview.SupportsLatencyProbe(ch.URL())
-				wantResolution := missing&homeFilterHD != 0 && !thumbBusy &&
-					preview.SupportsThumbnailInput(ch.URL())
-				forceResolution := false
-				if wantResolution {
-					if _, cached := a.previewMgr.GetMemoryThumbnail(probeKey); cached {
+			if canProbe && missing != 0 && !(latencyBudget == 0 && resolutionBudget == 0 && retryDeadlineTracked) {
+				needLatCheck := missing&homeFilterReachable != 0 && (latencyBudget > 0 || !retryDeadlineTracked)
+				needResCheck := missing&homeFilterHD != 0 && (resolutionBudget > 0 || !retryDeadlineTracked)
+				if needLatCheck || needResCheck {
+					wantLatency := needLatCheck && !snapPtr.LatencyBusy && preview.SupportsLatencyProbe(ch.URL())
+					wantResolution := needResCheck && !snapPtr.ThumbBusy &&
+						preview.SupportsThumbnailInput(ch.URL())
+					forceResolution := false
+					if wantResolution && snapPtr.HasMemoryThumb {
 						// Disk-warmed thumbnails saved before source dimensions
 						// were persisted need one metadata probe to recover HD
 						// status while keeping the existing frame on screen.
 						// Live captures without dimensions are not re-probed.
-						if a.previewMgr.NeedsMetadataProbe(probeKey) {
+						if snapPtr.NeedsMetaProbe {
 							forceResolution = true
 						} else {
 							wantResolution = false
 						}
 					}
-				}
-				if wantLatency || wantResolution {
-					if _, err := a.resolveProxyURLForChannel(cfg, ch); err == nil {
+					if (wantLatency || wantResolution) && proxyAllowed(ch) {
 						// Automatic admissions may be rejected while the queue is full.
-						trackDeadline(now.Add(time.Second))
+						if !retryDeadlineTracked {
+							trackDeadline(now.Add(time.Second))
+							retryDeadlineTracked = true
+						}
 						var request uint8
 						var forcePreview bool
 						if wantLatency && latencyBudget > 0 {
@@ -1294,15 +1437,26 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 			}
 			items = append(items, ch)
 			if sortMode == homeSortLatency {
-				latencyProbeKeys = append(latencyProbeKeys, probeKey)
+				tier, delayMs := latencySortKeyFromSnapshot(snapPtr)
+				latencySortEntries = append(latencySortEntries, pagesLatencySortEntry{
+					ch:      ch,
+					tier:    tier,
+					delayMs: delayMs,
+				})
 			}
+		}
+		if sortMode == homeSortLatency {
+			extra.homeLatencySortEntries = latencySortEntries
 		}
 	}
 	if sortMode != homeSortDefault && len(items) > 1 {
 		if !cloned {
 			items = slices.Clone(items)
 		}
-		a.sortHomeProjectionItems(items, sortMode, latencyProbeKeys)
+		sortHomeProjectionItems(items, sortMode, latencySortEntries)
+	}
+	if len(latencySortEntries) > 0 {
+		clear(latencySortEntries)
 	}
 	extra.projRev++
 	proj := buildChannelProjection(items, extra.projRev, false)
@@ -1310,30 +1464,26 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 	return &extra.homeProj
 }
 
-func (a *app) channelLatencySortKey(probeKey string) (tier int, delayMs int) {
-	if a.previewMgr == nil || probeKey == "" {
+func latencySortKeyFromSnapshot(snap *preview.FilterStateSnapshot) (tier int, delayMs int) {
+	if snap == nil || !snap.HasLatency {
 		return 1, 0
 	}
-	entry, ok := a.previewMgr.GetLatency(probeKey)
-	if !ok {
-		return 1, 0
-	}
-	if entry.Reachable && entry.DelayMs > 0 {
-		return 0, entry.DelayMs
+	if snap.Latency.Reachable && snap.Latency.DelayMs > 0 {
+		return 0, snap.Latency.DelayMs
 	}
 	return 2, 0
 }
 
-func (a *app) channelHDKeyed(ch model.Channel, probeKey string) (hd, known bool) {
+func channelHDFromSnapshot(ch model.Channel, snap *preview.FilterStateSnapshot) (hd, known bool) {
 	if ch == nil {
 		return false, false
 	}
-	if a.previewMgr != nil && probeKey != "" {
-		if meta, ok := a.previewMgr.GetStreamMeta(probeKey); ok && meta.Height > 0 {
-			return meta.Height >= 720, true
+	if snap != nil {
+		if snap.HasStreamMeta && snap.StreamMeta.Height > 0 {
+			return snap.StreamMeta.Height >= 720, true
 		}
-		if label, ok := a.previewMgr.GetResolution(probeKey); ok && strings.TrimSpace(label) != "" {
-			return isResolutionLabelHD(label), true
+		if strings.TrimSpace(snap.Resolution) != "" {
+			return isResolutionLabelHD(snap.Resolution), true
 		}
 	}
 	if dpi := strings.TrimSpace(ch["dpi"]); dpi != "" {
@@ -1381,58 +1531,34 @@ func isResolutionLabelHD(label string) bool {
 	return false
 }
 
-func (a *app) sortHomeProjectionItems(items []model.Channel, sortMode string, latencyProbeKeys []string) {
+func sortHomeProjectionItems(items []model.Channel, sortMode string, latencyEntries []pagesLatencySortEntry) {
 	switch sortMode {
-	case homeSortName:
-		type nameSortEntry struct {
-			ch   model.Channel
-			name string
+	case homeSortName, homeSortGroup:
+		type keySortEntry struct {
+			ch     model.Channel
+			k1, k2 string
 		}
-		entries := make([]nameSortEntry, len(items))
+		entries := make([]keySortEntry, len(items))
+		byGroup := sortMode == homeSortGroup
 		for i, ch := range items {
-			entries[i] = nameSortEntry{ch: ch, name: strings.ToLower(ch.Name())}
-		}
-		slices.SortStableFunc(entries, func(x, y nameSortEntry) int {
-			return cmp.Compare(x.name, y.name)
-		})
-		for i, e := range entries {
-			items[i] = e.ch
-		}
-	case homeSortGroup:
-		type groupSortEntry struct {
-			ch    model.Channel
-			group string
-			name  string
-		}
-		entries := make([]groupSortEntry, len(items))
-		for i, ch := range items {
-			entries[i] = groupSortEntry{
-				ch:    ch,
-				group: strings.ToLower(ch.Group()),
-				name:  strings.ToLower(ch.Name()),
+			name := strings.ToLower(ch.Name())
+			if byGroup {
+				entries[i] = keySortEntry{ch: ch, k1: strings.ToLower(ch.Group()), k2: name}
+			} else {
+				entries[i] = keySortEntry{ch: ch, k1: name}
 			}
 		}
-		slices.SortStableFunc(entries, func(x, y groupSortEntry) int {
-			if c := cmp.Compare(x.group, y.group); c != 0 {
+		slices.SortStableFunc(entries, func(x, y keySortEntry) int {
+			if c := cmp.Compare(x.k1, y.k1); c != 0 {
 				return c
 			}
-			return cmp.Compare(x.name, y.name)
+			return cmp.Compare(x.k2, y.k2)
 		})
 		for i, e := range entries {
 			items[i] = e.ch
 		}
 	case homeSortLatency:
-		type latencySortEntry struct {
-			ch      model.Channel
-			tier    int
-			delayMs int
-		}
-		entries := make([]latencySortEntry, len(items))
-		for i, ch := range items {
-			tier, ms := a.channelLatencySortKey(latencyProbeKeys[i])
-			entries[i] = latencySortEntry{ch: ch, tier: tier, delayMs: ms}
-		}
-		slices.SortStableFunc(entries, func(x, y latencySortEntry) int {
+		slices.SortStableFunc(latencyEntries, func(x, y pagesLatencySortEntry) int {
 			if c := cmp.Compare(x.tier, y.tier); c != 0 {
 				return c
 			}
@@ -1441,7 +1567,7 @@ func (a *app) sortHomeProjectionItems(items []model.Channel, sortMode string, la
 			}
 			return 0
 		})
-		for i, e := range entries {
+		for i, e := range latencyEntries {
 			items[i] = e.ch
 		}
 	}
@@ -1915,6 +2041,12 @@ func (a *app) mountTabBody(w *windowSignals) {
 	})
 }
 
+func initSignalIfNil[T comparable](dst **ui.Signal[T], v T) {
+	if *dst == nil {
+		*dst = ui.NewSignal(v)
+	}
+}
+
 // ensureCatalogSignals initializes the shared catalog projections this lane
 // consumes. A1's Main mount normally creates them from the model; this is the
 // nil-safe fallback for a page (or a test) mounted on its own.
@@ -1923,54 +2055,22 @@ func (a *app) ensureCatalogSignals(w *windowSignals) {
 		return
 	}
 	c := &w.catalog
-	if c.activeTab == nil {
-		c.activeTab = ui.NewSignal(a.activeTab)
-	}
-	if c.activeConfigID == nil {
-		c.activeConfigID = ui.NewSignal(a.activeConfigID)
-	}
-	if c.selectedFilter == nil {
-		c.selectedFilter = ui.NewSignal(a.selectedFilter)
-	}
-	if c.searchQuery == nil {
-		c.searchQuery = ui.NewSignal(a.searchQuery)
-	}
-	if c.favSearchQuery == nil {
-		c.favSearchQuery = ui.NewSignal(a.favSearchQuery)
-	}
-	if c.favGroupFilter == nil {
-		c.favGroupFilter = ui.NewSignal(a.favGroupFilter)
-	}
-	if c.cfgSearchQuery == nil {
-		c.cfgSearchQuery = ui.NewSignal(a.cfgSearchQuery)
-	}
-	if c.globalSearchQuery == nil {
-		c.globalSearchQuery = ui.NewSignal(a.globalSearchQuery)
-	}
-	if c.homeSelectedID == nil {
-		c.homeSelectedID = ui.NewSignal(a.homeSelectedID)
-	}
-	if c.favSelectedID == nil {
-		c.favSelectedID = ui.NewSignal(a.favSelectedID)
-	}
-	if c.searchSelectedKey == nil {
-		c.searchSelectedKey = ui.NewSignal(a.searchSelectedKey)
-	}
-	if c.batchSelectMode == nil {
-		c.batchSelectMode = ui.NewSignal(a.batchSelectMode)
-	}
-	if c.configsEditMode == nil {
-		c.configsEditMode = ui.NewSignal(a.configsEditMode)
-	}
-	if c.showArchivedConfigs == nil {
-		c.showArchivedConfigs = ui.NewSignal(a.showArchivedConfigs)
-	}
-	if c.homeMediaMode == nil {
-		c.homeMediaMode = ui.NewSignal(a.homeMediaModeForActive())
-	}
-	if c.homeMediaBusy == nil {
-		c.homeMediaBusy = ui.NewSignal(a.vodSeriesBusy(a.activeConfig()))
-	}
+	initSignalIfNil(&c.activeTab, a.activeTab)
+	initSignalIfNil(&c.activeConfigID, a.activeConfigID)
+	initSignalIfNil(&c.selectedFilter, a.selectedFilter)
+	initSignalIfNil(&c.searchQuery, a.searchQuery)
+	initSignalIfNil(&c.favSearchQuery, a.favSearchQuery)
+	initSignalIfNil(&c.favGroupFilter, a.favGroupFilter)
+	initSignalIfNil(&c.cfgSearchQuery, a.cfgSearchQuery)
+	initSignalIfNil(&c.globalSearchQuery, a.globalSearchQuery)
+	initSignalIfNil(&c.homeSelectedID, a.homeSelectedID)
+	initSignalIfNil(&c.favSelectedID, a.favSelectedID)
+	initSignalIfNil(&c.searchSelectedKey, a.searchSelectedKey)
+	initSignalIfNil(&c.batchSelectMode, a.batchSelectMode)
+	initSignalIfNil(&c.configsEditMode, a.configsEditMode)
+	initSignalIfNil(&c.showArchivedConfigs, a.showArchivedConfigs)
+	initSignalIfNil(&c.homeMediaMode, a.homeMediaModeForActive())
+	initSignalIfNil(&c.homeMediaBusy, a.vodSeriesBusy(a.activeConfig()))
 	if c.batchSelected == nil {
 		keys := make([]string, 0, len(a.batchSelected))
 		for key := range a.batchSelected {
@@ -1979,7 +2079,7 @@ func (a *app) ensureCatalogSignals(w *windowSignals) {
 		c.batchSelected = ui.NewSet(keys...)
 	}
 	if c.configs == nil {
-		c.configs = ui.NewSignalFunc(slices.Clone(a.configs), pagesSameConfigs)
+		c.configs = ui.NewSignalFunc(slices.Clone(a.configs), slices.Equal)
 		c.recordConfigs(a.configs, a.configsViewRev)
 	}
 	if c.favorites == nil {
@@ -2027,15 +2127,7 @@ func pagesSyncSignal[T comparable](sig *ui.Signal[T], v T) {
 }
 
 func pagesSameConfigs(a, b []*model.Config) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 func pagesSameFavorites(a, b []model.Favorite) bool {
@@ -2159,9 +2251,43 @@ func (a *app) pagesProbeCompletionBits() uiChange {
 	return changeCatalogCards
 }
 
-// publishCardCompletion wakes the card bindings of every visible channel list.
-func (a *app) publishCardCompletion() {
-	a.publishUI(a.pagesProbeCompletionBits())
+// pagesCardSignals bundles the per-page reactive signals that drive channel card
+// thumbnails, probe epochs, settings refreshes, and post-playback wakes.
+type pagesCardSignals struct {
+	cards        *ui.Signal[uint64]
+	probeEpoch   *ui.Signal[uint64]
+	settingsRev  *ui.Signal[uint64]
+	syncNetSig   func()
+	syncPlayback func()
+}
+
+func (a *app) mountPageCardSignals(ctx *ui.Context, w *windowSignals) pagesCardSignals {
+	cards := ui.NewSignal[uint64](0)
+	probeEpoch := ui.NewSignal[uint64](1)
+	settingsRev := ui.NewSignal[uint64](0)
+	syncNetSig := a.mountPageProbeNetSync(probeEpoch)
+	syncPlayback := a.mountPlaybackPreviewWake(ctx, w, func() {
+		probeEpoch.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	return pagesCardSignals{
+		cards:        cards,
+		probeEpoch:   probeEpoch,
+		settingsRev:  settingsRev,
+		syncNetSig:   syncNetSig,
+		syncPlayback: syncPlayback,
+	}
+}
+
+func (ps pagesCardSignals) watchUpdates(a *app, w *windowSignals) {
+	a.watchWindowUI(w, changeCatalogCards, func() {
+		ps.syncNetSig()
+		ps.cards.Update(func(v uint64) uint64 { return v + 1 })
+		ps.syncPlayback()
+	})
+	a.watchWindowUI(w, changeSettings, func() {
+		ps.syncNetSig()
+		ps.settingsRev.Update(func(v uint64) uint64 { return v + 1 })
+	})
 }
 
 // pagesPlaybackPreviewPoll is how long a mounted page waits between preview
@@ -2312,23 +2438,26 @@ func (a *app) pagesCardLogo(c *ui.Context, cfg *model.Config, ch model.Channel) 
 	return logoBitmapForSurface(bm, light)
 }
 
+func readCardProbeKey(probeKey func() string, cardsRev, settingsRev *ui.Signal[uint64]) string {
+	if cardsRev != nil {
+		_ = cardsRev.Get()
+	}
+	if settingsRev != nil {
+		_ = settingsRev.Get()
+	}
+	if probeKey != nil {
+		return probeKey()
+	}
+	return ""
+}
+
 // mountChannelCardThumbnail builds the layered thumbnail of one channel card:
 // the live preview frame, else the channel logo, else the neutral media glyph.
 // It returns a memo telling the card footer whether the logo already shows.
 func (a *app) mountChannelCardThumbnail(cfg *model.Config, ch model.Channel, probeKey func() string, cardsRev, settingsRev *ui.Signal[uint64]) *ui.Memo[bool] {
 	c := ui.Current()
 	thumb := ui.NewMemo(func() *ui.Bitmap {
-		if cardsRev != nil {
-			_ = cardsRev.Get()
-		}
-		if settingsRev != nil {
-			_ = settingsRev.Get()
-		}
-		key := ""
-		if probeKey != nil {
-			key = probeKey()
-		}
-		return a.pagesCardThumbnail(cfg, ch, key)
+		return a.pagesCardThumbnail(cfg, ch, readCardProbeKey(probeKey, cardsRev, settingsRev))
 	})
 	logo := ui.NewMemo(func() *ui.Bitmap {
 		if cardsRev != nil {
@@ -2363,11 +2492,6 @@ func (a *app) mountChannelCardThumbnail(cfg *model.Config, ch model.Channel, pro
 	return shownLogo
 }
 
-// pagesResolutionLabel computes the resolution badge text of a card.
-func (a *app) pagesResolutionLabel(cfg *model.Config, ch model.Channel, probeKey string) string {
-	return a.channelResolutionBadgeKeyed(cfg, ch, probeKey)
-}
-
 type pagesCardBadges struct {
 	resLabel string
 	latLabel string
@@ -2380,16 +2504,7 @@ type pagesCardBadges struct {
 // memoized value, so a probe completion repaints only the badge row.
 func (a *app) pagesCardBadgeState(cfg *model.Config, ch model.Channel, probeKey func() string, cardsRev, settingsRev *ui.Signal[uint64]) *ui.Memo[pagesCardBadges] {
 	return ui.NewMemo(func() pagesCardBadges {
-		if cardsRev != nil {
-			_ = cardsRev.Get()
-		}
-		if settingsRev != nil {
-			_ = settingsRev.Get()
-		}
-		key := ""
-		if probeKey != nil {
-			key = probeKey()
-		}
+		key := readCardProbeKey(probeKey, cardsRev, settingsRev)
 		var out pagesCardBadges
 		out.resLabel = a.channelResolutionBadgeKeyed(cfg, ch, key)
 		out.latLabel, out.latColor, out.hasLat = a.channelLatencyTagPropsKeyed(cfg, ch, key)
@@ -2518,52 +2633,42 @@ func (a *app) mountRecentlyPlayedStrip(w *windowSignals) {
 		return list
 	}, nil)
 	ui.Show(func() bool { return settings.Get().showRecently }, func() {
+		mountLabel := func() {
+			ui.Icon(lucide.Clock()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(13), s.TextColor(tk.TextTertiary))
+			}))
+			ui.Text(func() string { return a.locText("最近播放") }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(12), s.FontWeight(500), s.TextColor(tk.TextSecondary))
+			}), s.SingleLine(true))
+		}
 		ui.Show(func() bool { return len(visible.Get()) == 0 }, func() {
 			ui.Row().Style(
-				s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16),
-				s.Align(s.Center), s.Gap(6),
+				s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16), s.Align(s.Center), s.Gap(6),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
 			).Children(func() {
-				ui.Icon(lucide.Clock()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.FontSize(13), s.TextColor(tk.TextTertiary))
-				}))
-				ui.Text(func() string { return a.locText("最近播放") }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.FontSize(12), s.FontWeight(500), s.TextColor(tk.TextSecondary))
-				}), s.SingleLine(true))
+				mountLabel()
 				ui.Text(func() string { return a.locText("最近播放为空") }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 					return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
 				}), s.SingleLine(true))
 			})
-			layout.Divider(layout.DividerProps{})
 		}, func() {
 			ui.Row().Style(
-				s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16),
-				s.Align(s.Center), s.Gap(8),
+				s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16), s.Align(s.Center), s.Gap(8),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
 			).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
-					ui.Icon(lucide.Clock()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.FontSize(13), s.TextColor(tk.TextTertiary))
-					}))
-					ui.Text(func() string { return a.locText("最近播放") }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.FontSize(12), s.FontWeight(500), s.TextColor(tk.TextSecondary))
-					}), s.SingleLine(true))
-				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(mountLabel)
 				ui.ScrollView().Style(s.Grow(1), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
 					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 						ui.For(visible, func(rec model.RecentlyPlay) string { return rec.Key }, func(rec model.RecentlyPlay) {
 							play := func() {
 								list := visible.Peek()
-								idx := slices.IndexFunc(list, func(r model.RecentlyPlay) bool { return r.Key == rec.Key })
-								if idx >= 0 {
+								if idx := slices.IndexFunc(list, func(r model.RecentlyPlay) bool { return r.Key == rec.Key }); idx >= 0 {
 									a.openRecentlyPlayedAt(list, idx)
 								}
 							}
 							pill := action.Button(rec.Channel.Name(), action.ButtonProps{Variant: action.Filled, Size: theme.Small})
 							pill.Style(s.MaxWidth(160), s.Overflow(s.Clip))
-							pill.ContextMenu(func(m *ui.Menu) {
-								a.mountRecentlyPlayedMenu(m, rec, play)
-							})
+							pill.ContextMenu(func(m *ui.Menu) { a.mountRecentlyPlayedMenu(m, rec, play) })
 							pill.OnClick(play)
 						})
 					})
@@ -2572,8 +2677,8 @@ func (a *app) mountRecentlyPlayedStrip(w *windowSignals) {
 					a.clearRecentlyPlayed()
 				})
 			})
-			layout.Divider(layout.DividerProps{})
 		})
+		layout.Divider(layout.DividerProps{})
 	})
 }
 
@@ -2760,14 +2865,8 @@ func (a *app) mountChannelsPage(w *windowSignals) {
 	data := ui.NewSignalFunc(pagesChannelPageData{rev: 0}, func(x, y pagesChannelPageData) bool {
 		return x.rev == y.rev && x.status == y.status && x.cfgID == y.cfgID
 	})
-	cards := ui.NewSignal[uint64](0)
-	probeEpoch := ui.NewSignal[uint64](1)
-	syncNetSig := a.mountPageProbeNetSync(probeEpoch)
-	syncPlayback := a.mountPlaybackPreviewWake(ctx, w, func() {
-		probeEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps := a.mountPageCardSignals(ctx, w)
 	batchMode := ui.NewSignal(a.batchSelectMode)
-	settingsRev := ui.NewSignal[uint64](0)
 	sel := pagesNewSelectionBridge(w.catalog.homeSelectedID, a.homeSelectedID)
 	sel.watch(&a.homeSelectedID)
 	batch := pagesNewBatchBridge(w.catalog.batchSelected, a)
@@ -2785,7 +2884,7 @@ func (a *app) mountChannelsPage(w *windowSignals) {
 		batch.pull(a)
 		pagesSyncSignal(batchMode, a.batchSelectMode)
 		pagesSyncSignal(w.catalog.activeConfigID, a.activeConfigID)
-		syncNetSig()
+		ps.syncNetSig()
 		extra := a.pagesExtra()
 		produced := a.buildChannelsPageData()
 		// A selected row the current listing (or its config) no longer shows
@@ -2803,31 +2902,20 @@ func (a *app) mountChannelsPage(w *windowSignals) {
 			expiry = nil
 		}
 		if deadline := extra.homeProjUntil; !deadline.IsZero() && ctx != nil {
-			delay := time.Until(deadline)
-			if delay < 0 {
-				delay = 0
-			}
+			delay := max(time.Duration(0), time.Until(deadline))
 			expiry = ctx.After(delay, func() {
 				expiry = nil
 				a.publishUI(a.pagesProbeCompletionBits())
 			})
 		}
-		syncPlayback()
+		ps.syncPlayback()
 	}
 	a.watchWindowUI(w, changeCatalog|changeNavigation, apply)
-	a.watchWindowUI(w, changeCatalogCards, func() {
-		syncNetSig()
-		cards.Update(func(v uint64) uint64 { return v + 1 })
-		syncPlayback()
-	})
-	a.watchWindowUI(w, changeSettings, func() {
-		syncNetSig()
-		settingsRev.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps.watchUpdates(a, w)
 
 	a.mountRecentlyPlayedStrip(w)
 	ui.DynamicOn(func() string { return w.catalog.activeConfigID.Get() }, func(string) {
-		a.mountChannelsBody(w, tr, data, cards, probeEpoch, settingsRev, syncPlayback, batchMode.Get, sel, batch)
+		a.mountChannelsBody(w, tr, data, ps.cards, ps.probeEpoch, ps.settingsRev, ps.syncPlayback, batchMode.Get, sel, batch)
 	})
 }
 
@@ -2920,7 +3008,7 @@ func (a *app) mountLiveChannelsBody(w *windowSignals, tr func(string) func() str
 	ready := func() bool { return data.Get().status == pagesChannelsReady }
 	ui.Show(ready, func() {
 		ui.Show(func() bool { return len(data.Get().items) > 0 }, func() {
-			a.mountHomeBatchBar(w, tr, cfg, data, batchMode, batch)
+			a.mountChannelBatchBar(w, tr, cfg, false, data, batchMode, batch)
 			// Pass the config's ID, not "": playback routing, context menus, Edit
 			// Channel, Channel Detail, favorites provenance, Share Link headers,
 			// reorder, and delete all resolve channels through this ID.
@@ -2978,12 +3066,6 @@ func (a *app) mountChannelsEmptyState(tr func(string) func() string, cfg *model.
 			})
 		})
 	})
-}
-
-// mountHomeBatchBar renders the Channels page's batch action bar and binds its
-// shortcuts while batch mode is on.
-func (a *app) mountHomeBatchBar(w *windowSignals, tr func(string) func() string, cfg *model.Config, data *ui.Signal[pagesChannelPageData], batchMode func() bool, batch *pagesBatchBridge) {
-	a.mountChannelBatchBar(w, tr, cfg, false, data, batchMode, batch)
 }
 
 // mountChannelBatchBar renders the shared batch action bar, shortcuts, and
@@ -3129,37 +3211,20 @@ func (a *app) mountBatchDeleteConfirmFor(w *windowSignals, tr func(string) func(
 				a.clearBatchDeleteConfirm(extra)
 				return
 			}
-			if a.store != nil && a.hasDispatcher() {
-				rev := a.batchSelectionRev
-				removed := 0
-				a.mutateStoredChannels(target.ID, func(cp *model.Config) error {
-					before := len(cp.Channels)
-					cp.Channels = slices.DeleteFunc(cp.Channels, func(ch model.Channel) bool { return ids[ch.EntryID()] })
-					removed = before - len(cp.Channels)
-					if removed == 0 {
-						return errChannelsUnchanged
-					}
-					cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
-					cp.NormalizeDefaults()
-					return nil
-				}, func(cfg *model.Config) {
-					if a.activeConfigID == cfg.ID {
-						if a.batchSelectionRev == rev {
-							a.clearBatchSelection()
-						} else {
-							for id := range ids {
-								a.setBatchSelected(id, false)
-							}
+			rev := a.batchSelectionRev
+			err := a.batchDeleteChannelsFromConfigWithDone(target.ID, ids, func() {
+				if a.activeConfigID == target.ID {
+					if a.batchSelectionRev == rev {
+						a.clearBatchSelection()
+					} else {
+						for id := range ids {
+							a.setBatchSelected(id, false)
 						}
 					}
-					a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
-				}, channelMutationNotice{readOnly: "仅本地配置和空白配置支持删除频道"})
-				return
-			}
-			if err := a.batchDeleteChannelsFromConfig(target.ID, ids); err != nil {
+				}
+			})
+			if err != nil {
 				a.setNotice(err.Error(), true)
-			} else {
-				a.clearBatchSelection()
 			}
 		})
 }
@@ -3168,15 +3233,9 @@ func (a *app) mountBatchDeleteConfirmFor(w *windowSignals, tr func(string) func(
 // page, whose open signal follows the modal model.
 func (a *app) mountBatchMoveModal(w *windowSignals, tr func(string) func() string) {
 	extra := a.pagesExtra()
-	if w.modal.batchMoveOpen == nil {
-		w.modal.batchMoveOpen = ui.NewSignal(a.batchMoveModalOpen)
-	}
+	initSignalIfNil(&w.modal.batchMoveOpen, a.batchMoveModalOpen)
 	open := w.modal.batchMoveOpen
-	a.watchWindowUI(w, changeModal, func() {
-		if open.Peek() != a.batchMoveModalOpen {
-			open.Set(a.batchMoveModalOpen)
-		}
-	})
+	a.watchWindowUI(w, changeModal, func() { pagesSyncSignal(open, a.batchMoveModalOpen) })
 	group := ui.NewSignal(a.batchMoveGroup)
 	errSig := ui.NewSignal(extra.batchMoveError)
 	ui.Watch(open.Get, func(on, _ bool) {
@@ -3203,17 +3262,7 @@ func (a *app) mountBatchMoveModal(w *windowSignals, tr func(string) func() strin
 		}
 	}
 	lobeModalKeyed("modal-batch-move", open, onDismiss, func() {
-		ui.Column().Style(s.Dynamic(func() s.Attr {
-			winW := float32(0)
-			if w.size != nil {
-				winW = w.size.Get().Width
-			}
-			width := float32(360)
-			if winW > 0 {
-				width = min(width, max(float32(320), winW-48))
-			}
-			return s.Width(width)
-		}), s.Gap(12)).Children(func() {
+		ui.Column().Style(a3ModalWidth(w, 360), s.Gap(12)).Children(func() {
 			lobeModalHeader(func() string { return a.locText("批量移动分组") }, nil, "batch-move-cancel", func() string { return a.locText("取消") }, onDismiss)
 			ui.Field(a.locText("目标分组名称"), func() {
 				in := lobeInput(group, func() string { return a.locText("例如：央视频道") }, nil, func() bool { return errSig.Get() != "" })
@@ -3322,14 +3371,68 @@ func (a *app) mountChannelCollection(w *windowSignals, tr func(string) func() st
 func (a *app) mountChannelGridFor(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge) {
 	items := func() []model.Channel { return env.data.Get().items }
 	key := func(ch model.Channel) string { return itemSelectionID(ch, env.isFavList) }
+	var cellW, cellH float32
+	var allowThumb bool
+	var render func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges])
 	switch mode.layout {
 	case "单列表", "列表":
-		a.mountChannelTwoColGrid(env, mode, sel, items, key)
+		cellW, cellH, allowThumb = 340, 74, true
+		render = func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
+			a.mountChannelListRow(env, mode, ch, r, eid, s.Padding(8, 10), s.Gap(10), s.Padding(0), s.Gap(10), func() {
+				ui.Box().Style(
+					s.Width(94), s.Height(54), s.NoShrink(true), s.Overflow(s.Clip), s.BorderWidth(1),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.Radius(tk.BorderRadiusSM), s.Background(tk.FillTertiary), s.BorderColor(tk.BorderSecondary))
+					}),
+				).Children(func() {
+					a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards, env.settingsRev)
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.Text))
+						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Overflow(s.Clip)).Children(func() {
+						ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
+							s.FontSize(10.5), s.Font("monospace"), s.SingleLine(true), s.NoShrink(true),
+							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+						)
+						ui.Show(func() bool { return mode.showGroup }, func() {
+							lobeTag(ch.Group(), "", display.TagFilled).Style(s.MaxWidth(96), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
+						})
+						mountChannelInlineBadges(badges)
+						ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
+							lobeTag(func() string { return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1) }, display.TagInfo, display.TagFilled).Style(s.NoShrink(true))
+						})
+					})
+				})
+			})
+		}
 	case "简洁":
-		a.mountChannelSimpleGrid(env, mode, sel, items, key)
+		cellW, cellH, allowThumb = 236, 46, false
+		render = func(ch model.Channel, r ui.ListRow, eid string, _ func() string, badges *ui.Memo[pagesCardBadges]) {
+			a.mountChannelListRow(env, mode, ch, r, eid, s.Padding(0, 8, 0, 10), s.Gap(6), s.Padding(4, 2), s.Gap(6), func() {
+				ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.Text))
+				}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				ui.Show(func() bool { return mode.showGroup }, func() {
+					ui.Text(ch.Group()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
+					}), s.SingleLine(true), s.MaxWidth(64), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
+				})
+				mountChannelInlineBadges(badges)
+				ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
+			})
+		}
 	default:
-		a.mountChannelCardGrid(env, mode, sel, items, key)
+		cellW, cellH, allowThumb = 208, 152, true
+		render = func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
+			a.mountChannelCardCell(env, mode, ch, r, eid, probeKey, badges)
+		}
 	}
+	a.mountChannelGridView(env, mode, sel, items, key, cellW, cellH, allowThumb, render)
 }
 
 // pagesApplyGridSelection attaches the shared selection contracts to a grid:
@@ -3393,11 +3496,11 @@ func (a *app) pagesCardFavorite(env *pagesGridEnv, ch model.Channel) bool {
 // reader so network changes, bounded-queue evictions, manual refreshes, cache
 // clears, pause/resume and post-playback wakes all resolve the current key
 // without re-warming >96 disk covers or re-running permanently failing streams.
-func (a *app) mountCardProbe(env *pagesGridEnv, ch model.Channel, probeKey func() string) {
+func (a *app) mountCardProbe(env *pagesGridEnv, ch model.Channel, probeKey func() string, allowThumb bool) {
 	if env.probeEpoch == nil {
 		return
 	}
-	a.mountChannelCardProbe(env.cfg, ch, probeKey, env.probeEpoch, env.cards, env.settingsRev, env.syncPlayback)
+	a.mountChannelCardProbe(env.cfg, ch, probeKey, env.probeEpoch, env.cards, env.settingsRev, env.syncPlayback, allowThumb)
 }
 
 // wakeLatencySlotProbes is the preview manager's slot-freed wake: an automatic
@@ -3409,8 +3512,23 @@ func (a *app) wakeLatencySlotProbes() {
 	a.dispatchUIQuiet(func() uiChange { return a.pagesProbeCompletionBits() })
 }
 
+func watchAfterFirst(sig *ui.Signal[uint64], fn func()) {
+	if sig == nil {
+		return
+	}
+	first := true
+	ui.Watch(sig.Get, func(_, _ uint64) {
+		if first {
+			first = false
+			return
+		}
+		fn()
+	})
+}
+
 // mountChannelCardProbe schedules preview and latency probes for one mounted
-// card across any surface (Home, Favorites, Global Search). Once a card's
+// card across any surface (Home, Favorites, Global Search). When allowThumb is
+// false (the 简洁 layout), only latency probes are scheduled. Once a card's
 // thumbnail or latency probe settles for the current (key, cache/refresh
 // generation) — whether it hit memory, promoted from disk, succeeded or failed
 // — it stays settled through subsequent changeCatalogCards ticks so >96
@@ -3419,7 +3537,7 @@ func (a *app) wakeLatencySlotProbes() {
 // (whose completion callback never ran) retry on later completions, and only
 // explicit key/cache/manual-refresh/settings/playback-stop transitions reset
 // the card for another turn.
-func (a *app) mountChannelCardProbe(cfg *model.Config, ch model.Channel, probeKey func() string, epoch, cards, settingsRev *ui.Signal[uint64], syncPlayback func()) {
+func (a *app) mountChannelCardProbe(cfg *model.Config, ch model.Channel, probeKey func() string, epoch, cards, settingsRev *ui.Signal[uint64], syncPlayback func(), allowThumb bool) {
 	if a.previewMgr == nil || probeKey == nil {
 		return
 	}
@@ -3450,7 +3568,7 @@ func (a *app) mountChannelCardProbe(cfg *model.Config, ch model.Channel, probeKe
 		if clearChanged {
 			lastClearRev = clearRev
 		}
-		if keyChanged || a.thumbBitmapGen != lastBmGen || ex.thumbRefreshRev != lastThumbRefresh || clearChanged {
+		if allowThumb && (keyChanged || a.thumbBitmapGen != lastBmGen || ex.thumbRefreshRev != lastThumbRefresh || clearChanged) {
 			lastBmGen = a.thumbBitmapGen
 			lastThumbRefresh = ex.thumbRefreshRev
 			thumbSettled = &atomic.Bool{}
@@ -3463,7 +3581,7 @@ func (a *app) mountChannelCardProbe(cfg *model.Config, ch model.Channel, probeKe
 		lastKey = key
 
 		noPreview, hideDelay := a.channelDisplayPolicy(cfg, ch)
-		wantThumb := !thumbSettled.Load() && a.settings.showPreview && !noPreview
+		wantThumb := allowThumb && !thumbSettled.Load() && a.settings.showPreview && !noPreview
 		wantLat := !latSettled.Load() && a.settings.showDelay && !hideDelay
 		if !wantThumb && !wantLat {
 			return
@@ -3516,26 +3634,8 @@ func (a *app) mountChannelCardProbe(cfg *model.Config, ch model.Channel, probeKe
 	} else {
 		wake()
 	}
-	if cards != nil {
-		first := true
-		ui.Watch(cards.Get, func(_, _ uint64) {
-			if first {
-				first = false
-				return
-			}
-			wake()
-		})
-	}
-	if settingsRev != nil {
-		first := true
-		ui.Watch(settingsRev.Get, func(_, _ uint64) {
-			if first {
-				first = false
-				return
-			}
-			wake()
-		})
-	}
+	watchAfterFirst(cards, wake)
+	watchAfterFirst(settingsRev, wake)
 }
 
 // warmChannelCardPreview promotes a card's disk-cached frame into memory while
@@ -3568,80 +3668,6 @@ func (a *app) warmChannelCardPreview(cfg *model.Config, ch model.Channel, probeK
 	})
 }
 
-// mountChannelLatencyProbe schedules the 简洁 row's latency badge for its
-// lifetime: at mount, on a network-signature/post-playback epoch, on settings
-// changes, and on capture completions for evicted probes while keeping settled
-// rows idle.
-func (a *app) mountChannelLatencyProbe(env *pagesGridEnv, ch model.Channel, probeKey func() string) {
-	if env.probeEpoch == nil || probeKey == nil {
-		return
-	}
-	if a.previewMgr != nil {
-		a.previewMgr.SetLatencySlotWake(a.wakeLatencySlotProbes)
-	}
-	lastKey := ""
-	lastLatRefresh := a.pagesExtra().latencyRefreshRev
-	lastClearRev := a.previewMgr.ClearRev()
-	latSettled := &atomic.Bool{}
-
-	kick := func() {
-		key := probeKey()
-		if key == "" || a.previewMgr == nil || !a.isLiveUI() || a.previewPaused {
-			return
-		}
-		ex := a.pagesExtra()
-		clearRev := a.previewMgr.ClearRev()
-		clearChanged := clearRev != lastClearRev
-		if clearChanged {
-			lastClearRev = clearRev
-		}
-		if key != lastKey || ex.latencyRefreshRev != lastLatRefresh || clearChanged {
-			lastKey = key
-			lastLatRefresh = ex.latencyRefreshRev
-			latSettled = &atomic.Bool{}
-		}
-		_, hideDelay := a.channelDisplayPolicy(env.cfg, ch)
-		if latSettled.Load() || !a.settings.showDelay || hideDelay {
-			return
-		}
-		if a.isActivePlaybackBlockingBackgroundPreview() {
-			if env.syncPlayback != nil {
-				env.syncPlayback()
-			}
-			return
-		}
-		if _, cached := a.previewMgr.GetLatency(key); cached {
-			latSettled.Store(true)
-			return
-		}
-		settled := latSettled
-		a.requestChannelProbeKeyedSettled(env.cfg, ch, key, false, true, false, false, false, 0, nil, func() {
-			settled.Store(true)
-		})
-	}
-	ui.Watch(env.probeEpoch.Get, func(_, _ uint64) { kick() })
-	if env.cards != nil {
-		first := true
-		ui.Watch(env.cards.Get, func(_, _ uint64) {
-			if first {
-				first = false
-				return
-			}
-			kick()
-		})
-	}
-	if env.settingsRev != nil {
-		first := true
-		ui.Watch(env.settingsRev.Get, func(_, _ uint64) {
-			if first {
-				first = false
-				return
-			}
-			kick()
-		})
-	}
-}
-
 // mountGridIdentityWatch scrolls a grid back to its start whenever the list's
 // identity (config, query, filter, sort) changes.
 func (a *app) mountGridIdentityWatch(data *ui.Signal[pagesChannelPageData], grid *ui.GridElement[model.Channel, string]) {
@@ -3653,7 +3679,7 @@ func (a *app) mountGridIdentityWatch(data *ui.Signal[pagesChannelPageData], grid
 	})
 }
 
-func (a *app) mountChannelGridView(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string, cellW, cellH float32, renderItem func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges])) {
+func (a *app) mountChannelGridView(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string, cellW, cellH float32, allowThumb bool, renderItem func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges])) {
 	guard := &dragOrderGuard{}
 	ui.WatchFunc(env.data.Get, func(d, _ pagesChannelPageData) { guard.setRenderedWithRev(d.ids, d.rev) }, nil)
 	var grid *ui.GridElement[model.Channel, string]
@@ -3667,6 +3693,7 @@ func (a *app) mountChannelGridView(env *pagesGridEnv, mode pagesGridMode, sel *p
 					}
 					return a.channelProbeCacheKeyCached(env.cfg, ch, eid)
 				})
+				a.mountCardProbe(env, ch, probeKey.Get, allowThumb)
 				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey.Get, env.cards, env.settingsRev)
 				renderItem(ch, r, eid, probeKey.Get, badges)
 			})
@@ -3704,6 +3731,15 @@ func (a *app) wireChannelPlayTrigger(env *pagesGridEnv, mode pagesGridMode, ch m
 	btn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
 }
 
+func selectedAccentBorder(r ui.ListRow) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		if r.Selected() {
+			return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+		}
+		return s.Attr{}
+	})
+}
+
 func pagesSelectableRowStyle(r ui.ListRow, pad, gap s.Attr) s.Attr {
 	return s.Of(
 		s.Width(s.Fill), s.Height(s.Fill), pad, s.Align(s.Center), gap, s.BorderWidth(1),
@@ -3714,12 +3750,7 @@ func pagesSelectableRowStyle(r ui.ListRow, pad, gap s.Attr) s.Attr {
 				s.GroupPressed(s.Background(tk.FillSecondary)),
 			)
 		}),
-		s.Dynamic(func() s.Attr {
-			if r.Selected() {
-				return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
-			}
-			return s.Attr{}
-		}),
+		selectedAccentBorder(r),
 	)
 }
 
@@ -3729,20 +3760,33 @@ func mountFavHeartIcon(size float32) {
 	}), s.NoShrink(true))
 }
 
-func mountCardDarkPill(text any, fontSize float32, weight int, alpha float32, boxAttrs ...s.Attr) {
+func mountCardDarkPill(text any, fontSize float32, weight int, alpha float32, mono bool, boxAttrs ...s.Attr) {
 	attrs := append([]s.Attr{
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
 		s.Background(s.RGBA(0, 0, 0, alpha)),
 	}, boxAttrs...)
 	ui.Box().Style(attrs...).Children(func() {
 		textAttrs := []s.Attr{s.FontSize(fontSize), s.FontWeight(weight), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true)}
+		if mono {
+			textAttrs = append(textAttrs, s.Font("monospace"))
+		}
 		switch v := text.(type) {
 		case string:
 			ui.Text(v).Style(textAttrs...)
 		case func() string:
-			ui.Text(v).Style(append(textAttrs, s.Font("monospace"))...)
+			ui.Text(v).Style(textAttrs...)
 		}
 	})
+}
+
+func pagesThumbPlayBtnStyle(extra ...s.Attr) s.Attr {
+	base := []s.Attr{
+		s.Width(s.Fill), s.Padding(0), s.Radius(10), s.Overflow(s.Clip), s.Cursor(s.CursorPointer), s.BorderWidth(1),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.BorderColor(tk.BorderSecondary), s.Hover(s.BorderColor(tk.Border)), s.Pressed(s.BorderColor(tk.TextTertiary)))
+		}),
+	}
+	return s.Of(append(base, extra...)...)
 }
 
 func mountChannelInlineBadges(badges *ui.Memo[pagesCardBadges]) {
@@ -3759,185 +3803,100 @@ func mountChannelInlineBadges(badges *ui.Memo[pagesCardBadges]) {
 	})
 }
 
-// mountChannelCardGrid is the 宫格 layout: a 16:9 thumbnail card with corner
-// badges and a clean title row.
-func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
-	a.mountChannelGridView(env, mode, sel, items, key, 208, 152, func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
-		a.mountCardProbe(env, ch, probeKey)
-		var shownLogo *ui.Memo[bool]
-		groupMaxW := float32(92)
-		if ch.SubChannelCount() > 0 {
-			groupMaxW = 56
+// mountChannelListRow renders the shared horizontal row shell used by the 单列表
+// and 简洁 layouts: selectable row chrome, marquee card/exclude registration,
+// context menu, batch checkbox, play button trigger, and trailing action menu.
+func (a *app) mountChannelListRow(env *pagesGridEnv, mode pagesGridMode, ch model.Channel, r ui.ListRow, eid string, pad, gap, playPad, playGap s.Attr, body func()) {
+	row := ui.Row().Style(pagesSelectableRowStyle(r, pad, gap))
+	a.registerMarqueeCard(env.prefix, eid, row, env.batchOn)
+	row.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
+	row.Children(func() {
+		if mode.batch {
+			a.mountChannelBatchCheckbox(env, ch, eid)
 		}
-		outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
-		a.registerMarqueeCard(env.prefix, eid, outer, env.batchOn)
-		outer.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-		outer.Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(channelCardMaxWidth), s.Height(s.Fill), s.Gap(6)).Children(func() {
-				playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-					s.Width(s.Fill), s.AspectRatio(16.0/9), s.NoShrink(true), s.Padding(0), s.Radius(10), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
-					s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.BorderColor(tk.BorderSecondary), s.Hover(s.BorderColor(tk.Border)), s.Pressed(s.BorderColor(tk.TextTertiary)))
-					}),
-					s.Dynamic(func() s.Attr {
-						if r.Selected() {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
-						}
-						return s.Attr{}
-					}),
-				)
-				playBtn.Children(func() {
-					ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-						shownLogo = a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards, env.settingsRev)
-						ui.Box().Style(
-							s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-							theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.GroupHover(s.Background(tk.Text.Alpha(0.04))), s.GroupPressed(s.Background(tk.Text.Alpha(0.08))))
-							}),
-							s.Dynamic(func() s.Attr {
-								if r.Selected() {
-									return s.Background(s.Palette.Accent.Alpha(0.12))
-								}
-								return s.Attr{}
-							}),
-						)
-						mountCardTopRightBadges(badges)
-						ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Align(s.Center), s.Gap(4)).Children(func() {
-							mountCardDarkPill(func() string { return channelOrdinalLabel(r.Index() + 1) }, 10, 600, 0.58, s.Padding(1, 5))
-							ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-								mountCardDarkPill("IPv6", 9.5, 600, 0.62, s.Padding(1, 5))
-							})
-						})
-						ui.Show(func() bool { return mode.showGroup || ch.SubChannelCount() > 0 }, func() {
-							ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.Align(s.Center), s.Gap(4)).Children(func() {
-								ui.Show(func() bool { return mode.showGroup }, func() {
-									mountCardDarkPill(ch.Group(), 10, 500, 0.62, s.MaxWidth(groupMaxW), s.Overflow(s.Clip), s.Padding(1, 6))
-								})
-								ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
-									ui.Box().Style(
-										s.NoShrink(true), s.Padding(1, 5),
-										theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-										s.Background(s.RGBA(0, 0, 0, 0.62)),
-									).Children(func() {
-										ui.Text(func() string {
-											return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1)
-										}).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-									})
-								})
-							})
-						})
-					})
-				})
-				a.wireChannelPlayTrigger(env, mode, ch, eid, playBtn)
-				ui.Row().Style(s.Width(s.Fill), s.Height(24), s.Align(s.Center), s.Padding(0, 2), s.Gap(6), s.NoShrink(true)).Children(func() {
-					if mode.batch {
-						a.mountChannelBatchCheckbox(env, ch, eid)
-					}
-					titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
-						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start), s.Gap(6),
-						s.Padding(0), s.Cursor(s.CursorPointer),
-					)
-					titleBtn.Children(func() {
-						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-							return s.Of(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading))
-						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
-						ui.Show(func() bool { return !shownLogo.Get() }, func() {
-							a.mountChannelCardLogo(env.cfg, ch, env.cards)
-						})
-					})
-					a.wireChannelPlayTrigger(env, mode, ch, eid, titleBtn)
-				})
-			})
-		})
+		playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
+			s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
+			s.Align(s.Center), s.Justify(s.Start), playGap, playPad, s.Cursor(s.CursorPointer),
+		)
+		playBtn.Children(body)
+		a.wireChannelPlayTrigger(env, mode, ch, eid, playBtn)
+		menuBtn := a.mountChannelActionMenuButton(env, ch)
+		a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
 	})
 }
 
-// mountChannelTwoColGrid is the 单列表 layout: wide horizontal cards with the
-// thumbnail on the left and the title and badges on the right.
-func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
-	a.mountChannelGridView(env, mode, sel, items, key, 340, 74, func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
-		a.mountCardProbe(env, ch, probeKey)
-		card := ui.Row().Style(pagesSelectableRowStyle(r, s.Padding(8, 10), s.Gap(10)))
-		a.registerMarqueeCard(env.prefix, eid, card, env.batchOn)
-		card.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-		card.Children(func() {
-			if mode.batch {
-				a.mountChannelBatchCheckbox(env, ch, eid)
-			}
-			playArea := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-				s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
-				s.Align(s.Center), s.Justify(s.Start), s.Gap(10), s.Padding(0), s.Cursor(s.CursorPointer),
-			)
-			playArea.Children(func() {
-				ui.Box().Style(
-					s.Width(94), s.Height(54), s.NoShrink(true), s.Overflow(s.Clip), s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.Radius(tk.BorderRadiusSM), s.Background(tk.FillTertiary), s.BorderColor(tk.BorderSecondary))
-					}),
-				).Children(func() {
-					a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards, env.settingsRev)
-				})
-				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-							return s.Of(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.Text))
-						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
-					})
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Overflow(s.Clip)).Children(func() {
-						ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
-							s.FontSize(10.5), s.Font("monospace"), s.SingleLine(true), s.NoShrink(true),
-							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-						)
-						ui.Show(func() bool { return mode.showGroup }, func() {
-							lobeTag(ch.Group(), "", display.TagFilled).Style(s.MaxWidth(96), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
-						})
-						mountChannelInlineBadges(badges)
-						ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
-							lobeTag(func() string { return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1) }, display.TagInfo, display.TagFilled).Style(s.NoShrink(true))
-						})
-					})
-				})
-			})
-			a.wireChannelPlayTrigger(env, mode, ch, eid, playArea)
-			menuBtn := a.mountChannelActionMenuButton(env, ch)
-			a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
-		})
-	})
-}
-
-// mountChannelSimpleGrid is the 简洁 layout: one compact row per channel.
-func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
-	a.mountChannelGridView(env, mode, sel, items, key, 236, 46, func(ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
-		a.mountChannelLatencyProbe(env, ch, probeKey)
-		row := ui.Row().Style(pagesSelectableRowStyle(r, s.Padding(0, 8, 0, 10), s.Gap(6)))
-		a.registerMarqueeCard(env.prefix, eid, row, env.batchOn)
-		row.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-		row.Children(func() {
-			if mode.batch {
-				a.mountChannelBatchCheckbox(env, ch, eid)
-			}
+// mountChannelCardCell is the 宫格 layout cell: a 16:9 thumbnail card with
+// corner badges and a clean title row.
+func (a *app) mountChannelCardCell(env *pagesGridEnv, mode pagesGridMode, ch model.Channel, r ui.ListRow, eid string, probeKey func() string, badges *ui.Memo[pagesCardBadges]) {
+	var shownLogo *ui.Memo[bool]
+	groupMaxW := float32(92)
+	if ch.SubChannelCount() > 0 {
+		groupMaxW = 56
+	}
+	outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
+	a.registerMarqueeCard(env.prefix, eid, outer, env.batchOn)
+	outer.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
+	outer.Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(channelCardMaxWidth), s.Height(s.Fill), s.Gap(6)).Children(func() {
 			playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-				s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
-				s.Align(s.Center), s.Justify(s.Start), s.Gap(6), s.Padding(4, 2), s.Cursor(s.CursorPointer),
+				pagesThumbPlayBtnStyle(s.AspectRatio(16.0/9), s.NoShrink(true), selectedAccentBorder(r)),
 			)
 			playBtn.Children(func() {
-				ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.Text))
-				}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-				ui.Show(func() bool { return mode.showGroup }, func() {
-					ui.Text(ch.Group()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
-					}), s.SingleLine(true), s.MaxWidth(64), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					shownLogo = a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards, env.settingsRev)
+					ui.Box().Style(
+						s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.GroupHover(s.Background(tk.Text.Alpha(0.04))), s.GroupPressed(s.Background(tk.Text.Alpha(0.08))))
+						}),
+						s.Dynamic(func() s.Attr {
+							if r.Selected() {
+								return s.Background(s.Palette.Accent.Alpha(0.12))
+							}
+							return s.Attr{}
+						}),
+					)
+					mountCardTopRightBadges(badges)
+					ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Align(s.Center), s.Gap(4)).Children(func() {
+						mountCardDarkPill(func() string { return channelOrdinalLabel(r.Index() + 1) }, 10, 600, 0.58, true, s.Padding(1, 5))
+						ui.Show(func() bool { return badges.Get().ipv6 }, func() {
+							mountCardDarkPill("IPv6", 9.5, 600, 0.62, false, s.Padding(1, 5))
+						})
+					})
+					ui.Show(func() bool { return mode.showGroup || ch.SubChannelCount() > 0 }, func() {
+						ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.Align(s.Center), s.Gap(4)).Children(func() {
+							ui.Show(func() bool { return mode.showGroup }, func() {
+								mountCardDarkPill(ch.Group(), 10, 500, 0.62, false, s.MaxWidth(groupMaxW), s.Overflow(s.Clip), s.Padding(1, 6))
+							})
+							ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
+								mountCardDarkPill(func() string {
+									return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1)
+								}, 10, 500, 0.62, false, s.NoShrink(true), s.Padding(1, 5))
+							})
+						})
+					})
 				})
-				mountChannelInlineBadges(badges)
-				ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
 			})
 			a.wireChannelPlayTrigger(env, mode, ch, eid, playBtn)
-			menuBtn := a.mountChannelActionMenuButton(env, ch)
-			a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
+			ui.Row().Style(s.Width(s.Fill), s.Height(24), s.Align(s.Center), s.Padding(0, 2), s.Gap(6), s.NoShrink(true)).Children(func() {
+				if mode.batch {
+					a.mountChannelBatchCheckbox(env, ch, eid)
+				}
+				titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
+					s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start), s.Gap(6),
+					s.Padding(0), s.Cursor(s.CursorPointer),
+				)
+				titleBtn.Children(func() {
+					ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading))
+					}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+					ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
+					ui.Show(func() bool { return !shownLogo.Get() }, func() {
+						a.mountChannelCardLogo(env.cfg, ch, env.cards)
+					})
+				})
+				a.wireChannelPlayTrigger(env, mode, ch, eid, titleBtn)
+			})
 		})
 	})
 }
@@ -4026,18 +3985,7 @@ func (a *app) mountMarqueeWrapper(env *pagesGridEnv, batch bool, body func()) ui
 			box.Set(ui.Rect{})
 		}
 	}
-	ui.OnCleanup(unregister)
-	// The wrapper stays mounted in normal view, so its registration follows
-	// batch mode itself: leaving batch mode (Escape or 完成 while staying on the
-	// page) runs the same element-guarded unregister the unmount does, and
-	// re-entering registers the still-mounted wrapper again. During a rebuild
-	// the displaced branch's effect is disposed, never re-run, so it cannot
-	// drop the replacement's entry.
-	ui.Effect(func() {
-		if !env.batchOn() {
-			unregister()
-			return
-		}
+	bindBatchRegistry(env.batchOn, func() {
 		if extra.marqueeWraps == nil {
 			extra.marqueeWraps = make(map[string]ui.Element)
 		}
@@ -4046,7 +3994,7 @@ func (a *app) mountMarqueeWrapper(env *pagesGridEnv, batch bool, body func()) ui
 			extra.marqueeWrapRTL = make(map[string]bool)
 		}
 		extra.marqueeWrapRTL[env.prefix] = rtl
-	})
+	}, unregister)
 	if batch {
 		wrap.ObserveInput(func(ev ui.InputEvent) {
 			a.observeMarqueeInput(extra, ms, box, env.prefix, env.batchSet, wrap.ID(), ev)
@@ -4141,21 +4089,30 @@ func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeStat
 	ms.Set(st)
 	// The painted marquee box is a child of the wrapper with Position(Absolute),
 	// so its coordinates are wrapper-local, like startX/startY already are.
-	local := ui.Rect{
+	local := marqueeLocalRect(st)
+	box.Set(local)
+	// Hit-testing compares against the cards' live boxes, which are in window coordinates.
+	a.applyMarqueeSelection(set, prefix, ui.Rect{X: wb.X + local.X, Y: wb.Y + local.Y, W: local.W, H: local.H})
+}
+
+func bindBatchRegistry(batchOn func() bool, register, unregister func()) {
+	ui.OnCleanup(unregister)
+	ui.Effect(func() {
+		if !batchOn() {
+			unregister()
+			return
+		}
+		register()
+	})
+}
+
+func marqueeLocalRect(st pagesMarqueeState) ui.Rect {
+	return ui.Rect{
 		X: min(st.startX, st.curX),
 		Y: min(st.startY, st.curY),
 		W: abs32(st.curX - st.startX),
 		H: abs32(st.curY - st.startY),
 	}
-	box.Set(local)
-	// Hit-testing compares against the cards' live boxes, which are in window
-	// coordinates.
-	a.applyMarqueeSelection(set, prefix, ui.Rect{
-		X: wb.X + local.X,
-		Y: wb.Y + local.Y,
-		W: local.W,
-		H: local.H,
-	})
 }
 
 // consumeMarqueeClickSuppress reports whether the release click that follows a
@@ -4228,32 +4185,16 @@ func (a *app) marqueeBoxInWindow(prefix string, ms pagesMarqueeState) (ui.Rect, 
 	if !ok {
 		return ui.Rect{}, false
 	}
-	x0, y0 := min(ms.startX, ms.curX), min(ms.startY, ms.curY)
-	w, h := abs32(ms.curX-ms.startX), abs32(ms.curY-ms.startY)
-	return ui.Rect{X: wb.X + x0, Y: wb.Y + y0, W: w, H: h}, true
+	local := marqueeLocalRect(ms)
+	return ui.Rect{X: wb.X + local.X, Y: wb.Y + local.Y, W: local.W, H: local.H}, true
 }
 
-// registerMarqueeCard records a channel card element with its page's marquee
-// registry, keyed by the stable ID the batch selection uses. The element stays
-// registered while it is mounted in batch mode and leaves through the same
-// element-guarded unregister whether the virtualized grid retires the cell
-// (scrolled out of the overscan, filtered away) or batch mode leaves while the
-// card stays mounted: the registry follows both the retained-UI lifetime and
-// the mode, so a partial repaint that reuses a card's cached paint never loses
-// it, and an unmounted or normal-view card's box can never be hit-tested again.
 func (a *app) registerMarqueeCard(prefix, eid string, el ui.Element, batchOn func() bool) {
 	if eid == "" || !el.Valid() {
 		return
 	}
 	extra := a.pagesExtra()
-	ui.OnCleanup(func() {
-		a.unregisterMarqueeCard(prefix, eid, el)
-	})
-	ui.Effect(func() {
-		if !batchOn() {
-			a.unregisterMarqueeCard(prefix, eid, el)
-			return
-		}
+	bindBatchRegistry(batchOn, func() {
 		if extra.marqueeCards == nil {
 			extra.marqueeCards = make(map[string]map[string]ui.Element)
 		}
@@ -4263,19 +4204,12 @@ func (a *app) registerMarqueeCard(prefix, eid string, el ui.Element, batchOn fun
 			extra.marqueeCards[prefix] = cards
 		}
 		cards[eid] = el
-	})
+	}, func() { a.unregisterMarqueeCard(prefix, eid, el) })
 }
 
-// unregisterMarqueeCard drops el's entry for eid while the registry still names
-// that element, pruning the page's map once empty. A cell or branch remount
-// registers the same key again; only the element being cleaned up may drop the
-// entry, so a displaced branch never unmounts its replacement's card.
 func (a *app) unregisterMarqueeCard(prefix, eid string, el ui.Element) {
 	extra := a.pagesExtra()
 	cards := extra.marqueeCards[prefix]
-	if cards == nil {
-		return
-	}
 	if cur, ok := cards[eid]; ok && cur.ID() == el.ID() {
 		delete(cards, eid)
 		if len(cards) == 0 {
@@ -4284,26 +4218,12 @@ func (a *app) unregisterMarqueeCard(prefix, eid string, el ui.Element) {
 	}
 }
 
-// registerMarqueeExclude records an interactive control whose area must not
-// initiate a marquee drag. The controls are keyed by element, so one control
-// takes one entry however often it repaints or scrolls, and each entry leaves
-// through the same element-keyed unregister whether the grid unmounts the
-// control or batch mode leaves while the control stays mounted. The map is thus
-// bounded by the mounted controls of a page in batch mode, not by frames or
-// scrolled distance.
 func (a *app) registerMarqueeExclude(prefix string, el ui.Element, batchOn func() bool) {
 	if !el.Valid() {
 		return
 	}
 	extra := a.pagesExtra()
-	ui.OnCleanup(func() {
-		a.unregisterMarqueeExclude(prefix, el)
-	})
-	ui.Effect(func() {
-		if !batchOn() {
-			a.unregisterMarqueeExclude(prefix, el)
-			return
-		}
+	bindBatchRegistry(batchOn, func() {
 		if extra.marqueeExcluded == nil {
 			extra.marqueeExcluded = make(map[string]map[ui.Element]struct{})
 		}
@@ -4313,7 +4233,7 @@ func (a *app) registerMarqueeExclude(prefix string, el ui.Element, batchOn func(
 			extra.marqueeExcluded[prefix] = controls
 		}
 		controls[el] = struct{}{}
-	})
+	}, func() { a.unregisterMarqueeExclude(prefix, el) })
 }
 
 // unregisterMarqueeExclude drops el's entry and prunes the page's map once
@@ -4420,14 +4340,8 @@ func (a *app) mountFavoritesPage(w *windowSignals) {
 	ctx := ui.Current()
 	tr := trFunc(w)
 	data := ui.NewSignalFunc(pagesChannelPageData{rev: 0}, func(x, y pagesChannelPageData) bool { return x.rev == y.rev })
-	cards := ui.NewSignal[uint64](0)
-	probeEpoch := ui.NewSignal[uint64](1)
-	syncNetSig := a.mountPageProbeNetSync(probeEpoch)
-	syncPlayback := a.mountPlaybackPreviewWake(ctx, w, func() {
-		probeEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps := a.mountPageCardSignals(ctx, w)
 	batchMode := ui.NewSignal(a.batchSelectMode)
-	settingsRev := ui.NewSignal[uint64](0)
 	sel := pagesNewSelectionBridge(w.catalog.favSelectedID, a.favSelectedID)
 	sel.watch(&a.favSelectedID)
 	batch := pagesNewBatchBridge(w.catalog.batchSelected, a)
@@ -4437,20 +4351,12 @@ func (a *app) mountFavoritesPage(w *windowSignals) {
 		sel.pull(a.favSelectedID)
 		batch.pull(a)
 		pagesSyncSignal(batchMode, a.batchSelectMode)
-		syncNetSig()
+		ps.syncNetSig()
 		data.Set(a.buildFavoritesPageData())
-		syncPlayback()
+		ps.syncPlayback()
 	}
 	a.watchWindowUI(w, changeCatalog|changeNavigation, apply)
-	a.watchWindowUI(w, changeCatalogCards, func() {
-		syncNetSig()
-		cards.Update(func(v uint64) uint64 { return v + 1 })
-		syncPlayback()
-	})
-	a.watchWindowUI(w, changeSettings, func() {
-		syncNetSig()
-		settingsRev.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps.watchUpdates(a, w)
 
 	ui.Show(func() bool { return data.Get().total == 0 }, func() {
 		a.emptyCentered(func() {
@@ -4459,7 +4365,7 @@ func (a *app) mountFavoritesPage(w *windowSignals) {
 			}))
 		})
 	}, func() {
-		a.mountFavoritesBody(w, tr, data, cards, probeEpoch, settingsRev, syncPlayback, batchMode.Get, batch, sel)
+		a.mountFavoritesBody(w, tr, data, ps.cards, ps.probeEpoch, ps.settingsRev, ps.syncPlayback, batchMode.Get, batch, sel)
 	})
 }
 
@@ -4606,23 +4512,20 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 	} else if a.canReorderHomeChannels(cfg) {
 		if entryID := strings.TrimSpace(ch[model.KeyEntryID]); entryID != "" {
 			chIdx := slices.IndexFunc(cfg.Channels, func(x model.Channel) bool { return x.EntryID() == entryID })
+			reportOrderErr := func(err error) {
+				if err != nil {
+					a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
+				}
+			}
 			m.Submenu(a.locText("调整顺序"), func(sub *ui.Menu) {
 				if idx > 0 && channelMoveTarget(cfg, chIdx, -1) >= 0 {
-					sub.Item(a.locText("置顶")).OnClick(func() {
-						if err := a.pinChannelToTopInConfig(cfg.ID, entryID); err != nil {
-							a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
-						}
-					})
+					sub.Item(a.locText("置顶")).OnClick(func() { reportOrderErr(a.pinChannelToTopInConfig(cfg.ID, entryID)) })
 				}
 				sub.Item(a.locText("上移")).Disabled(channelMoveTarget(cfg, chIdx, -1) < 0).OnClick(func() {
-					if err := a.moveChannelOrderInConfig(cfg.ID, entryID, -1); err != nil {
-						a.setNotice(a.locText("调整频道顺序失败：")+channelStoreErrorText(a.settings.language, err), true)
-					}
+					reportOrderErr(a.moveChannelOrderInConfig(cfg.ID, entryID, -1))
 				})
 				sub.Item(a.locText("下移")).Disabled(channelMoveTarget(cfg, chIdx, 1) < 0).OnClick(func() {
-					if err := a.moveChannelOrderInConfig(cfg.ID, entryID, 1); err != nil {
-						a.setNotice(a.locText("调整频道顺序失败：")+channelStoreErrorText(a.settings.language, err), true)
-					}
+					reportOrderErr(a.moveChannelOrderInConfig(cfg.ID, entryID, 1))
 				})
 			})
 		}
@@ -4761,7 +4664,6 @@ func (a *app) mountConfigsPage(w *windowSignals) {
 // mountConfigsList mounts the toolbar rows and the virtualized configuration
 // list itself.
 func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, data *ui.Signal[pagesConfigsData], editMode, showArchived *ui.Signal[bool], selID *ui.Signal[string], editSelRev, identityRev *ui.Signal[uint64]) {
-	extra := a.pagesExtra()
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 		ui.Show(func() bool { return data.Get().archived > 0 }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 20, 0, 20), s.Justify(s.End)).Children(func() {
@@ -4870,7 +4772,6 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 		})
 		a.mountConfigsBatchDelete(w, tr)
 	})
-	_ = extra
 }
 
 // mountConfigsRow renders one configuration card in the Configs page list.
@@ -4880,15 +4781,33 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 	// These follow the config value, not its mount-time snapshot: the row body
 	// re-runs on the projection revision, so an edit in place (a type change,
 	// an archive toggle, a new EPG URL) updates its actions and tags.
-	canRefresh := func() bool { return isConfigRefreshable(cfg) }
-	canWrite := func() bool { return isConfigWritable(cfg) }
-	hasEPG := func() bool {
-		return strings.TrimSpace(cfg.EPGURL) != "" || len(cfg.URLTvgs) > 0 || cfg.Type == model.ConfigTypeXtream
+	refreshCfg := func() {
+		if isConfigRefreshable(cfg) {
+			a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
+		} else {
+			a.refreshLocalConfigAssets(cfg)
+		}
+	}
+	canApply := func() bool {
+		_ = data.Get().rev
+		return !editMode.Get() && !cfg.Archive && !active()
 	}
 	checked := ui.NewSignal(editMode.Peek() && a.configsEditSelected[cfg.ID])
 	ui.Watch(editSelRev.Get, func(_, _ uint64) {
 		checked.Set(editMode.Peek() && a.configsEditSelected[cfg.ID])
 	})
+	setEditSelected := func(on bool) {
+		if a.configsEditSelected == nil {
+			a.configsEditSelected = make(map[string]bool)
+		}
+		if on {
+			a.configsEditSelected[cfg.ID] = true
+		} else {
+			delete(a.configsEditSelected, cfg.ID)
+		}
+		extra.configsSelectedID = cfg.ID
+		a.publishUI(changeCatalogCards)
+	}
 	buildCfgMenu := func(m *ui.Menu) {
 		trNow := a.locText
 		if !(cfg.ID == w.catalog.activeConfigID.Peek() && !cfg.Archive) && !cfg.Archive {
@@ -4896,16 +4815,10 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 		}
 		m.Item(trNow("编辑配置")).OnClick(func() { a.openEditConfigModal(cfg) })
 		if !cfg.Archive {
-			m.Item(trNow("刷新配置")).OnClick(func() {
-				if canRefresh() {
-					a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
-				} else {
-					a.refreshLocalConfigAssets(cfg)
-				}
-			})
+			m.Item(trNow("刷新配置")).OnClick(refreshCfg)
 		}
 		m.Item(trNow("分类管理...")).OnClick(func() { a.openCategoryManageModal(cfg) })
-		if canWrite() {
+		if isConfigWritable(cfg) {
 			m.Separator()
 			m.Item(trNow("添加单个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 0) })
 			m.Item(trNow("添加多个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 1) })
@@ -4948,17 +4861,15 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 			}
 			return s.Attr{}
 		}),
+		s.Dynamic(func() s.Attr {
+			if canApply() {
+				return s.Cursor(s.CursorPointer)
+			}
+			return s.Cursor(s.CursorDefault)
+		}),
 	)
-	card.Style(s.Dynamic(func() s.Attr {
-		_ = data.Get().rev
-		if !editMode.Get() && !cfg.Archive && !active() {
-			return s.Cursor(s.CursorPointer)
-		}
-		return s.Cursor(s.CursorDefault)
-	}))
 	card.Tooltip(func() string {
-		_ = data.Get().rev
-		if !editMode.Get() && !cfg.Archive && !active() {
+		if canApply() {
 			return tr("应用配置")()
 		}
 		return ""
@@ -5009,7 +4920,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 				if cfg.Archive {
 					lobeTag(tr("已归档"), display.TagGray, display.TagOutlined).Style(s.NoShrink(true))
 				}
-				if hasEPG() {
+				if strings.TrimSpace(cfg.EPGURL) != "" || len(cfg.URLTvgs) > 0 || cfg.Type == model.ConfigTypeXtream {
 					lobeTag("EPG", "", display.TagFilled).Style(s.NoShrink(true))
 				}
 			})
@@ -5038,35 +4949,19 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 			_ = data.Get().rev
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 				ui.Show(editMode.Get, func() {
-					if a.configsEditSelected == nil {
-						a.configsEditSelected = make(map[string]bool)
-					}
 					cb := choice.Checkbox(checked, "", choice.CheckboxProps{Size: 16}).Label(func() string {
 						return tr("勾选")() + " " + cfg.DisplayTitle()
 					})
-					cb.OnChange(func() {
-						extra.configsSelectedID = cfg.ID
-						if checked.Peek() {
-							a.configsEditSelected[cfg.ID] = true
-						} else {
-							delete(a.configsEditSelected, cfg.ID)
-						}
-						a.publishUI(changeCatalogCards)
-					})
+					cb.OnChange(func() { setEditSelected(checked.Peek()) })
 					toggleBtn := ui.ButtonBase().Style(
 						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Start), s.Gap(12),
 						s.Padding(0), s.Cursor(s.CursorPointer),
 					)
 					toggleBtn.Children(renderInfo)
 					toggleBtn.OnClick(func() {
-						if a.configsEditSelected[cfg.ID] {
-							delete(a.configsEditSelected, cfg.ID)
-						} else {
-							a.configsEditSelected[cfg.ID] = true
-						}
-						checked.Set(a.configsEditSelected[cfg.ID])
-						extra.configsSelectedID = cfg.ID
-						a.publishUI(changeCatalogCards)
+						next := !a.configsEditSelected[cfg.ID]
+						checked.Set(next)
+						setEditSelected(next)
 					})
 				}, func() {
 					renderInfo()
@@ -5087,13 +4982,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 							action.ActionIcon(lucide.RefreshCw(), action.ActionIconProps{
 								Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 14,
 								TitleText: tr("刷新配置"),
-							}).OnClick(func() {
-								if canRefresh() {
-									a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
-								} else {
-									a.refreshLocalConfigAssets(cfg)
-								}
-							})
+							}).OnClick(refreshCfg)
 						}
 						action.ActionIcon(lucide.Pencil(), action.ActionIconProps{
 							Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 14,
@@ -5164,7 +5053,6 @@ func (a *app) buildSearchPageData(rev uint64) pagesSearchData {
 	extra := a.pagesExtra()
 	q := a.globalSearchQuery
 	if extra.globalSearchQuerySeen != q {
-		extra.searchQueryRevision++
 		extra.globalSearchQuerySeen = q
 		extra.globalSearchQueryNorm = strings.ToLower(strings.TrimSpace(q))
 		a.searchStripLimit = nil
@@ -5201,30 +5089,16 @@ func (a *app) mountSearchPage(w *windowSignals) {
 	a.ensureCatalogSignals(w)
 	tr := trFunc(w)
 	data := ui.NewSignalFunc(pagesSearchData{}, func(x, y pagesSearchData) bool { return x.rev == y.rev })
-	probeEpoch := ui.NewSignal[uint64](1)
-	settingsRev := ui.NewSignal[uint64](0)
-	syncNetSig := a.mountPageProbeNetSync(probeEpoch)
-	syncPlayback := a.mountPlaybackPreviewWake(ui.Current(), w, func() {
-		probeEpoch.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps := a.mountPageCardSignals(ui.Current(), w)
 	var rev uint64
 	apply := func() {
 		rev++
-		syncNetSig()
+		ps.syncNetSig()
 		data.Set(a.buildSearchPageData(rev))
-		syncPlayback()
+		ps.syncPlayback()
 	}
 	a.watchWindowUI(w, changeCatalog|changeNavigation, apply)
-	cards := ui.NewSignal[uint64](0)
-	a.watchWindowUI(w, changeCatalogCards, func() {
-		syncNetSig()
-		cards.Update(func(v uint64) uint64 { return v + 1 })
-		syncPlayback()
-	})
-	a.watchWindowUI(w, changeSettings, func() {
-		syncNetSig()
-		settingsRev.Update(func(v uint64) uint64 { return v + 1 })
-	})
+	ps.watchUpdates(a, w)
 
 	ui.Show(func() bool { return data.Get().query == "" }, func() {
 		a.mountSearchEmpty(w, tr, data)
@@ -5272,7 +5146,7 @@ func (a *app) mountSearchPage(w *windowSignals) {
 					}
 					return g.cfg.ID
 				}, func(g pagesSearchGroupData, r ui.ListRow) {
-					a.mountSearchGroup(w, tr, data, cards, probeEpoch, settingsRev, syncPlayback, g, r)
+					a.mountSearchGroup(w, tr, data, ps.cards, ps.probeEpoch, ps.settingsRev, ps.syncPlayback, g, r)
 				}).Style(s.Grow(1), s.Width(s.Fill), s.Padding(0, 20, 20, 20), s.Gap(18)).
 					RowLabel(func(g pagesSearchGroupData) string {
 						if g.cfg == nil {
@@ -5282,6 +5156,22 @@ func (a *app) mountSearchPage(w *windowSignals) {
 					})
 			})
 		})
+	})
+}
+
+// mountSearchSectionHeader renders the shared header bar used by the recent
+// search history section and each per-config search result group.
+func mountSearchSectionHeader(left func(), showAction func() bool, actionLabel func() string, onAction func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+		left()
+		ui.Spacer()
+		if showAction == nil {
+			action.Button(actionLabel, action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(onAction)
+		} else {
+			ui.Show(showAction, func() {
+				action.Button(actionLabel, action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(onAction)
+			})
+		}
 	})
 }
 
@@ -5299,7 +5189,7 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 		}))
 		ui.Show(func() bool { return len(data.Get().history) > 0 }, func() {
 			ui.Column().Style(s.Width(480), s.MaxWidth(480), s.Margin(14, 0, 0, 0), s.Gap(10)).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				mountSearchSectionHeader(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
 						ui.Icon(lucide.Clock()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 							return s.Of(s.FontSize(12), s.TextColor(tk.TextTertiary))
@@ -5308,14 +5198,16 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 							return s.Of(s.FontSize(12), s.FontWeight(500), s.TextColor(tk.TextSecondary))
 						}), s.SingleLine(true))
 					})
-					ui.Spacer()
-					action.Button(tr("清空历史"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(func() {
-						a.clearGlobalSearchHistory()
-						a.publishUI(changeCatalog)
-					})
+				}, nil, tr("清空历史"), func() {
+					a.clearGlobalSearchHistory()
+					a.publishUI(changeCatalog)
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8), s.Align(s.Center)).Children(func() {
 					ui.For(func() []string { return data.Get().history }, func(term string) string { return term }, func(term string) {
+						removeTerm := func() {
+							a.removeGlobalSearchHistory(term)
+							a.publishUI(changeCatalog)
+						}
 						chip := ui.Row().Style(
 							s.Align(s.Center), s.Gap(2), s.Padding(3, 6, 3, 10),
 							theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -5323,10 +5215,7 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 							}),
 						)
 						chip.ContextMenu(func(m *ui.Menu) {
-							m.Item(a.locText("移除此记录")).OnClick(func() {
-								a.removeGlobalSearchHistory(term)
-								a.publishUI(changeCatalog)
-							})
+							m.Item(a.locText("移除此记录")).OnClick(removeTerm)
 							m.Item(a.locText("清空历史")).OnClick(func() {
 								a.clearGlobalSearchHistory()
 								a.publishUI(changeCatalog)
@@ -5357,10 +5246,7 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 									return s.Of(s.FontSize(11), s.TextColor(tk.TextTertiary))
 								}))
 							})
-							del.OnClick(func() {
-								a.removeGlobalSearchHistory(term)
-								a.publishUI(changeCatalog)
-							})
+							del.OnClick(removeTerm)
 						})
 					})
 				})
@@ -5423,7 +5309,7 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 		a.publishUI(changeCatalog)
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+		mountSearchSectionHeader(func() {
 			ui.Icon(configTypeIcon(cfg.Type)).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.FontSize(14), s.TextColor(tk.TextSecondary))
 			}), s.NoShrink(true))
@@ -5433,13 +5319,7 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 			ui.Text(func() string { return fmt.Sprintf(tr("共 %d 个频道")(), len(hits)) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
 			}), s.SingleLine(true))
-			ui.Spacer()
-			ui.Show(func() bool { return remainingNow() > 0 }, func() {
-				action.Button(func() string { return fmt.Sprintf(tr("展开更多 (+%d)")(), remainingNow()) }, action.ButtonProps{
-					Variant: action.Text, Size: theme.Small,
-				}).OnClick(expand)
-			})
-		})
+		}, func() bool { return remainingNow() > 0 }, func() string { return fmt.Sprintf(tr("展开更多 (+%d)")(), remainingNow()) }, expand)
 		const pitch = 206
 		extra := a.pagesExtra()
 		strip := extra.searchStrips[cfg.ID]
@@ -5497,40 +5377,31 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 					// page's epoch and capture-completion watchers re-request
 					// every card the moment it is built, so a card whose
 					// capture was evicted is retried without reopening search.
-					a.mountChannelCardProbe(cfg, ch, probeKey.Get, probeEpoch, cards, settingsRev, syncPlayback)
+					a.mountChannelCardProbe(cfg, ch, probeKey.Get, probeEpoch, cards, settingsRev, syncPlayback, true)
+					play := func() {
+						a.recordGlobalSearchHistory(a.globalSearchQuery)
+						a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, idx)
+					}
 					card := ui.Column().Style(s.Width(196), s.Height(142), s.Gap(6), s.NoShrink(true))
 					card.ContextMenu(func(m *ui.Menu) {
 						a.buildChannelMenu(m, cfg.ID, ch, hits, idx, false)
 					})
 					card.Children(func() {
-						playBtn := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + ch.Name() }).Style(
-							s.Width(s.Fill), s.Grow(1), s.Padding(0), s.Radius(10), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
-							s.BorderWidth(1),
-							theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(
-									s.BorderColor(tk.BorderSecondary),
-									s.Hover(s.BorderColor(tk.Border)),
-									s.Pressed(s.BorderColor(tk.TextTertiary)),
-								)
-							}),
-						)
+						playBtn := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + ch.Name() }).Style(pagesThumbPlayBtnStyle(s.Grow(1)))
 						playBtn.Children(func() {
 							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 								a.mountChannelCardThumbnail(cfg, ch, probeKey.Get, cards, settingsRev)
 								badges := a.pagesCardBadgeState(cfg, ch, probeKey.Get, cards, settingsRev)
 								mountCardTopRightBadges(badges)
 								ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-									mountCardDarkPill("IPv6", 9.5, 600, 0.62, s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5))
+									mountCardDarkPill("IPv6", 9.5, 600, 0.62, false, s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5))
 								})
 								ui.Show(func() bool { return showGroup }, func() {
-									mountCardDarkPill(ch.Group(), 10, 500, 0.62, s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(92), s.Overflow(s.Clip), s.Padding(1, 6))
+									mountCardDarkPill(ch.Group(), 10, 500, 0.62, false, s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(92), s.Overflow(s.Clip), s.Padding(1, 6))
 								})
 							})
 						})
-						playBtn.OnClick(func() {
-							a.recordGlobalSearchHistory(a.globalSearchQuery)
-							a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, idx)
-						})
+						playBtn.OnClick(play)
 						titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
 							s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(24), s.Align(s.Center), s.Justify(s.Start),
 							s.Padding(0, 2), s.Gap(6), s.NoShrink(true), s.Cursor(s.CursorPointer),
@@ -5546,10 +5417,7 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 								return a.isChannelFavorited(cfg, ch)
 							}, func() { mountFavHeartIcon(11) })
 						})
-						titleBtn.OnClick(func() {
-							a.recordGlobalSearchHistory(a.globalSearchQuery)
-							a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, idx)
-						})
+						titleBtn.OnClick(play)
 					})
 				})
 				ui.Show(func() bool { return stripWindowNow().last < limitNow() }, func() {
@@ -5711,96 +5579,112 @@ func formatChannelLatency(delayMs int) string {
 	return strconv.Itoa(delayMs) + " ms"
 }
 
-// fastHTTPChannelURL extracts the hostname from a canonical lowercase http:// or https://
-// URL whose url.Parse(s).String() equals s verbatim, avoiding url.Parse + u.String()
-// allocations on the hot render path. Any other URL falls back to url.Parse.
-func fastHTTPChannelURL(s string) (host string, ok bool) {
-	var rest string
-	switch {
-	case strings.HasPrefix(s, "http://"):
-		rest = s[7:]
-	case strings.HasPrefix(s, "https://"):
-		rest = s[8:]
-	default:
-		return "", false
+// extractChannelIPv6BatchHost extracts the hostname or IP literal to pass to
+// netx.IPv6Detector.CachedHasIPv6Hosts without allocating on standard HTTP(S) URLs.
+// Non-HTTP literal IPv6 channels return "::1" so the batch classifier marks them IPv6
+// without scheduling DNS probes; non-probeable URLs return "".
+func extractChannelIPv6BatchHost(ch model.Channel) string {
+	trimmed := strings.TrimSpace(ch.URL())
+	if host, ok := netx.FastHTTPURLHost(trimmed); ok {
+		return host
 	}
-	authEnd := len(rest)
-	for i := 0; i < len(rest); i++ {
-		c := rest[i]
-		if c == '/' || c == '?' || c == '#' {
-			authEnd = i
-			break
-		}
+	if ch.IsIPv6() {
+		return "::1"
 	}
-	// Ensure tail contains only printable ASCII characters that url.URL.String()
-	// emits verbatim without percent-encoding or rejection.
-	for i := authEnd; i < len(rest); i++ {
-		c := rest[i]
-		if c <= ' ' || c >= 0x7f || c == '%' || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' {
-			return "", false
-		}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
 	}
-	auth := rest[:authEnd]
-	if auth == "" {
-		return "", false
-	}
-	colon := -1
-	for i := 0; i < len(auth); i++ {
-		c := auth[i]
-		if c <= ' ' || c >= 0x7f || c == '@' || c == '[' || c == ']' || c == '%' || c == '\\' || c == '"' || c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' {
-			return "", false
-		}
-		if c == ':' {
-			if colon >= 0 {
-				return "", false
-			}
-			colon = i
-		}
-	}
-	host = auth
-	if colon >= 0 {
-		host = auth[:colon]
-		for i := colon + 1; i < len(auth); i++ {
-			if auth[i] < '0' || auth[i] > '9' {
-				return "", false
-			}
-		}
-	}
-	if host == "" {
-		return "", false
-	}
-	return host, true
+	return u.Hostname()
 }
 
-func (a *app) channelIPv6(ch model.Channel, probe bool) (has, known bool, deadline time.Time) {
-	if ch.IsIPv6() {
-		return true, true, time.Time{}
+func isIPv6DomainHost(host string) bool {
+	if host == "" || strings.IndexByte(host, ':') >= 0 {
+		return false
 	}
+	_, err := netip.ParseAddr(host)
+	return err != nil
+}
+
+func normalizeIPv6ProbeHost(host string) string {
+	host = strings.TrimSuffix(host, ".")
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 'A' && host[i] <= 'Z' {
+			return strings.ToLower(host)
+		}
+	}
+	return host
+}
+
+func canonicalChannelHTTPURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		if _, ok := netx.FastHTTPURLHost(trimmed); ok {
+			return trimmed
+		}
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		return u.String()
+	}
+	return trimmed
+}
+
+func (a *app) checkChannelIPv6NonBatch(det pagesIPv6Checker, ch model.Channel) (has bool, deadline time.Time, unknownHost, unknownRawURL string) {
 	trimmed := strings.TrimSpace(ch.URL())
-	rawHost, fastOK := fastHTTPChannelURL(trimmed)
+	rawHost, fastOK := netx.FastHTTPURLHost(trimmed)
+	if fastOK && strings.IndexByte(rawHost, ':') >= 0 {
+		if addr, err := netip.ParseAddr(rawHost); err == nil && addr.Is6() && !addr.Is4In6() {
+			return true, time.Time{}, "", ""
+		}
+	}
 	rawURL := trimmed
 	if !fastOK {
+		if ch.IsIPv6() {
+			return true, time.Time{}, "", ""
+		}
 		u, err := url.Parse(trimmed)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return false, true, time.Time{}
+			return false, time.Time{}, "", ""
 		}
 		rawHost = u.Hostname()
 		rawURL = u.String()
+	} else if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			rawURL = u.String()
+		}
 	}
+	var known bool
+	has, known, deadline = det.CachedHasIPv6Until(rawURL)
+	if !known {
+		unknownHost = normalizeIPv6ProbeHost(rawHost)
+		unknownRawURL = rawURL
+	}
+	return has, deadline, unknownHost, unknownRawURL
+}
+
+func (a *app) tryStartIPv6Probe(extra *pagesExtraState, det pagesIPv6Checker, host, rawURL string) bool {
+	if !extra.beginIPv6Probe(host) {
+		return false
+	}
+	go func() {
+		det.HasIPv6(a.baseContext(), rawURL)
+		extra.finishIPv6Probe(host)
+		a.dispatchUIQuiet(func() uiChange { return a.pagesProbeCompletionBits() })
+	}()
+	return true
+}
+
+func (a *app) channelIPv6(ch model.Channel, probe bool) (has, known bool, deadline time.Time) {
 	det := a.ipv6Detector()
-	if has, known, deadline = det.CachedHasIPv6Until(rawURL); known || !probe || !a.hasDispatcher() {
-		return
+	var unknownHost, unknownRawURL string
+	has, deadline, unknownHost, unknownRawURL = a.checkChannelIPv6NonBatch(det, ch)
+	if unknownHost == "" {
+		return has, true, deadline
 	}
-	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
-	extra := a.pagesExtra()
-	if extra.beginIPv6Probe(host) {
-		go func() {
-			det.HasIPv6(a.baseContext(), rawURL)
-			extra.finishIPv6Probe(host)
-			a.dispatchUIQuiet(func() uiChange { return a.pagesProbeCompletionBits() })
-		}()
+	if probe && a.hasDispatcher() {
+		a.tryStartIPv6Probe(a.pagesExtra(), det, unknownHost, unknownRawURL)
 	}
-	return
+	return false, false, deadline
 }
 
 // ipv6Detector returns this app's AAAA detector, created on first use (APTV Ch. 6.7).
@@ -5824,44 +5708,39 @@ func (a *app) channelShowsIPv6Badge(ch model.Channel) bool {
 	return has
 }
 
-// resolveRecentChannel looks up the live channel entry in its owning config by
-// configID + entryID so refreshed subscription URLs and headers are used instead
-// of a stale recently_played snapshot. Falls back to the stored snapshot when the
-// config is missing, detached (e.g. edited to another portal/account), or no
-// longer contains that entry.
-func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
+// resolveRecentChannelCore resolves one recently played channel against its owning
+// config (or merge member) via caller-supplied config and entry lookup functions,
+// falling back to the stored snapshot when VOD/Stalker, missing, detached, or removed.
+func resolveRecentChannelCore(
+	rec model.RecentlyPlay,
+	lookupCfgFn func(id string) *model.Config,
+	findEntry func(cfg *model.Config, entryID string) model.Channel,
+) model.Channel {
 	ch := rec.Channel
 	// VOD movies and Series episodes never live in cfg.Channels, and their
-	// provider ids are independent from Live channel ids. Looking the snapshot up
-	// in the playlist would match an unrelated Live entry (e.g. Stalker itv.id=1
-	// vs video.id=1), so keep the recorded channel instead.
-	if len(ch) > 0 && (ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "") {
+	// provider ids are independent from Live channel ids.
+	if len(ch) == 0 || ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "" {
 		return ch
 	}
 	cfgID := strings.TrimSpace(rec.ConfigID)
-	if cfgID == "" || len(ch) == 0 {
+	if cfgID == "" {
 		return ch
 	}
-	cfg := a.findConfigByID(cfgID)
+	cfg := lookupCfgFn(cfgID)
 	if cfg == nil {
 		return ch
 	}
 	lookupCfg := cfg
 	memberID := ""
-	mergedEntry := model.Channel(nil)
 	if cfg.Type == model.ConfigTypeMerge {
 		// Merge-config members carry materialized Xtream/Stalker identity, which
-		// makes IsDetachedSourceSnapshot reject the merge config itself. Resolve the
-		// member that produced this route (KeyMergeSourceID) and hydrate the entry
-		// from the member's live playlist instead.
+		// makes IsDetachedSourceSnapshot reject the merge config itself. Resolve
+		// only a member still listed in cfg.MergeSourceIDs.
 		memberID = strings.TrimSpace(ch[model.KeyMergeSourceID])
-		// The stored provenance must still name a member of this merge: a stale
-		// (member removed by an edit) or imported (restored) KeyMergeSourceID must
-		// not resolve against an unrelated config and hand back its route.
 		if memberID == "" || !slices.Contains(cfg.MergeSourceIDs, memberID) {
 			return ch
 		}
-		member := a.findConfigByID(memberID)
+		member := lookupCfgFn(memberID)
 		if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
 			return ch
 		}
@@ -5874,56 +5753,46 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	if entryID == "" {
 		return ch
 	}
+	var mergedEntry model.Channel
 	if cfg.Type == model.ConfigTypeMerge {
-		if len(cfg.Channels) == 0 && cfg.ChannelCount > 0 {
-			a.ensureConfigChannelsLoaded(cfg.ID)
-		}
-		// The merge's own entry carries the materialized merge context and the
-		// alternate routes rebuilt by the last merge refresh; the member's raw
-		// playlist has neither.
-		for _, candidate := range cfg.Channels {
-			if candidate.EntryID() == entryID {
-				mergedEntry = candidate
-				break
-			}
-		}
+		mergedEntry = findEntry(cfg, entryID)
 	}
-	if len(lookupCfg.Channels) == 0 && lookupCfg.ChannelCount > 0 {
-		a.ensureConfigChannelsLoaded(lookupCfg.ID)
-	}
-	for _, candidate := range lookupCfg.Channels {
-		if candidate.EntryID() == entryID {
-			if lookupCfg != cfg {
-				// The member's raw entry has no merge-materialized headers or proxy
-				// policy yet. Snapshot it against the member config (the same pass
-				// BuildMergeResult applies) and restore the merge provenance so
-				// playback keeps the member's headers and the route stays attributed.
-				fresh := source.SnapshotChannelWithSource(candidate, lookupCfg)
-				if memberID != "" {
-					fresh[model.KeyMergeSourceID] = memberID
-				}
-				// The merge built alternate routes from the member snapshot; the
-				// member config itself does not carry them. When a matching live
-				// merged entry exists, its SubChannels list is authoritative even
-				// when empty (all alternates were removed). Only fall back to the
-				// stored snapshot's alternates when no live merged entry matched.
-				if mergedEntry != nil {
-					fresh.SetSubChannels(mergedEntry.SubChannels())
-				} else if subs := ch.SubChannels(); len(subs) > 0 {
-					fresh.SetSubChannels(subs)
-				}
-				return fresh
+	if candidate := findEntry(lookupCfg, entryID); candidate != nil {
+		if lookupCfg != cfg {
+			fresh := source.SnapshotChannelWithSource(candidate, lookupCfg)
+			if memberID != "" {
+				fresh[model.KeyMergeSourceID] = memberID
 			}
-			return candidate
+			if mergedEntry != nil {
+				fresh.SetSubChannels(mergedEntry.SubChannels())
+			} else if subs := ch.SubChannels(); len(subs) > 0 {
+				fresh.SetSubChannels(subs)
+			}
+			return fresh
 		}
+		return candidate
 	}
 	if mergedEntry != nil {
-		// The member no longer has the entry (or its channels could not be loaded)
-		// but the merge still serves this route; use the live merged materialization
-		// instead of the stale stored snapshot.
 		return mergedEntry
 	}
 	return ch
+}
+
+// resolveRecentChannel looks up the live channel entry in its owning config by
+// configID + entryID so refreshed subscription URLs and headers are used instead
+// of a stale recently_played snapshot.
+func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
+	return resolveRecentChannelCore(rec, a.findConfigByID, func(cfg *model.Config, entryID string) model.Channel {
+		if len(cfg.Channels) == 0 && cfg.ChannelCount > 0 {
+			a.ensureConfigChannelsLoaded(cfg.ID)
+		}
+		for _, candidate := range cfg.Channels {
+			if candidate.EntryID() == entryID {
+				return candidate
+			}
+		}
+		return nil
+	})
 }
 
 // resolveRecentChannelsWithSnapshots resolves every recently played entry against
@@ -5956,71 +5825,13 @@ func resolveRecentChannelsWithSnapshots(
 		indexByCfg[cfg.ID] = idx
 		return idx
 	}
+	lookupCfg := func(id string) *model.Config { return snapshots[id] }
+	findEntry := func(cfg *model.Config, entryID string) model.Channel { return indexFor(cfg)[entryID] }
 	recentChs := make([]model.Channel, len(recs))
 	recentCfgIDs := make([]string, len(recs))
 	for j, rec := range recs {
 		recentCfgIDs[j] = rec.ConfigID
-		ch := rec.Channel
-		cfgID := strings.TrimSpace(rec.ConfigID)
-		if cfgID == "" || len(ch) == 0 || ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "" {
-			recentChs[j] = ch
-			continue
-		}
-		cfg := snapshots[cfgID]
-		if cfg == nil {
-			recentChs[j] = ch
-			continue
-		}
-		lookupCfg := cfg
-		memberID := ""
-		var mergedEntry model.Channel
-		if cfg.Type == model.ConfigTypeMerge {
-			memberID = strings.TrimSpace(ch[model.KeyMergeSourceID])
-			if memberID == "" || !slices.Contains(cfg.MergeSourceIDs, memberID) {
-				recentChs[j] = ch
-				continue
-			}
-			member := snapshots[memberID]
-			if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
-				recentChs[j] = ch
-				continue
-			}
-			lookupCfg = member
-		}
-		if source.IsDetachedSourceSnapshot(lookupCfg, ch) {
-			recentChs[j] = ch
-			continue
-		}
-		entryID := ch.EntryID()
-		if entryID == "" {
-			recentChs[j] = ch
-			continue
-		}
-		if cfg.Type == model.ConfigTypeMerge {
-			mergedEntry = indexFor(cfg)[entryID]
-		}
-		if candidate := indexFor(lookupCfg)[entryID]; candidate != nil {
-			if lookupCfg != cfg {
-				fresh := source.SnapshotChannelWithSource(candidate, lookupCfg)
-				if memberID != "" {
-					fresh[model.KeyMergeSourceID] = memberID
-				}
-				if mergedEntry != nil {
-					fresh.SetSubChannels(mergedEntry.SubChannels())
-				} else if subs := ch.SubChannels(); len(subs) > 0 {
-					fresh.SetSubChannels(subs)
-				}
-				recentChs[j] = fresh
-				continue
-			}
-			recentChs[j] = candidate
-			continue
-		}
-		if mergedEntry != nil {
-			recentChs[j] = mergedEntry
-			continue
-		}
-		recentChs[j] = ch
+		recentChs[j] = resolveRecentChannelCore(rec, lookupCfg, findEntry)
 	}
 	return recentChs, recentCfgIDs
 }
@@ -6187,10 +5998,7 @@ func (a *app) openListedChannel(cfgID string, isFavList bool, ch model.Channel, 
 		a.openChannelInPlayerFromConfig(cfgID, ch, items, idx)
 		return
 	}
-	playlistCfgIDs := make([]string, len(items))
-	for i, item := range items {
-		playlistCfgIDs[i] = a.verifiedFavoriteLocalConfigID(item)
-	}
+	playlistCfgIDs := a.resolveFavoriteLocalConfigIDs(items)
 	activeCfgID := ""
 	if idx >= 0 && idx < len(playlistCfgIDs) {
 		activeCfgID = playlistCfgIDs[idx]

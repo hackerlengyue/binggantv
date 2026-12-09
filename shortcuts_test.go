@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1935,4 +1936,429 @@ func TestShortcutPersistenceFailureRollsBackRegistry(t *testing.T) {
 	if a.shortcutError == "" {
 		t.Fatal("expected shortcutError after failed resetAllShortcuts")
 	}
+}
+
+// ============================================================================
+// R7: Restored Property & BFS Tests for Menu Accelerators and Shortcut Reload
+// ============================================================================
+
+func TestPropCanonicalMenuAccelerator(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xacce1e4a, 0x70905))
+	platforms := []string{"darwin", "windows", "linux"}
+
+	cmdAliases := []string{"Cmd", "Command", "Super", "Meta", "Win", "cmd", "COMMAND"}
+	ctrlAliases := []string{"Ctrl", "Control", "ctrl", "CONTROL"}
+	cmdOrCtrlAliases := []string{"CmdOrCtrl", "CommandOrControl", "cmdorctrl", "COMMANDORCONTROL"}
+	altAliases := []string{"Alt", "Option", "AltGr", "alt", "OPTION"}
+	shiftAliases := []string{"Shift", "shift", "SHIFT"}
+	keyTokens := []string{
+		"A", "b", "X", "Y", "Z", "0", "9", "F1", "F12",
+		"Plus", "+", "Return", "Enter", "Esc", "Escape",
+		"Del", "Delete", "Ins", "Insert", "Spacebar", "Space", "Left", "Right",
+	}
+
+	// 1. 320 random modifier combinations: idempotence + modifier permutation invariance.
+	for trial := range 320 {
+		goos := platforms[rng.IntN(len(platforms))]
+		var mods []string
+		if rng.IntN(2) == 0 {
+			mods = append(mods, cmdAliases[rng.IntN(len(cmdAliases))])
+		}
+		if rng.IntN(2) == 0 {
+			mods = append(mods, ctrlAliases[rng.IntN(len(ctrlAliases))])
+		}
+		if rng.IntN(2) == 0 {
+			mods = append(mods, cmdOrCtrlAliases[rng.IntN(len(cmdOrCtrlAliases))])
+		}
+		if rng.IntN(2) == 0 {
+			mods = append(mods, altAliases[rng.IntN(len(altAliases))])
+		}
+		if rng.IntN(2) == 0 {
+			mods = append(mods, shiftAliases[rng.IntN(len(shiftAliases))])
+		}
+		key := keyTokens[rng.IntN(len(keyTokens))]
+
+		raw := strings.Join(append(append([]string(nil), mods...), key), "+")
+		if rng.IntN(3) == 0 {
+			raw = "  " + raw + "  "
+		}
+		canon := canonicalMenuAccelerator(raw, goos)
+		if canon == "" {
+			t.Fatalf("trial %d: canonicalMenuAccelerator(%q, %q) = \"\", want non-empty", trial, raw, goos)
+		}
+		if again := canonicalMenuAccelerator(canon, goos); again != canon {
+			t.Fatalf("trial %d: not idempotent on %q (%s): f=%q f(f)=%q", trial, raw, goos, canon, again)
+		}
+
+		perm := append([]string(nil), mods...)
+		rng.Shuffle(len(perm), func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+		rawPerm := strings.Join(append(perm, key), "+")
+		if gotPerm := canonicalMenuAccelerator(rawPerm, goos); gotPerm != canon {
+			t.Fatalf("trial %d: modifier permutation mismatch (%s): %q -> %q vs %q -> %q",
+				trial, goos, raw, canon, rawPerm, gotPerm)
+		}
+	}
+
+	// 2. Idempotence on malformed inputs (must return "" and stay "").
+	malformed := []string{"", "   ", "++", "Cmd+", "+A", "Bogus+A", "Cmd++A", "Cmd+ +A", "Foo+Bar+X"}
+	for _, raw := range malformed {
+		for _, goos := range platforms {
+			c1 := canonicalMenuAccelerator(raw, goos)
+			c2 := canonicalMenuAccelerator(c1, goos)
+			if c1 != "" || c2 != "" {
+				t.Fatalf("malformed %q (%s): got %q -> %q, want \"\"", raw, goos, c1, c2)
+			}
+		}
+	}
+
+	// 3. Platform semantics across darwin, windows, linux.
+	shortcutKeys := []ui.Key{
+		ui.KeyA, ui.KeyB, ui.KeyF, ui.KeyK, ui.KeyL, ui.KeyM, ui.KeyO,
+		ui.KeyP, ui.KeyR, ui.KeyS, ui.KeyT, ui.KeyW, ui.KeyX, ui.KeyY, ui.KeyZ,
+	}
+	extraMods := []ui.Modifiers{0, ui.Alt, ui.Shift, ui.Alt | ui.Shift}
+	for _, k := range shortcutKeys {
+		for _, em := range extraMods {
+			cmdBind := ShortcutBinding{Mods: ui.Cmd | em, Key: k}
+			ctrlBind := ShortcutBinding{Mods: ui.Ctrl | em, Key: k}
+			cmdAccel := cmdBind.MenuAccelerator()
+			ctrlAccel := ctrlBind.MenuAccelerator()
+
+			if ui.Cmd != ui.Ctrl {
+				darCmd := canonicalMenuAccelerator(cmdAccel, "darwin")
+				darCtrl := canonicalMenuAccelerator(ctrlAccel, "darwin")
+				if darCmd == "" || darCtrl == "" || darCmd == darCtrl {
+					t.Fatalf("darwin collision for %v: Cmd(%q)=%q Ctrl(%q)=%q", k, cmdAccel, darCmd, ctrlAccel, darCtrl)
+				}
+			}
+			for _, nonMac := range []string{"windows", "linux"} {
+				cCmd := canonicalMenuAccelerator(cmdAccel, nonMac)
+				cCtrl := canonicalMenuAccelerator(ctrlAccel, nonMac)
+				if cCmd == "" || cCmd != cCtrl {
+					t.Fatalf("%s mismatch for %v: Cmd(%q)=%q != Ctrl(%q)=%q", nonMac, k, cmdAccel, cCmd, ctrlAccel, cCtrl)
+				}
+			}
+		}
+	}
+	for _, k := range []string{"X", "Y", "L", "Plus", "Return", "Esc"} {
+		if canonicalMenuAccelerator("Cmd+"+k, "darwin") == canonicalMenuAccelerator("Ctrl+"+k, "darwin") {
+			t.Fatalf("darwin Cmd+%s == Ctrl+%s", k, k)
+		}
+		if canonicalMenuAccelerator("CmdOrCtrl+"+k, "darwin") != canonicalMenuAccelerator("Cmd+"+k, "darwin") {
+			t.Fatalf("darwin CmdOrCtrl+%s != Cmd+%s", k, k)
+		}
+		for _, nonMac := range []string{"windows", "linux"} {
+			if canonicalMenuAccelerator("CmdOrCtrl+"+k, nonMac) != canonicalMenuAccelerator("Ctrl+"+k, nonMac) {
+				t.Fatalf("%s CmdOrCtrl+%s != Ctrl+%s", nonMac, k, k)
+			}
+		}
+	}
+}
+
+func assertShortcutRegistryInvariants(t *testing.T, goos, ctx string, reg *shortcutRegistry) {
+	t.Helper()
+	// 1. Zero intra-scope physical chord collisions.
+	usedByScope := map[ShortcutScope]map[ShortcutBinding]string{
+		ScopeMain:   make(map[ShortcutBinding]string),
+		ScopePlayer: make(map[ShortcutBinding]string),
+	}
+	for _, act := range defaultShortcutCatalog {
+		b := reg.BindingFor(act.ID)
+		if b.IsEmpty() {
+			continue
+		}
+		if reserved, reason := IsReservedShortcut(act.Scope, b); reserved {
+			t.Fatalf("%s (%s): action %s holds reserved binding %q (%s)", ctx, goos, act.ID, b.String(), reason)
+		}
+		collapsed := collapseShortcutCtrlToCmdForOS(goos, b)
+		if other, dup := usedByScope[act.Scope][collapsed]; dup {
+			t.Fatalf("%s (%s): intra-scope collision in %s on %q between %s and %s",
+				ctx, goos, act.Scope, collapsed.String(), other, act.ID)
+		}
+		usedByScope[act.Scope][collapsed] = act.ID
+	}
+
+	// 2. HasOverrides() biconditional with OverridesMap() and MarshalOverrides().
+	ovMap := reg.OverridesMap()
+	raw, err := reg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("%s (%s): MarshalOverrides failed: %v", ctx, goos, err)
+	}
+	if reg.HasOverrides() != (len(ovMap) > 0) {
+		t.Fatalf("%s (%s): HasOverrides()=%t != (len(OverridesMap())=%d > 0)", ctx, goos, reg.HasOverrides(), len(ovMap))
+	}
+	if reg.HasOverrides() != (raw != "") {
+		t.Fatalf("%s (%s): HasOverrides()=%t != (MarshalOverrides()=%q != \"\")", ctx, goos, reg.HasOverrides(), raw)
+	}
+
+	// 3. Reload round-trip fidelity: explicitly unbound actions NEVER reserve
+	//    their defaults on reload, and every effective binding + HasOverrides() matches.
+	reloaded := newShortcutRegistry()
+	if err := reloaded.LoadOverridesJSON(raw); err != nil {
+		t.Fatalf("%s (%s): LoadOverridesJSON(%s) failed: %v", ctx, goos, raw, err)
+	}
+	if reloaded.HasOverrides() != reg.HasOverrides() {
+		t.Fatalf("%s (%s): reloaded.HasOverrides()=%t != %t (raw=%s)", ctx, goos, reloaded.HasOverrides(), reg.HasOverrides(), raw)
+	}
+	for _, act := range defaultShortcutCatalog {
+		want := reg.BindingFor(act.ID)
+		got := reloaded.BindingFor(act.ID)
+		if !shortcutBindingsEquivalentForOS(goos, got, want) {
+			t.Fatalf("%s (%s): reload drift on %s: got %q, want %q (raw=%s)", ctx, goos, act.ID, got.String(), want.String(), raw)
+		}
+		if want.IsEmpty() != got.IsEmpty() {
+			t.Fatalf("%s (%s): unbound action %s resurrected on reload as %q (raw=%s)", ctx, goos, act.ID, got.String(), raw)
+		}
+	}
+}
+
+func TestBFS_ShortcutsReplaceBindingAndUnbindReload(t *testing.T) {
+	origOS := shortcutRuntimeOS
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	// Part A: Bounded exhaustive BFS over a 3-action slice per scope on every OS profile.
+	// Proves every reachable combination of SetBinding / ReplaceBinding / Unbind("") /
+	// ResetAction / ResetAll survives MarshalOverrides -> LoadOverridesJSON cleanly.
+	for _, goos := range []string{"darwin", "windows", "linux"} {
+		t.Run("BFS_"+goos, func(t *testing.T) {
+			shortcutRuntimeOS = func() string { return goos }
+			type scopeSlice struct {
+				name    string
+				actions [3]string
+				chords  []ShortcutBinding
+			}
+			slicesCfg := []scopeSlice{
+				{
+					name:    "main",
+					actions: [3]string{"main.focus_search", "main.refresh", "main.add_config"},
+					chords: []ShortcutBinding{
+						{Mods: ui.Cmd, Key: ui.KeyF},
+						{Mods: ui.Cmd, Key: ui.KeyR},
+						{Mods: ui.Cmd, Key: ui.KeyN},
+						{Mods: ui.Ctrl, Key: ui.KeyF},
+						{Key: ui.KeyF9},
+						{}, // explicit unbind ""
+					},
+				},
+				{
+					name:    "player",
+					actions: [3]string{"player.toggle_mute", "player.toggle_hud", "player.toggle_fullscreen"},
+					chords: []ShortcutBinding{
+						{Key: ui.KeyM},
+						{Key: ui.KeyH},
+						{Key: ui.KeyF},
+						{Key: ui.KeyK},
+						{Mods: ui.Shift, Key: ui.KeyO},
+						{}, // explicit unbind ""
+					},
+				},
+			}
+			for _, sc := range slicesCfg {
+				type bfsKey [3]ShortcutBinding
+				encodeKey := func(r *shortcutRegistry) bfsKey {
+					var k bfsKey
+					for i, id := range sc.actions {
+						k[i] = collapseShortcutCtrlToCmdForOS(goos, r.BindingFor(id))
+					}
+					return k
+				}
+				start := newShortcutRegistry()
+				visited := map[bfsKey]bool{encodeKey(start): true}
+				queue := []*shortcutRegistry{start}
+				const maxStates = 180
+				transitions := 0
+
+				for head := 0; head < len(queue); head++ {
+					cur := queue[head]
+					assertShortcutRegistryInvariants(t, goos, fmt.Sprintf("BFS-%s-state-%d", sc.name, head), cur)
+
+					tryNext := func(op string, mutate func(r *shortcutRegistry) bool) {
+						transitions++
+						next := newShortcutRegistry()
+						next.restore(cur.snapshot())
+						if !mutate(next) {
+							return
+						}
+						assertShortcutRegistryInvariants(t, goos, op, next)
+						k := encodeKey(next)
+						if !visited[k] && len(queue) < maxStates {
+							visited[k] = true
+							queue = append(queue, next)
+						}
+					}
+
+					for _, id := range sc.actions {
+						id := id
+						for _, ch := range sc.chords {
+							ch := ch
+							tryNext("SetBinding:"+id+":"+ch.String(), func(r *shortcutRegistry) bool {
+								return r.SetBinding(id, ch) == nil
+							})
+							tryNext("ReplaceBinding:"+id+":"+ch.String(), func(r *shortcutRegistry) bool {
+								return r.ReplaceBinding(id, ch) == nil
+							})
+						}
+						tryNext("ResetAction:"+id, func(r *shortcutRegistry) bool {
+							return r.ResetAction(id)
+						})
+					}
+					tryNext("ResetAll", func(r *shortcutRegistry) bool {
+						return r.ResetAll()
+					})
+				}
+				t.Logf("BFS shortcuts (%s/%s): explored %d unique states, %d transitions", goos, sc.name, len(queue), transitions)
+			}
+		})
+	}
+
+	// Part B: Randomized 250-step stateful PBT across the FULL catalog on all 3 OS profiles.
+	for idx, goos := range []string{"darwin", "windows", "linux"} {
+		t.Run("RandomizedPBT_"+goos, func(t *testing.T) {
+			shortcutRuntimeOS = func() string { return goos }
+			rng := rand.New(rand.NewPCG(0x5407c07+uint64(idx), 0xbeefcafe))
+			reg := newShortcutRegistry()
+
+			chordPool := []ShortcutBinding{
+				{}, // unbind
+				{Mods: ui.Cmd, Key: ui.KeyF},
+				{Mods: ui.Cmd, Key: ui.KeyR},
+				{Mods: ui.Cmd, Key: ui.KeyL},
+				{Mods: ui.Cmd, Key: ui.KeyN},
+				{Mods: ui.Ctrl, Key: ui.KeyF},
+				{Mods: ui.Ctrl, Key: ui.KeyR},
+				{Mods: ui.Cmd | ui.Shift, Key: ui.KeyK},
+				{Mods: ui.Alt, Key: ui.KeyJ},
+				{Key: ui.KeyK},
+				{Key: ui.KeyJ},
+				{Key: ui.KeyM},
+				{Key: ui.KeyH},
+				{Key: ui.KeyF},
+				{Key: ui.KeyF8},
+				{Key: ui.KeyF9},
+				{Mods: ui.Shift, Key: ui.KeyO},
+				{Mods: ui.Cmd, Key: ui.KeyQ}, // reserved on main/player
+				{Key: ui.KeyEscape},         // reserved everywhere
+			}
+
+			for step := range 250 {
+				act := defaultShortcutCatalog[rng.IntN(len(defaultShortcutCatalog))]
+				switch rng.IntN(6) {
+				case 0, 1:
+					ch := chordPool[rng.IntN(len(chordPool))]
+					_ = reg.SetBinding(act.ID, ch)
+				case 2, 3:
+					ch := chordPool[rng.IntN(len(chordPool))]
+					_ = reg.ReplaceBinding(act.ID, ch)
+				case 4:
+					_ = reg.ResetAction(act.ID)
+				case 5:
+					if rng.IntN(4) == 0 {
+						_ = reg.ResetAll()
+					} else {
+						// Explicitly unbind A, then claim A's default with another action in the same scope!
+						_ = reg.SetBinding(act.ID, ShortcutBinding{})
+						for _, other := range defaultShortcutCatalog {
+							if other.Scope == act.Scope && other.ID != act.ID && !act.Default.IsEmpty() {
+								_ = reg.ReplaceBinding(other.ID, act.Default)
+								break
+							}
+						}
+					}
+				}
+				assertShortcutRegistryInvariants(t, goos, fmt.Sprintf("PBT-step-%d", step), reg)
+			}
+		})
+	}
+
+	// Part C: Typing keys must NEVER steal from focused inputs across main, player, split, and browser scopes.
+	t.Run("FocusedInputsNeverStolenAcrossAllScopes", func(t *testing.T) {
+		shortcutRuntimeOS = origOS
+
+		// 1. Main & Player scopes: bare K and Shift+O bound to actions must yield when input has focus.
+		a := newApp()
+		if err := a.shortcutReg().ReplaceBinding("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyK}); err != nil {
+			t.Fatalf("rebind main.toggle_sidebar to K: %v", err)
+		}
+		if err := a.shortcutReg().ReplaceBinding("player.toggle_mute", ShortcutBinding{Mods: ui.Shift, Key: ui.KeyO}); err != nil {
+			t.Fatalf("rebind player.toggle_mute to Shift+O: %v", err)
+		}
+		if got := shortcutSearchHotkey(ShortcutBinding{Key: ui.KeyK}, true); got != "" {
+			t.Fatalf("shortcutSearchHotkey(bare K, focusTakesText=true) = %q, want empty", got)
+		}
+		if got := shortcutSearchHotkey(ShortcutBinding{Mods: ui.Shift, Key: ui.KeyO}, true); got != "" {
+			t.Fatalf("shortcutSearchHotkey(Shift+O, focusTakesText=true) = %q, want empty", got)
+		}
+
+		mainFired, playerFired := 0, 0
+		typed := ui.NewSignal("")
+		tt := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+			a.bindMainShortcut(w, "main.toggle_sidebar", func() { mainFired++ })
+			a.bindPlayerShortcut(w, func() bool { return ui.Current().FocusTakesText() }, "player.toggle_mute", func() { playerFired++ })
+			in := ui.TextInput(typed).Label("ScopeInput")
+			in.AutoFocus()
+		}), 640, 240)
+		tt.Frame()
+		tt.Key(0, ui.KeyK)
+		tt.Type("k")
+		tt.Key(ui.Shift, ui.KeyO)
+		tt.Type("O")
+		tt.Frame()
+		if mainFired != 0 || playerFired != 0 {
+			t.Fatalf("focused input stolen: mainFired=%d playerFired=%d, want 0/0", mainFired, playerFired)
+		}
+		if got := typed.Peek(); !strings.Contains(got, "k") || !strings.Contains(got, "O") {
+			t.Fatalf("focused input text = %q, want typed k and O", got)
+		}
+
+		// 2. Browser scope: bare K remapped on main.open_quick_play must not hijack focused Address bar.
+		ba, bst, btab := wave20LaneBBrowser(t)
+		bst.mu.Lock()
+		bst.hostWin = &mygo.Window{}
+		btab.url = "https://example.com"
+		btab.addressInput = "https://example.com"
+		bst.addressFocus = btab.id
+		bst.mu.Unlock()
+		origSurface := browserSurfaceFocus
+		browserSurfaceFocus = func(*mygo.Window) {}
+		t.Cleanup(func() { browserSurfaceFocus = origSurface })
+		if err := ba.shortcutReg().ReplaceBinding("main.open_quick_play", ShortcutBinding{Key: ui.KeyK}); err != nil {
+			t.Fatalf("browser rebind main.open_quick_play: %v", err)
+		}
+		bView := newUITester(t, ba.browserWindowView, 1080, 720)
+		bView.Frame()
+		bView.Key(0, ui.KeyK)
+		bView.Type("k")
+		bView.Frame()
+		if !bView.Focused("Address bar") {
+			t.Fatal("browser Address bar lost focus when pressing bare K")
+		}
+
+		// 3. Split scope: open picker search input must receive typing keys without triggering slot actions.
+		sa := newApp()
+		sa.settings.language = "en"
+		cfg := &model.Config{
+			ID:    "split-scope-cfg",
+			Title: "Split Scope",
+			Channels: []model.Channel{
+				{model.KeyName: "Alpha", model.KeyURL: "https://example.test/a.m3u8"},
+				{model.KeyName: "Bravo", model.KeyURL: "https://example.test/b.m3u8"},
+			},
+		}
+		sa.setConfigs([]*model.Config{cfg})
+		sst := sa.splitState()
+		sst.pickerSlot = 0
+		sst.activeSlot = 0
+		sView := newUITester(t, sa.splitWindowView, 1100, 720)
+		sView.Frame()
+		sView.Key(0, ui.Key2)
+		sView.Key(0, ui.KeyM)
+		sView.Type("2m")
+		sView.Frame()
+		if sst.activeSlot != 0 {
+			t.Fatalf("split typing in picker search changed activeSlot to %d, want 0", sst.activeSlot)
+		}
+		if sst.globalMuted {
+			t.Fatal("split typing 'm' in picker search toggled globalMuted")
+		}
+	})
 }

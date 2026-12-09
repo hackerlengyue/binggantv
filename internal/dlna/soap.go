@@ -1302,65 +1302,43 @@ func renderingControlServiceOrDefault(serviceType string) string {
 	return renderingControlType
 }
 
+// AVTransport:1/2 default-service shorthands and versioned WithService actions.
+// An empty or unrecognized serviceType falls back to AVTransport:1 / RenderingControl:1.
 func (c *Client) SetAVTransportURI(ctx context.Context, controlURL, streamURL, title string) error {
 	return c.SetAVTransportURIWithService(ctx, controlURL, avTransportType, streamURL, title)
 }
-
-// SetAVTransportURIWithService targets a device advertising a specific
-// AVTransport service version. An empty or unknown service type falls back to
-// AVTransport:1.
 func (c *Client) SetAVTransportURIWithService(ctx context.Context, controlURL, serviceType, streamURL, title string) error {
 	return c.transportService(ctx, controlURL, serviceType, "SetAVTransportURI",
 		soapArgument("CurrentURI", streamURL)+soapArgument("CurrentURIMetaData", BuildDIDLLite(title, streamURL)))
 }
-
 func (c *Client) SetNextAVTransportURI(ctx context.Context, controlURL, streamURL, title string) error {
 	return c.SetNextAVTransportURIWithService(ctx, controlURL, avTransportType, streamURL, title)
 }
-
-// SetNextAVTransportURIWithService targets a device advertising a specific
-// AVTransport service version.
 func (c *Client) SetNextAVTransportURIWithService(ctx context.Context, controlURL, serviceType, streamURL, title string) error {
 	return c.transportService(ctx, controlURL, serviceType, "SetNextAVTransportURI",
 		soapArgument("NextURI", streamURL)+soapArgument("NextURIMetaData", BuildDIDLLite(title, streamURL)))
 }
-
 func (c *Client) Play(ctx context.Context, controlURL string) error {
 	return c.PlayWithService(ctx, controlURL, avTransportType)
 }
-
-// PlayWithService targets a device advertising a specific AVTransport service
-// version.
 func (c *Client) PlayWithService(ctx context.Context, controlURL, serviceType string) error {
 	return c.transportService(ctx, controlURL, serviceType, "Play", "<Speed>1</Speed>")
 }
-
 func (c *Client) Pause(ctx context.Context, controlURL string) error {
 	return c.PauseWithService(ctx, controlURL, avTransportType)
 }
-
-// PauseWithService targets a device advertising a specific AVTransport service
-// version.
 func (c *Client) PauseWithService(ctx context.Context, controlURL, serviceType string) error {
 	return c.transportService(ctx, controlURL, serviceType, "Pause", "")
 }
-
 func (c *Client) Stop(ctx context.Context, controlURL string) error {
 	return c.StopWithService(ctx, controlURL, avTransportType)
 }
-
-// StopWithService targets a device advertising a specific AVTransport service
-// version.
 func (c *Client) StopWithService(ctx context.Context, controlURL, serviceType string) error {
 	return c.transportService(ctx, controlURL, serviceType, "Stop", "")
 }
-
 func (c *Client) Seek(ctx context.Context, controlURL string, target time.Duration) error {
 	return c.SeekWithService(ctx, controlURL, avTransportType, target)
 }
-
-// SeekWithService targets a device advertising a specific AVTransport service
-// version.
 func (c *Client) SeekWithService(ctx context.Context, controlURL, serviceType string, target time.Duration) error {
 	return c.seekWithServiceUnit(ctx, controlURL, serviceType, seekUnitRelTime, target)
 }
@@ -1375,9 +1353,6 @@ func (c *Client) seekWithServiceUnit(ctx context.Context, controlURL, serviceTyp
 func (c *Client) GetPositionInfo(ctx context.Context, controlURL string) (PositionInfo, error) {
 	return c.GetPositionInfoWithService(ctx, controlURL, avTransportType)
 }
-
-// GetPositionInfoWithService targets a device advertising a specific
-// AVTransport service version.
 func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, serviceType string) (PositionInfo, error) {
 	info, err := c.getPositionTrackInfoWithService(ctx, controlURL, serviceType)
 	if err != nil {
@@ -1387,12 +1362,9 @@ func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, ser
 }
 
 func (c *Client) getPositionTrackInfoWithService(ctx context.Context, controlURL, serviceType string) (positionTrackInfo, error) {
-	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
+	message, err := c.queryTransportInfo(ctx, controlURL, serviceType, "GetPositionInfo", "position")
 	if err != nil {
 		return positionTrackInfo{}, err
-	}
-	if message.Inner == "" {
-		return positionTrackInfo{}, fmt.Errorf("GetPositionInfo response has no position information")
 	}
 	duration, err := parseOptionalUPnPTime(message.childText("TrackDuration"))
 	if err != nil {
@@ -1413,16 +1385,10 @@ func (c *Client) getPositionTrackInfoWithService(ctx context.Context, controlURL
 func (c *Client) GetMediaInfo(ctx context.Context, controlURL string) (MediaInfo, error) {
 	return c.GetMediaInfoWithService(ctx, controlURL, avTransportType)
 }
-
-// GetMediaInfoWithService targets a device advertising a specific AVTransport
-// service version and returns its current URI, next URI, and media duration.
 func (c *Client) GetMediaInfoWithService(ctx context.Context, controlURL, serviceType string) (MediaInfo, error) {
-	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetMediaInfo", instanceZero)
+	message, err := c.queryTransportInfo(ctx, controlURL, serviceType, "GetMediaInfo", "media")
 	if err != nil {
 		return MediaInfo{}, err
-	}
-	if message.Inner == "" {
-		return MediaInfo{}, fmt.Errorf("GetMediaInfo response has no media information")
 	}
 	duration, err := parseOptionalUPnPTime(message.childText("MediaDuration"))
 	if err != nil {
@@ -1445,21 +1411,12 @@ type TransportInfo struct {
 	CurrentSpeed           string
 }
 
-// GetTransportInfo asks the renderer for its current transport state, which
-// reveals casts the device stopped on its own (STOPPED or NO_MEDIA_PRESENT).
-func (c *Client) GetTransportInfo(ctx context.Context, controlURL string) (TransportInfo, error) {
-	return c.GetTransportInfoWithService(ctx, controlURL, avTransportType)
-}
-
-// GetTransportInfoWithService targets a device advertising a specific
-// AVTransport service version.
+// GetTransportInfoWithService asks a device advertising a specific AVTransport
+// service version for its current transport state (STOPPED / NO_MEDIA_PRESENT).
 func (c *Client) GetTransportInfoWithService(ctx context.Context, controlURL, serviceType string) (TransportInfo, error) {
-	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetTransportInfo", instanceZero)
+	message, err := c.queryTransportInfo(ctx, controlURL, serviceType, "GetTransportInfo", "transport")
 	if err != nil {
 		return TransportInfo{}, err
-	}
-	if message.Inner == "" {
-		return TransportInfo{}, fmt.Errorf("GetTransportInfo response has no transport information")
 	}
 	return TransportInfo{
 		CurrentTransportState:  strings.TrimSpace(message.childText("CurrentTransportState")),
@@ -1468,35 +1425,35 @@ func (c *Client) GetTransportInfoWithService(ctx context.Context, controlURL, se
 	}, nil
 }
 
+func (c *Client) queryTransportInfo(ctx context.Context, controlURL, serviceType, action, kind string) (soapElement, error) {
+	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), action, instanceZero)
+	if err != nil {
+		return soapElement{}, err
+	}
+	if message.Inner == "" {
+		return soapElement{}, fmt.Errorf("%s response has no %s information", action, kind)
+	}
+	return message, nil
+}
+
 func (c *Client) SetVolume(ctx context.Context, renderingURL string, volume0to100 int) error {
 	return c.SetVolumeWithService(ctx, renderingURL, renderingControlType, volume0to100)
 }
-
-// SetVolumeWithService targets a device advertising a specific
-// RenderingControl service version.
 func (c *Client) SetVolumeWithService(ctx context.Context, renderingURL, serviceType string, volume0to100 int) error {
 	if volume0to100 < 0 || volume0to100 > 100 {
 		return fmt.Errorf("volume must be between 0 and 100")
 	}
 	return c.renderService(ctx, renderingURL, serviceType, "SetVolume", soapArgument("DesiredVolume", strconv.Itoa(volume0to100)))
 }
-
 func (c *Client) SetMute(ctx context.Context, renderingURL string, muted bool) error {
 	return c.SetMuteWithService(ctx, renderingURL, renderingControlType, muted)
 }
-
-// SetMuteWithService targets a device advertising a specific RenderingControl
-// service version.
 func (c *Client) SetMuteWithService(ctx context.Context, renderingURL, serviceType string, muted bool) error {
 	value := "0"
 	if muted {
 		value = "1"
 	}
 	return c.renderService(ctx, renderingURL, serviceType, "SetMute", soapArgument("DesiredMute", value))
-}
-
-func (c *Client) transport(ctx context.Context, endpoint, action, argumentXML string) error {
-	return c.transportService(ctx, endpoint, avTransportType, action, argumentXML)
 }
 
 // childText returns the direct character data of the first direct child element

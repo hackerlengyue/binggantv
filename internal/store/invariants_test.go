@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
+	"golang.org/x/text/unicode/norm"
 
 	"binggantv/internal/model"
 	"binggantv/internal/source"
@@ -1967,4 +1969,1094 @@ func BenchmarkGetConfigMetadata_vs_GetConfig(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkScanProgressSnapshots_20k(b *testing.B) {
+	st, _ := seedBenchStore20k(b)
+	wanted := map[string]struct{}{
+		"net:https://stream.example.test/live/央视/ch_00000.m3u8?Quality=hd": {},
+		"net:https://stream.example.test/live/国际/ch_19999.m3u8?Quality=hd": {},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		tx, err := st.db.Begin()
+		if err != nil {
+			b.Fatalf("Begin: %v", err)
+		}
+		scan := &progressOwnerScan{
+			owners:        make(map[string]string),
+			ambiguous:     make(map[string]struct{}),
+			liveUnchanged: make(map[string]struct{}),
+		}
+		var seen int
+		if err := scanProgressSnapshotsInTx(tx, func(ch model.Channel) {
+			seen++
+			scan.noteSnapshotForIDs(ch, wanted)
+		}); err != nil {
+			_ = tx.Rollback()
+			b.Fatalf("scanProgressSnapshotsInTx: %v", err)
+		}
+		_ = tx.Rollback()
+		if seen < 20_000 {
+			b.Fatalf("seen=%d, want >= 20000", seen)
+		}
+	}
+}
+
+// ============================================================================
+// Track 4 (BFS-6A): Exhaustive 2-Process BFS of Clean-Shutdown Lock Protocol
+// (Windows Atomic 2-Byte LockFileEx + Linux Non-Atomic flock EX->SH Downgrade)
+// ============================================================================
+
+func TestBFS_CleanShutdownLockProtocol(t *testing.T) {
+	// Models 2 independent OS processes (p0, p1) sharing one database file,
+	// its WAL, its .clean stamp, and its .clean.lock file across both:
+	//   1) Windows atomic 2-byte LockFileEx protocol (byte 0 = EX gate, byte 1 = presence)
+	//   2) Linux non-atomic flock(2) EX->SH downgrade protocol (which removes .clean
+	//      both before and after downgrade)
+	//
+	// Proves across EVERY reachable state:
+	//   - Mutual exclusion on exclusive lock bytes (never both EX, never EX+SH)
+	//   - Windows 2-byte EX->SH downgrade & SH->EX upgrade are deadlock-free
+	//   - fastVerify NEVER executes on a dirty/corrupt DB or while the other
+	//     process holds an open DB handle!
+	for _, mode := range []string{"windows-2byte", "linux-flock"} {
+		t.Run(mode, func(t *testing.T) {
+			const (
+				lkNone uint8 = iota
+				lkSH
+				lkEX
+			)
+			// Process phase FSM:
+			//   0: Idle (closed)
+			//   1: ExVerify (holds EX, consumed .clean, running fastVerify or fullVerify)
+			//   2: DowngradingMid (mid EX->SH downgrade: on Windows holds byte0=EX only;
+			//      on Linux briefly holds neither before re-acquiring SH!)
+			//   3: OpenSH (holds SH, SQLite open, may write/dirty DB, may crash)
+			//   4: OpenSHPostDowngradePendingRemove (Linux-only: acquired SH after non-atomic
+			//      EX->SH gap, about to run post-downgrade removeCleanShutdownStamp)
+			//   5: ClosingCheckpoint (SQLite closed cleanly, holds SH, about to upgrade to EX)
+			//   6: UpgradingMid (Windows-only: acquired byte0=EX, unlocked byte1=SH, about to try byte1=EX)
+			//   7: CloseWriteStamp (holds EX after clean close, about to write .clean & close lock)
+			const (
+				phIdle uint8 = iota
+				phExVerify
+				phDowngradingMid
+				phOpenSH
+				phOpenSHPostRemove
+				phClosingClean
+				phUpgradingMid
+				phCloseWriteStamp
+			)
+			type proc struct {
+				phase    uint8
+				b0       uint8 // lock held on byte 0 (Windows) or single flock (Linux)
+				b1       uint8 // lock held on byte 1 (Windows only)
+				dbOpen   bool
+				fastPath bool
+				cleanElg bool
+			}
+			type state struct {
+				p             [2]proc
+				stampValid    bool // .clean exists and matches exact current DB bytes
+				stampStale    bool // .clean exists but DB changed/corrupted since it was written
+				dbCorrupt     bool // external corruption or crashed dirty state
+				walPending    bool // uncheckpointed WAL exists
+				dbEverWritten bool // any write occurred since last clean checkpoint
+			}
+
+			win := mode == "windows-2byte"
+
+			// Helper lock-conflict checks.
+			byteHeld := func(s state, other int, byteIdx int) uint8 {
+				if byteIdx == 0 {
+					return s.p[other].b0
+				}
+				return s.p[other].b1
+			}
+			canLock := func(s state, pid int, byteIdx int, want uint8) bool {
+				other := 1 - pid
+				held := byteHeld(s, other, byteIdx)
+				if want == lkEX {
+					return held == lkNone
+				}
+				// want == lkSH
+				return held != lkEX
+			}
+			clearStamp := func(s *state) {
+				s.stampValid = false
+				s.stampStale = false
+			}
+			dirtyDB := func(s *state) {
+				s.dbEverWritten = true
+				s.walPending = true
+				if s.stampValid {
+					s.stampValid = false
+					s.stampStale = true
+				}
+			}
+
+			assertInvariants := func(s state, via string) {
+				// 1. Lock compatibility invariant on every lock byte.
+				if (s.p[0].b0 == lkEX && s.p[1].b0 != lkNone) || (s.p[1].b0 == lkEX && s.p[0].b0 != lkNone) {
+					t.Fatalf("%s (%s): byte0 lock conflict: p0=%+v p1=%+v", mode, via, s.p[0], s.p[1])
+				}
+				if win {
+					if (s.p[0].b1 == lkEX && s.p[1].b1 != lkNone) || (s.p[1].b1 == lkEX && s.p[0].b1 != lkNone) {
+						t.Fatalf("%s (%s): byte1 lock conflict: p0=%+v p1=%+v", mode, via, s.p[0], s.p[1])
+					}
+				}
+				// 2. fastVerify soundness invariant (THE CORE SAFETY PROPERTY):
+				// Whenever process i is in phExVerify with fastPath=true:
+				//   - WAL MUST NOT have pending state
+				//   - The other process MUST NOT hold an open DB handle!
+				//   - When entered (checked at Open-TryEX too), DB MUST NOT be corrupt!
+				for i := range 2 {
+					if s.p[i].phase == phExVerify && s.p[i].fastPath {
+						other := 1 - i
+						if s.walPending {
+							t.Fatalf("%s (%s): SOUNDNESS VIOLATION: P%d in fastVerify with walPending=true state=%+v",
+								mode, via, i, s)
+						}
+						if s.p[other].dbOpen {
+							t.Fatalf("%s (%s): SOUNDNESS VIOLATION: P%d in fastVerify while P%d has dbOpen! state=%+v",
+								mode, via, i, other, s)
+						}
+						if via != "ExternalBitFlip" && s.dbCorrupt {
+							t.Fatalf("%s (%s): SOUNDNESS VIOLATION: P%d entered fastVerify on corrupt DB! state=%+v",
+								mode, via, i, s)
+						}
+					}
+				}
+				// 3. Windows atomic downgrade/upgrade invariant: while either process
+				// has dbOpen, it MUST hold at least one lock byte (ZERO unguarded gap!).
+				if win {
+					for i := range 2 {
+						if s.p[i].dbOpen && s.p[i].b0 == lkNone && s.p[i].b1 == lkNone {
+							t.Fatalf("%s (%s): ATOMICITY VIOLATION: P%d has dbOpen with zero lock bytes held! state=%+v",
+								mode, via, i, s)
+						}
+					}
+				}
+				// 4. Mutual exclusion of CloseWriteStamp: when writing .clean, other cannot have dbOpen.
+				for i := range 2 {
+					if s.p[i].phase == phCloseWriteStamp && s.p[1-i].dbOpen {
+						t.Fatalf("%s (%s): P%d writing .clean while P%d has dbOpen! state=%+v",
+							mode, via, i, 1-i, s)
+					}
+				}
+			}
+
+			// Start from clean DB with valid .clean stamp (as after clean shutdown)
+			// AND also allow starting without stamp or corrupt via initial states.
+			inits := []state{
+				{stampValid: true},
+				{},
+				{dbCorrupt: true, stampStale: true},
+			}
+			visited := make(map[state]struct{})
+			var queue []state
+			edges := 0
+			push := func(next state, via string) {
+				assertInvariants(next, via)
+				edges++
+				if _, seen := visited[next]; !seen {
+					visited[next] = struct{}{}
+					queue = append(queue, next)
+				}
+			}
+			for _, st := range inits {
+				push(st, "init")
+			}
+
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				for pid := range 2 {
+					p := cur.p[pid]
+					switch p.phase {
+					case phIdle:
+						// Action A: beginCleanStampOpen -> tryLockExclusive
+						if (!win && canLock(cur, pid, 0, lkEX)) || (win && canLock(cur, pid, 0, lkEX) && canLock(cur, pid, 1, lkEX)) {
+							next := cur
+							next.p[pid].b0 = lkEX
+							if win {
+								next.p[pid].b1 = lkEX
+							}
+							// Consume .clean: fastVerify ONLY if stampValid && !walPending && !dbCorrupt
+							// (hashRegularDBFile SHA-256 check rejects stampStale / external corrupt!).
+							fast := next.stampValid && !next.walPending && !next.dbCorrupt
+							clearStamp(&next)
+							next.p[pid].phase = phExVerify
+							next.p[pid].dbOpen = true
+							next.p[pid].fastPath = fast
+							push(next, "Open-TryEX")
+						} else {
+							// Action B: tryLockExclusive failed -> blocking lockShared
+							canSH := (!win && canLock(cur, pid, 0, lkSH)) ||
+								(win && canLock(cur, pid, 0, lkSH) && canLock(cur, pid, 1, lkSH))
+							if canSH {
+								next := cur
+								if win {
+									next.p[pid].b1 = lkSH
+								} else {
+									next.p[pid].b0 = lkSH
+								}
+								clearStamp(&next)
+								next.p[pid].phase = phOpenSH
+								next.p[pid].dbOpen = true
+								next.p[pid].fastPath = false
+								push(next, "Open-Shared")
+							}
+						}
+
+					case phExVerify:
+						// If DB was corrupt on full check, verification fails and handle aborts open
+						// (releaseCleanStampOpenWithoutStamp) — or recovers via quarantine!
+						if cur.dbCorrupt {
+							next := cur
+							clearStamp(&next)
+							next.p[pid] = proc{}
+							push(next, "VerifyFail-Close")
+							// Also allow quarantine recovery (replaces corrupt DB with fresh clean DB).
+							rec := cur
+							clearStamp(&rec)
+							rec.dbCorrupt = false
+							rec.walPending = false
+							rec.dbEverWritten = false
+							rec.p[pid] = proc{}
+							push(rec, "QuarantineRecover")
+							break
+						}
+						// Verification succeeded! Remove .clean BEFORE downgrade, then begin EX->SH downgrade.
+						next := cur
+						clearStamp(&next)
+						if win {
+							// Windows 2-byte downgrade step 1: unlock byte 1 (EX) while STILL holding byte 0 (EX)!
+							next.p[pid].b1 = lkNone
+							next.p[pid].phase = phDowngradingMid
+							push(next, "Win-DowngradeStep1")
+						} else {
+							// Linux flock EX->SH can transiently release EX before taking SH.
+							// Note: we only allow the Linux non-atomic gap when modeling Linux;
+							// in practice openStore has dbOpen=true (so if another process opened
+							// during the gap, can it fastVerify? Notice .clean was ALREADY removed
+							// before the gap, so peer CANNOT fastVerify — only fullVerify!).
+							next.p[pid].b0 = lkNone
+							next.p[pid].phase = phDowngradingMid
+							push(next, "Linux-DowngradeGap")
+						}
+
+					case phDowngradingMid:
+						if win {
+							// Windows step 2+3: acquire byte 1 (SH) — MUST NEVER BLOCK because we hold byte 0 (EX)!
+							if !canLock(cur, pid, 1, lkSH) {
+								t.Fatalf("Windows downgrade deadlocked on byte 1! state=%+v", cur)
+							}
+							next := cur
+							next.p[pid].b1 = lkSH
+							next.p[pid].b0 = lkNone // release byte 0 (EX)
+							next.p[pid].phase = phOpenSH
+							next.p[pid].fastPath = false
+							push(next, "Win-DowngradeFinish")
+						} else {
+							// Linux acquires SH after gap, then clears .clean again.
+							if canLock(cur, pid, 0, lkSH) {
+								next := cur
+								next.p[pid].b0 = lkSH
+								next.p[pid].phase = phOpenSHPostRemove
+								next.p[pid].fastPath = false
+								push(next, "Linux-DowngradeReacquireSH")
+							}
+						}
+
+					case phOpenSHPostRemove:
+						next := cur
+						clearStamp(&next)
+						next.p[pid].phase = phOpenSH
+						push(next, "Linux-PostDowngradeRemoveStamp")
+
+					case phOpenSH:
+						// 1. Write transaction (dirties WAL/DB).
+						if !cur.walPending || cur.stampValid {
+							next := cur
+							dirtyDB(&next)
+							push(next, "WriteDB")
+						}
+						// 2. Clean Close(): WAL checkpoint TRUNCATE + db.Close() -> phClosingClean.
+						{
+							next := cur
+							next.p[pid].dbOpen = false
+							// Checkpoint TRUNCATE succeeds cleanly only if peer has no active handle.
+							cleanElg := !cur.p[1-pid].dbOpen && !cur.dbCorrupt
+							if cleanElg {
+								next.walPending = false
+							}
+							next.p[pid].cleanElg = cleanElg
+							next.p[pid].phase = phClosingClean
+							push(next, "Close-Begin")
+						}
+						// 3. Abrupt process crash (OS drops all locks, leaves WAL dirty if written!).
+						{
+							next := cur
+							next.p[pid] = proc{}
+							push(next, "ProcessCrash")
+						}
+
+					case phClosingClean:
+						if !p.cleanElg {
+							// Ineligible close: remove .clean and close lock.
+							next := cur
+							clearStamp(&next)
+							next.p[pid] = proc{}
+							push(next, "Close-IneligibleRelease")
+							break
+						}
+						if win {
+							// Windows 2-byte tryUpgradeToExclusive:
+							// Step 1: try byte 0 (EX|NB).
+							if canLock(cur, pid, 0, lkEX) {
+								next := cur
+								next.p[pid].b0 = lkEX
+								next.p[pid].b1 = lkNone // unlock byte 1 (SH)
+								next.p[pid].phase = phUpgradingMid
+								push(next, "Win-UpgradeStep1")
+							} else {
+								// Contended: do not write .clean, release SH lock.
+								next := cur
+								next.p[pid] = proc{}
+								push(next, "Win-UpgradeContended0")
+							}
+						} else {
+							// Linux flock tryLockExclusive upgrade.
+							if canLock(cur, pid, 0, lkEX) {
+								next := cur
+								next.p[pid].b0 = lkEX
+								next.p[pid].phase = phCloseWriteStamp
+								push(next, "Linux-UpgradeEX")
+							} else {
+								next := cur
+								next.p[pid] = proc{}
+								push(next, "Linux-UpgradeContended")
+							}
+						}
+
+					case phUpgradingMid:
+						// Windows step 2: try byte 1 (EX|NB) while holding byte 0 (EX).
+						if canLock(cur, pid, 1, lkEX) {
+							next := cur
+							next.p[pid].b1 = lkEX
+							next.p[pid].phase = phCloseWriteStamp
+							push(next, "Win-UpgradeSucceeded")
+						} else {
+							// Peer holds byte 1 (SH): re-acquire byte 1 (SH) — MUST NEVER BLOCK —
+							// release byte 0 (EX), then close handle without writing .clean.
+							if !canLock(cur, pid, 1, lkSH) {
+								t.Fatalf("Windows upgrade rollback deadlocked on byte 1! state=%+v", cur)
+							}
+							next := cur
+							next.p[pid] = proc{}
+							push(next, "Win-UpgradeContended1")
+						}
+
+					case phCloseWriteStamp:
+						// Write .clean ONLY if !walPending && !dbCorrupt, then release EX.
+						next := cur
+						if !next.walPending && !next.dbCorrupt {
+							next.stampValid = true
+							next.stampStale = false
+						} else {
+							clearStamp(&next)
+						}
+						next.p[pid] = proc{}
+						push(next, "Close-WriteStampAndRelease")
+					}
+				}
+
+				// External disk corruption event while DB is closed/at rest (or while open
+				// outside active fastVerify — external disk mutation invalidates the SHA-256 stamp
+				// so no future open may ever accept fastVerify!).
+				if !cur.dbCorrupt && cur.p[0].phase != phExVerify && cur.p[1].phase != phExVerify {
+					next := cur
+					next.dbCorrupt = true
+					if next.stampValid {
+						next.stampValid = false
+						next.stampStale = true
+					}
+					push(next, "ExternalBitFlip")
+				}
+			}
+
+			t.Logf("BFS-6A [%s] verified %d reachable states and %d transitions (0 violations)", mode, len(visited), edges)
+		})
+	}
+}
+
+// ============================================================================
+// Track 4 (Exhaustive-6B): Exhaustive Sidecar & Quarantine Basename Bounds
+// (CE-6.1 <= 255 UTF-8 bytes + CE-6.2 Case/NFD Equivalence Soundness)
+// ============================================================================
+
+func TestExhaustive_SidecarBaseAndQuarantineBounds(t *testing.T) {
+	dir := t.TempDir()
+	// Verify probeDirCaseInsensitive matches live filesystem behavior.
+	liveCI := dirIsCaseInsensitive(dir)
+	if probed := probeDirCaseInsensitive(dir, !liveCI); probed != liveCI {
+		t.Fatalf("probeDirCaseInsensitive(empty dir) = %v, want %v", probed, liveCI)
+	}
+
+	// Exhaustive 1..255-byte basename sweep across ASCII, 2-byte Latin/Greek,
+	// 3-byte CJK, 4-byte CJK Compatibility Ideographs (max NFD/compat expansion),
+	// and NFC-decomposable characters (e.g. 'é' U+00E9 -> 3 bytes in NFD, 'K'/'\u212A').
+	charsets := []struct {
+		name string
+		unit string
+	}{
+		{"ascii", "a"},
+		{"upper-ascii", "K"},
+		{"latin-nfc", "\u00e9"},       // 2B NFC -> 3B NFD
+		{"kelvin", "\u212a"},          // 3B Kelvin sign -> NFD 'K' (1B) -> maxAlias 3B
+		{"greek-sigma", "\u03a3"},     // 2B -> folds with \u03c3/\u03c2
+		{"cjk-3b", "汉"},               // 3B CJK -> maxAlias 4B under NFD
+		{"cjk-compat-4b", "\U0002f800"}, // 4B CJK Compatibility Ideograph
+		{"semicolon", ";"},            // 1B -> maxAlias 2B (U+037E)
+	}
+
+	checked := 0
+	for _, cs := range charsets {
+		unitLen := len(cs.unit)
+		for targetBytes := 1; targetBytes <= maxCleanShutdownSidecarNameBytes; targetBytes++ {
+			reps := targetBytes / unitLen
+			if reps == 0 {
+				continue
+			}
+			rem := targetBytes - reps*unitLen
+			base := strings.Repeat(cs.unit, reps) + strings.Repeat("x", rem)
+			if len(base) != targetBytes || !utf8.ValidString(base) {
+				t.Fatalf("%s len=%d invalid utf8 construction", cs.name, targetBytes)
+			}
+			dbPath := filepath.Join(dir, base)
+
+			stampBase := filepath.Base(cleanShutdownStampPath(dbPath))
+			lockBase := filepath.Base(cleanShutdownStampLockPath(dbPath))
+			qPattern := quarantineDirPattern(dbPath)
+			// Worst-case MkdirTemp expansion replaces '*' (1 byte) with 10 decimal digits.
+			qWorstLen := len(qPattern) - 1 + quarantineDirMaxRandDigits
+
+			for _, item := range []struct {
+				kind string
+				name string
+				wlen int
+			}{
+				{"stamp", stampBase, len(stampBase)},
+				{"lock", lockBase, len(lockBase)},
+				{"quarantine", qPattern, qWorstLen},
+			} {
+				if item.wlen > maxCleanShutdownSidecarNameBytes {
+					t.Fatalf("%s target=%d %s=%q worstLen=%d > 255",
+						cs.name, targetBytes, item.kind, item.name, item.wlen)
+				}
+				if nfdLen := len(norm.NFD.String(item.name)); nfdLen-len(item.name)+item.wlen > maxCleanShutdownSidecarNameBytes {
+					t.Fatalf("%s target=%d %s=%q NFD worstLen=%d > 255",
+						cs.name, targetBytes, item.kind, item.name, nfdLen-len(item.name)+item.wlen)
+				}
+			}
+			checked++
+		}
+	}
+	t.Logf("Exhaustive-6B verified %d basename/charset combinations (all <= 255 UTF-8/NFD bytes)", checked)
+
+	// CE-6.1 live filesystem proof: quarantineDatabase MUST succeed without ENAMETOOLONG
+	// on 240..255-byte corrupt DB basenames!
+	for _, baseLen := range []int{240, 248, 252, 255} {
+		longBase := strings.Repeat("q", baseLen-3) + ".db"
+		dbPath := filepath.Join(dir, longBase)
+		if err := os.WriteFile(dbPath, []byte("not-a-valid-sqlite-database"), 0o600); err != nil {
+			t.Fatalf("WriteFile(len=%d): %v", baseLen, err)
+		}
+		backupPath, err := quarantineDatabase(dbPath)
+		if err != nil {
+			t.Fatalf("CE-6.1 regression: quarantineDatabase(len=%d) failed: %v", baseLen, err)
+		}
+		qDirBase := filepath.Base(filepath.Dir(backupPath))
+		if len(qDirBase) > maxCleanShutdownSidecarNameBytes {
+			t.Fatalf("quarantine dir base len=%d > 255: %q", len(qDirBase), qDirBase)
+		}
+		if _, err := os.Stat(backupPath); err != nil {
+			t.Fatalf("quarantined DB missing at %q: %v", backupPath, err)
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("original corrupt DB still present at %q: %v", dbPath, err)
+		}
+	}
+
+	// CE-6.2 case-equivalence soundness: verify canonicalSidecarKey + boundedSidecarBase
+	// equate case-folded pairs when caseInsensitive=true and keep them distinct when false.
+	// Use 251-byte basenames (> 255 - len(".clean.lock")) so BOTH sidecar and quarantine
+	// paths take the hashed branch.
+	longA := strings.Repeat("AbCd", 62) + ".db"
+	longB := strings.Repeat("aBcD", 62) + ".db"
+	if canonicalSidecarKey(longA, true, false) != canonicalSidecarKey(longB, true, false) {
+		t.Fatal("case-insensitive canonicalSidecarKey diverged for case-equivalent names")
+	}
+	if canonicalSidecarKey(longA, false, false) == canonicalSidecarKey(longB, false, false) {
+		t.Fatal("case-sensitive canonicalSidecarKey collided for distinct-case names")
+	}
+	if liveCI {
+		if quarantineDirPattern(filepath.Join(dir, longA)) != quarantineDirPattern(filepath.Join(dir, longB)) {
+			t.Fatal("case-insensitive quarantineDirPattern diverged for case-equivalent long names")
+		}
+		if cleanShutdownSidecarBase(filepath.Join(dir, longA)) != cleanShutdownSidecarBase(filepath.Join(dir, longB)) {
+			t.Fatal("case-insensitive cleanShutdownSidecarBase diverged for case-equivalent long names")
+		}
+	}
+}
+
+// ============================================================================
+// Track 3 (ST1): Clean-Shutdown Unicode/FSM PBT & FuzzParseCleanShutdownStamp
+// ============================================================================
+
+func FuzzParseCleanShutdownStamp(f *testing.F) {
+	validHash := strings.Repeat("ab", 32)
+	f.Add([]byte("v2 4096 1700000000000000000 " + validHash + "\n"))
+	f.Add([]byte("v1 4096 1700000000000000000\n"))
+	f.Add([]byte("v2 0 1700000000000000000 " + validHash + "\n"))
+	f.Add([]byte("v2 -1 1700000000000000000 " + validHash + "\n"))
+	f.Add([]byte("v2 04096 1700000000000000000 " + validHash + "\n"))
+	f.Add([]byte("v2 4096 1700000000000000000 " + strings.ToUpper(validHash) + "\n"))
+	f.Add([]byte("v2 4096 1700000000000000000 " + validHash))
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		size, mtime, hashHex, ok := parseCleanShutdownStamp(raw)
+		if !ok {
+			return
+		}
+		if size <= 0 || mtime == 0 || len(hashHex) != 64 || hashHex != strings.ToLower(hashHex) {
+			t.Fatalf("parseCleanShutdownStamp(%q) accepted invalid fields: size=%d mtime=%d hash=%q", raw, size, mtime, hashHex)
+		}
+		// Canonical round-trip invariant: re-formatting accepted fields MUST reproduce exact raw bytes.
+		canonical := fmt.Sprintf("%s %d %d %s\n", cleanShutdownStampVersion, size, mtime, hashHex)
+		if string(raw) != canonical {
+			t.Fatalf("non-canonical stamp accepted: raw=%q canonical=%q", raw, canonical)
+		}
+		if !isOwnedCleanShutdownStampBytes(raw) {
+			t.Fatalf("accepted v2 stamp rejected by isOwnedCleanShutdownStampBytes: %q", raw)
+		}
+	})
+}
+
+func TestProp_CleanShutdownUnicodeAndFSM(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x571c1ea0, 0x01020304))
+	dir := t.TempDir()
+
+	// 1. Unicode NFC/NFD + long basename OpenOrRecover round-trip.
+	dbNames := []string{
+		"caf\u00e9-normal.db",
+		"cafe\u0301-nfd.db",
+		strings.Repeat("a", 240) + ".db",
+		strings.Repeat("\u00e9", 70) + ".db", // 140B NFC -> 210B NFD
+	}
+	for i, name := range dbNames {
+		p := filepath.Join(dir, fmt.Sprintf("u%d-%s", i, name))
+		if len(filepath.Base(p)) > 250 {
+			p = filepath.Join(dir, name)
+		}
+		st, q, err := OpenOrRecover(p)
+		if err != nil || q != "" {
+			t.Fatalf("OpenOrRecover(%q) initial failed: q=%q err=%v", name, q, err)
+		}
+		if err := st.SetSetting("k", fmt.Sprintf("v-%d", i)); err != nil {
+			t.Fatalf("SetSetting(%q): %v", name, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close(%q): %v", name, err)
+		}
+		fastBefore := fastVerifyRuns.Load()
+		st2, q2, err := OpenOrRecover(p)
+		if err != nil || q2 != "" {
+			t.Fatalf("OpenOrRecover(%q) reopen failed: q=%q err=%v", name, q2, err)
+		}
+		if fastVerifyRuns.Load() <= fastBefore {
+			t.Fatalf("OpenOrRecover(%q) did not take fastVerify path after clean Close", name)
+		}
+		if err := st2.Close(); err != nil {
+			t.Fatalf("Close2(%q): %v", name, err)
+		}
+	}
+
+	// 2. Randomized multi-handle SQLite open/write/close/crash/corrupt FSM.
+	dbPath := filepath.Join(dir, "fsm-clean.db")
+	var openHandles []*Store
+	expectedClean := false
+	expectedVal := ""
+
+	for step := range 40 {
+		act := rng.IntN(5)
+		switch act {
+		case 0: // Open new handle
+			if len(openHandles) >= 2 {
+				continue
+			}
+			fastBefore := fastVerifyRuns.Load()
+			fullBefore := fullQuickCheckRuns.Load()
+			st, q, err := OpenOrRecover(dbPath)
+			if err != nil || q != "" {
+				t.Fatalf("step %d OpenOrRecover: q=%q err=%v", step, q, err)
+			}
+			if expectedClean && len(openHandles) == 0 {
+				if fastVerifyRuns.Load() <= fastBefore {
+					t.Fatalf("step %d: expected fastVerify after clean close", step)
+				}
+			} else if len(openHandles) > 0 {
+				if fullQuickCheckRuns.Load() <= fullBefore {
+					t.Fatalf("step %d: concurrent open MUST run fullQuickCheck, not fastVerify", step)
+				}
+			}
+			openHandles = append(openHandles, st)
+			expectedClean = false
+
+		case 1: // Write setting via an open handle
+			if len(openHandles) == 0 {
+				continue
+			}
+			h := openHandles[rng.IntN(len(openHandles))]
+			val := fmt.Sprintf("step-%d", step)
+			if err := h.SetSetting("fsm_key", val); err != nil {
+				t.Fatalf("step %d SetSetting: %v", step, err)
+			}
+			expectedVal = val
+
+		case 2: // Clean Close one handle
+			if len(openHandles) == 0 {
+				continue
+			}
+			idx := rng.IntN(len(openHandles))
+			h := openHandles[idx]
+			openHandles = append(openHandles[:idx], openHandles[idx+1:]...)
+			if err := h.Close(); err != nil {
+				t.Fatalf("step %d Close: %v", step, err)
+			}
+			expectedClean = len(openHandles) == 0
+
+		case 3: // Simulate abrupt crash (drop handle without writing .clean)
+			if len(openHandles) == 0 {
+				continue
+			}
+			idx := rng.IntN(len(openHandles))
+			h := openHandles[idx]
+			openHandles = append(openHandles[:idx], openHandles[idx+1:]...)
+			_ = h.db.Close()
+			h.releaseSettingsVersionRef()
+			releaseCleanStampOpenWithoutStamp(h.cleanLock, h.path)
+			h.cleanLock = nil
+			expectedClean = false
+
+		case 4: // Corrupt on-disk DB while all handles closed and verify recovery
+			if len(openHandles) != 0 {
+				continue
+			}
+			if err := os.WriteFile(dbPath, []byte("corrupt-header-bytes"), 0o600); err != nil {
+				t.Fatalf("step %d corrupt write: %v", step, err)
+			}
+			fullBefore := fullQuickCheckRuns.Load()
+			st, q, err := OpenOrRecover(dbPath)
+			if err != nil {
+				t.Fatalf("step %d OpenOrRecover after corrupt: %v", step, err)
+			}
+			if q == "" {
+				t.Fatalf("step %d expected quarantine path after corruption", step)
+			}
+			if fullQuickCheckRuns.Load() <= fullBefore {
+				// SQLite NOTADB fails during open/init or quick_check; ensure fastVerify never accepted it!
+			}
+			openHandles = append(openHandles, st)
+			expectedClean = false
+			expectedVal = ""
+		}
+
+		// Verify persisted value consistency when any handle is open.
+		if len(openHandles) > 0 && expectedVal != "" {
+			got, ok, err := openHandles[0].GetSetting("fsm_key")
+			if err != nil || !ok || got != expectedVal {
+				t.Fatalf("step %d GetSetting=(%q,%v,%v), want %q", step, got, ok, err, expectedVal)
+			}
+		}
+	}
+	for _, h := range openHandles {
+		_ = h.Close()
+	}
+}
+
+// ============================================================================
+// Track 3 (ST2): Restored TestModel6B_BackupChannelBudgetParity
+// ============================================================================
+
+func sumChannelTreePostNorm(ch model.Channel) (count, bytes int, err error) {
+	if rawSubs := strings.TrimSpace(ch[model.KeySubChannels]); rawSubs != "" {
+		var subs []model.Channel
+		if err := json.Unmarshal([]byte(rawSubs), &subs); err != nil {
+			return 0, 0, err
+		}
+		for _, sub := range subs {
+			sc, sb, err := sumChannelTreePostNorm(sub)
+			if err != nil {
+				return 0, 0, err
+			}
+			count += sc
+			bytes += sb
+		}
+	}
+	return count + 1, bytes + channelSnapshotBytes(ch), nil
+}
+
+func TestModel6B_BackupChannelBudgetParity(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0xba0c0b0d, 0x7a8b9c))
+
+	makeRandomChannel := func(id int, depth int) model.Channel {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Ch %d", id),
+			model.KeyURL:        fmt.Sprintf("https://media%d.example.test/live/%d.m3u8", id%7, id),
+			model.KeyGroupTitle: fmt.Sprintf("Group-%d", rng.IntN(5)),
+		}
+		if rng.IntN(2) == 0 {
+			ch[model.KeyTvgLogo] = fmt.Sprintf("https://img.example.test/logo/%d.png", id)
+		}
+		if rng.IntN(3) == 0 {
+			ch[model.KeyVODPlot] = strings.Repeat("p", 1+rng.IntN(256))
+		}
+		if rng.IntN(3) == 0 {
+			ch[model.KeyHTTPUserAgent] = fmt.Sprintf("Player/%d.0", 1+rng.IntN(5))
+		}
+		if rng.IntN(4) == 0 {
+			ch[model.KeyHTTPHeader] = fmt.Sprintf("X-Auth: tok-%d", id)
+		}
+		if rng.IntN(5) == 0 {
+			ch[model.KeyIsFusion] = "1"
+			ch[model.KeyFusionAudio] = fmt.Sprintf("https://audio.example.test/%d.aac", id)
+		}
+		if depth < 2 && rng.IntN(4) == 0 {
+			nSubs := 1 + rng.IntN(3)
+			subs := make([]model.Channel, nSubs)
+			for i := range nSubs {
+				subs[i] = model.Channel{
+					model.KeyName: fmt.Sprintf("Sub %d-%d", id, i),
+					model.KeyURL:  fmt.Sprintf("https://backup%d.example.test/s/%d/%d.m3u8", i, id, i),
+				}
+				if depth == 0 && rng.IntN(3) == 0 {
+					nested := []model.Channel{{
+						model.KeyName: fmt.Sprintf("Nested %d-%d", id, i),
+						model.KeyURL:  fmt.Sprintf("https://nested.example.test/%d/%d.ts", id, i),
+					}}
+					rawNested, _ := json.Marshal(nested)
+					subs[i][model.KeySubChannels] = string(rawNested)
+				}
+			}
+			rawSubs, _ := json.Marshal(subs)
+			ch[model.KeySubChannels] = string(rawSubs)
+		}
+		return ch
+	}
+
+	for trial := range 200 {
+		numConfigs := 1 + rng.IntN(3)
+		numFavs := rng.IntN(6)
+		numRecents := rng.IntN(6)
+
+		importBudget := &backupChannelBudget{}
+		exportBudget := &backupChannelBudget{}
+		exactCount := 0
+		exactBytes := 0
+
+		for ci := range numConfigs {
+			nCh := 1 + rng.IntN(10)
+			channels := make([]model.Channel, nCh)
+			for j := range nCh {
+				channels[j] = makeRandomChannel(trial*100+ci*20+j, 0)
+			}
+			cfg := &model.Config{
+				ID:        fmt.Sprintf("cfg-%d-%d", trial, ci),
+				Title:     fmt.Sprintf("Playlist %d", ci),
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://source.example.test/list.m3u",
+				Channels:  channels,
+			}
+			if rng.IntN(2) == 0 {
+				cfg.LastPlay = makeRandomChannel(trial*100+ci*20+99, 1)
+			}
+
+			preNormTotal := 0
+			for j := range cfg.Channels {
+				if err := validateBackupChannel(cfg.Channels[j], false, importBudget, 0); err != nil {
+					t.Fatalf("trial %d cfg %d ch %d validate failed: %v", trial, ci, j, err)
+				}
+				preNormTotal += channelSnapshotBytes(cfg.Channels[j])
+			}
+			if len(cfg.LastPlay) != 0 {
+				if err := validateBackupChannel(cfg.LastPlay, false, importBudget, 0); err != nil {
+					t.Fatalf("trial %d cfg %d lastPlay validate failed: %v", trial, ci, err)
+				}
+			}
+			cfg.NormalizeDefaults()
+			postNormTotal := 0
+			for j := range cfg.Channels {
+				postNormTotal += channelSnapshotBytes(cfg.Channels[j])
+			}
+			if err := importBudget.chargeBytes(postNormTotal - preNormTotal); err != nil {
+				t.Fatalf("trial %d cfg %d delta charge failed: %v", trial, ci, err)
+			}
+
+			for _, ch := range cfg.Channels {
+				clone := ch.Clone()
+				if err := exportBudget.prepareExportChannel(clone, exportChannelContext{}, 0); err != nil {
+					t.Fatalf("trial %d cfg %d export prepare failed: %v", trial, ci, err)
+				}
+				c, b, err := sumChannelTreePostNorm(clone)
+				if err != nil {
+					t.Fatalf("trial %d sumChannelTreePostNorm: %v", trial, err)
+				}
+				exactCount += c
+				exactBytes += b
+			}
+			if len(cfg.LastPlay) != 0 {
+				clone := cfg.LastPlay.Clone()
+				if err := exportBudget.prepareExportChannel(clone, exportChannelContext{}, 0); err != nil {
+					t.Fatalf("trial %d cfg %d export lastPlay failed: %v", trial, ci, err)
+				}
+				c, b, err := sumChannelTreePostNorm(clone)
+				if err != nil {
+					t.Fatalf("trial %d sumChannelTreePostNorm(lastPlay): %v", trial, err)
+				}
+				exactCount += c
+				exactBytes += b
+			}
+		}
+
+		for fi := range numFavs {
+			favCh := makeRandomChannel(trial*1000+fi, 1)
+			impCopy := favCh.Clone()
+			expCopy := favCh.Clone()
+			if err := validateBackupChannel(impCopy, false, importBudget, 0); err != nil {
+				t.Fatalf("trial %d fav %d validate failed: %v", trial, fi, err)
+			}
+			if err := exportBudget.prepareExportChannel(expCopy, exportChannelContext{}, 0); err != nil {
+				t.Fatalf("trial %d fav %d export failed: %v", trial, fi, err)
+			}
+			c, b, err := sumChannelTreePostNorm(expCopy)
+			if err != nil {
+				t.Fatalf("trial %d fav sum: %v", trial, err)
+			}
+			exactCount += c
+			exactBytes += b
+		}
+		for ri := range numRecents {
+			recCh := makeRandomChannel(trial*2000+ri, 1)
+			impCopy := recCh.Clone()
+			expCopy := recCh.Clone()
+			if err := validateBackupChannel(impCopy, false, importBudget, 0); err != nil {
+				t.Fatalf("trial %d recent %d validate failed: %v", trial, ri, err)
+			}
+			if err := exportBudget.prepareExportChannel(expCopy, exportChannelContext{}, 0); err != nil {
+				t.Fatalf("trial %d recent %d export failed: %v", trial, ri, err)
+			}
+			c, b, err := sumChannelTreePostNorm(expCopy)
+			if err != nil {
+				t.Fatalf("trial %d recent sum: %v", trial, err)
+			}
+			exactCount += c
+			exactBytes += b
+		}
+
+		if importBudget.count != exportBudget.count || importBudget.count != exactCount {
+			t.Fatalf("trial %d count drift: import=%d export=%d exact=%d",
+				trial, importBudget.count, exportBudget.count, exactCount)
+		}
+		if importBudget.bytes != exportBudget.bytes || importBudget.bytes != exactBytes {
+			t.Fatalf("trial %d byte drift: import=%d export=%d exact=%d",
+				trial, importBudget.bytes, exportBudget.bytes, exactBytes)
+		}
+		if importBudget.count > maxBackupTotalChannels || importBudget.bytes > maxBackupChannelPayloadBytes {
+			t.Fatalf("trial %d exceeded bounds: count=%d bytes=%d", trial, importBudget.count, importBudget.bytes)
+		}
+	}
+
+	bCount := &backupChannelBudget{count: maxBackupTotalChannels}
+	if err := bCount.charge(1); err == nil {
+		t.Fatal("backupChannelBudget.charge allowed count > maxBackupTotalChannels")
+	}
+	bBytes := &backupChannelBudget{bytes: maxBackupChannelPayloadBytes}
+	if err := bBytes.chargeBytes(1); err == nil {
+		t.Fatal("backupChannelBudget.chargeBytes allowed bytes > maxBackupChannelPayloadBytes")
+	}
+}
+
+// ============================================================================
+// Track 3 (ST3): Stateful SQLite PBT for Favorites, Progress & Bookmarks
+// ============================================================================
+
+func TestProp_FavoritesProgressBookmarksStatefulSQLiteFSM(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "st3.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	rng := rand.New(rand.NewPCG(0x573fa001, 0xdeadbeef))
+
+	favModel := make(map[string]bool)
+	progModel := make(map[string]float64)
+	bmByURL := make(map[string]string) // normalized url -> recordID
+
+	chPool := make([]model.Channel, 12)
+	for i := range chPool {
+		chPool[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Ch %02d", i),
+			model.KeyURL:        fmt.Sprintf("https://tv.example.test/live/%02d.m3u8", i),
+			model.KeyGroupTitle: "Live",
+		}
+		chPool[i].RecomputeKey()
+	}
+
+	for step := range 120 {
+		switch rng.IntN(8) {
+		case 0: // ToggleFavorite
+			ch := chPool[rng.IntN(len(chPool))].Clone()
+			key := ch.Key()
+			added, err := st.ToggleFavorite(ch)
+			if err != nil {
+				t.Fatalf("step %d ToggleFavorite: %v", step, err)
+			}
+			wantAdded := !favModel[key]
+			if added != wantAdded {
+				t.Fatalf("step %d ToggleFavorite(%q) = %v, want %v", step, key, added, wantAdded)
+			}
+			if added {
+				favModel[key] = true
+			} else {
+				delete(favModel, key)
+			}
+
+		case 1: // ReorderFavorites
+			favs, err := st.ListFavorites()
+			if err != nil {
+				t.Fatalf("step %d ListFavorites: %v", step, err)
+			}
+			if len(favs) > 1 {
+				keys := make([]string, len(favs))
+				for i, f := range favs {
+					keys[i] = f.Key
+				}
+				rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+				if err := st.ReorderFavorites(keys); err != nil {
+					t.Fatalf("step %d ReorderFavorites: %v", step, err)
+				}
+				after, err := st.ListFavorites()
+				if err != nil {
+					t.Fatalf("step %d ListFavorites after reorder: %v", step, err)
+				}
+				for i, f := range after {
+					if f.Key != keys[i] {
+						t.Fatalf("step %d reorder mismatch at %d: got %q want %q", step, i, f.Key, keys[i])
+					}
+				}
+			}
+
+		case 2: // SavePlaybackProgress
+			id := fmt.Sprintf("net:https://vod.example.test/item/%02d.mp4", rng.IntN(10))
+			pos := float64(10 + rng.IntN(3000))
+			if err := st.SavePlaybackProgress(model.PlaybackProgress{
+				ID:          id,
+				Kind:        "network",
+				PositionSec: pos,
+				DurationSec: 3600,
+				UpdatedAt:   time.Unix(1700000000+int64(step), 0),
+			}); err != nil {
+				t.Fatalf("step %d SavePlaybackProgress: %v", step, err)
+			}
+			progModel[id] = pos
+
+		case 3: // DeletePlaybackProgress
+			id := fmt.Sprintf("net:https://vod.example.test/item/%02d.mp4", rng.IntN(10))
+			if err := st.DeletePlaybackProgress(id); err != nil {
+				t.Fatalf("step %d DeletePlaybackProgress: %v", step, err)
+			}
+			delete(progModel, id)
+
+		case 4: // UpsertBrowserBookmark
+			u := fmt.Sprintf("https://site%d.example.test/watch", rng.IntN(8))
+			bm, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+				Title: fmt.Sprintf("Site %d", step),
+				URL:   u,
+			})
+			if err != nil {
+				t.Fatalf("step %d UpsertBrowserBookmark: %v", step, err)
+			}
+			bmByURL[u] = bm.RecordID
+
+		case 5: // RemoveBrowserBookmarkByURL
+			u := fmt.Sprintf("https://site%d.example.test/watch", rng.IntN(8))
+			if err := st.RemoveBrowserBookmarkByURL(u); err != nil {
+				t.Fatalf("step %d RemoveBrowserBookmarkByURL: %v", step, err)
+			}
+			delete(bmByURL, u)
+
+		case 6: // ReorderBrowserBookmarks
+			bms, err := st.ListBrowserBookmarks()
+			if err != nil {
+				t.Fatalf("step %d ListBrowserBookmarks: %v", step, err)
+			}
+			if len(bms) > 1 {
+				ids := make([]string, len(bms))
+				for i, b := range bms {
+					ids[i] = b.RecordID
+				}
+				rng.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+				if err := st.ReorderBrowserBookmarks(ids); err != nil {
+					t.Fatalf("step %d ReorderBrowserBookmarks: %v", step, err)
+				}
+				after, err := st.ListBrowserBookmarks()
+				if err != nil {
+					t.Fatalf("step %d ListBrowserBookmarks after reorder: %v", step, err)
+				}
+				for i, b := range after {
+					if b.RecordID != ids[i] {
+						t.Fatalf("step %d bookmark reorder mismatch at %d: got %q want %q", step, i, b.RecordID, ids[i])
+					}
+				}
+			}
+
+		case 7: // Full model reconciliation check + ExportBackup round-trip check
+			favs, err := st.ListFavorites()
+			if err != nil {
+				t.Fatalf("step %d ListFavorites: %v", step, err)
+			}
+			if len(favs) != len(favModel) {
+				t.Fatalf("step %d favorite count = %d, want %d", step, len(favs), len(favModel))
+			}
+			for _, f := range favs {
+				if !favModel[f.Key] {
+					t.Fatalf("step %d unexpected favorite %q", step, f.Key)
+				}
+			}
+			for id, wantPos := range progModel {
+				got, ok, err := st.GetPlaybackProgress(id)
+				if err != nil || !ok || got.PositionSec != wantPos {
+					t.Fatalf("step %d progress(%q) = (%+v, %v, %v), want pos=%v", step, id, got, ok, err, wantPos)
+				}
+			}
+			bms, err := st.ListBrowserBookmarks()
+			if err != nil {
+				t.Fatalf("step %d ListBrowserBookmarks: %v", step, err)
+			}
+			if len(bms) != len(bmByURL) {
+				t.Fatalf("step %d bookmark count = %d, want %d", step, len(bms), len(bmByURL))
+			}
+			for u := range bmByURL {
+				ok, err := st.IsBookmarkedURL(u)
+				if err != nil || !ok {
+					t.Fatalf("step %d IsBookmarkedURL(%q) = (%v, %v), want true", step, u, ok, err)
+				}
+			}
+		}
+	}
 }

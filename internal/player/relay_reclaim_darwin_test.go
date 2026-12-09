@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"binggantv/internal/store/fileops"
 )
 
 func TestDarwinExtendedACLRejectedOnTempBaseAndNamespace(t *testing.T) {
@@ -95,7 +97,7 @@ func TestDarwinACLTextIsPrivate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := darwinACLTextIsPrivate(tc.text, ownerUID); got != tc.want {
+			if got := fileops.DarwinACLTextIsPrivate(tc.text, ownerUID); got != tc.want {
 				t.Fatalf("darwinACLTextIsPrivate = %v, want %v", got, tc.want)
 			}
 		})

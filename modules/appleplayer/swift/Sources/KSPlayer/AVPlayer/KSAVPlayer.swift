@@ -1,17 +1,12 @@
+import AppKit
 import AVFoundation
 import AVKit
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-
-public typealias UIImage = NSImage
-#endif
 import Combine
 import CoreGraphics
 import os
 
-#if !canImport(UIKit)
+public typealias UIImage = NSImage
+
 private final class NonAnimatingPlayerLayer: AVPlayerLayer {
     private static let disabledActions: [String: CAAction] = [
         "bounds": NSNull(),
@@ -52,16 +47,12 @@ private final class NonAnimatingPlayerLayer: AVPlayerLayer {
         CATransaction.commit()
     }
 }
-#endif
 
 public final class KSAVPlayerView: UIView {
     public let player = AVQueuePlayer()
-    #if !canImport(UIKit)
     fileprivate let playerLayer: AVPlayerLayer = NonAnimatingPlayerLayer()
-    #endif
     override public init(frame: CGRect) {
         super.init(frame: frame)
-        #if !canImport(UIKit)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
@@ -82,12 +73,10 @@ public final class KSAVPlayerView: UIView {
         playerLayer.frame = bounds
         CATransaction.commit()
         layer?.addSublayer(playerLayer)
-        #endif
         playerLayer.player = player
         player.automaticallyWaitsToMinimizeStalling = true
     }
 
-    #if !canImport(UIKit)
     override public func layout() {
         super.layout()
         if playerLayer.superlayer === layer {
@@ -97,7 +86,6 @@ public final class KSAVPlayerView: UIView {
             CATransaction.commit()
         }
     }
-    #endif
 
     @available(*, unavailable)
     public required init?(coder _: NSCoder) {
@@ -132,15 +120,6 @@ public final class KSAVPlayerView: UIView {
             }
         }
     }
-
-    #if canImport(UIKit)
-    override public class var layerClass: AnyClass { AVPlayerLayer.self }
-    fileprivate var playerLayer: AVPlayerLayer {
-        // swiftlint:disable force_cast
-        layer as! AVPlayerLayer
-        // swiftlint:enable force_cast
-    }
-    #endif
 }
 
 @MainActor
@@ -370,11 +349,6 @@ public class KSAVPlayer {
         }
     }
 
-    #if os(xrOS)
-    public var allowsExternalPlayback = false
-    public var usesExternalPlaybackWhileExternalScreenIsActive = false
-    public let isExternalPlaybackActive = false
-    #else
     public var allowsExternalPlayback: Bool {
         get {
             player.allowsExternalPlayback
@@ -384,23 +358,11 @@ public class KSAVPlayer {
         }
     }
 
-    #if os(macOS)
     public var usesExternalPlaybackWhileExternalScreenIsActive = false
-    #else
-    public var usesExternalPlaybackWhileExternalScreenIsActive: Bool {
-        get {
-            player.usesExternalPlaybackWhileExternalScreenIsActive
-        }
-        set {
-            player.usesExternalPlaybackWhileExternalScreenIsActive = newValue
-        }
-    }
-    #endif
 
     public var isExternalPlaybackActive: Bool {
         player.isExternalPlaybackActive
     }
-    #endif
 
     public required init(url: URL, options: KSOptions) {
         KSOptions.setAudioSession()
@@ -2442,11 +2404,7 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         } else {
             rotation = 0
         }
-        #if os(xrOS)
-        isPlayable = false
-        #else
         isPlayable = track.assetTrack?.isPlayable ?? false
-        #endif
         // swiftlint:disable force_cast
         if let first = track.assetTrack?.formatDescriptions.first {
             formatDescription = (first as! CMFormatDescription)
@@ -2456,11 +2414,6 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         bitDepth = formatDescription?.bitDepth ?? 0
         // swiftlint:enable force_cast
         description = (formatDescription?.mediaSubType ?? .boxed).rawValue.string
-        #if os(xrOS)
-        Task {
-            isPlayable = await (try? track.assetTrack?.load(.isPlayable)) ?? false
-        }
-        #endif
     }
 
     func load() {}

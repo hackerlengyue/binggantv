@@ -1097,9 +1097,15 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 				seekURI = c.currentObservedTrackURI()
 			}
 			err = c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
-			if isSOAPFaultCode(err, upnpErrorSeekModeNotSupported) &&
-				c.canFallbackToAbsTimeSeekLocked(ctx, session, seekURI) {
-				err = c.client.seekWithServiceUnit(ctx, dev.AVTransportURL, dev.AVTransportService(), seekUnitAbsTime, d)
+			if isSOAPFaultCode(err, upnpErrorSeekModeNotSupported) {
+				fb := c.canFallbackToAbsTimeSeekLocked(ctx, session, seekURI)
+				if fb.stale {
+					notifyCastID, notifyPos, notifyFn = fb.castID, fb.pos, fb.onUpdate
+					return ErrStaleTrack
+				}
+				if fb.allow {
+					err = c.client.seekWithServiceUnit(ctx, dev.AVTransportURL, dev.AVTransportService(), seekUnitAbsTime, d)
+				}
 			}
 		}
 		if err == nil {
@@ -1113,48 +1119,91 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 	return err
 }
 
+type absTimeFallbackResult struct {
+	allow    bool
+	stale    bool
+	castID   uint64
+	pos      PositionInfo
+	onUpdate func(uint64, PositionInfo)
+}
+
 // canFallbackToAbsTimeSeekLocked verifies under the command gate that the
-// renderer is still playing expectedURI on a single-track medium before
-// retrying a fault-710 REL_TIME seek once with ABS_TIME.
-func (c *Controller) canFallbackToAbsTimeSeekLocked(ctx context.Context, session *castSession, expectedURI string) bool {
+// renderer is still playing expectedURI on an active single-track medium
+// (NrTracks == 1 && CurrentTrack == 1) before retrying a fault-710 REL_TIME
+// seek once with ABS_TIME. If the probe discovers the renderer already advanced
+// to another track, it promotes any matching relay and records the advance so
+// Seek publishes the position update and returns ErrStaleTrack instead of
+// masking the track advance as SOAP 710.
+func (c *Controller) canFallbackToAbsTimeSeekLocked(ctx context.Context, session *castSession, expectedURI string) absTimeFallbackResult {
 	expectedURI = strings.TrimSpace(expectedURI)
 	if session == nil || expectedURI == "" || ctx.Err() != nil {
-		return false
+		return absTimeFallbackResult{}
 	}
 	dev := session.device
 	if dev.AVTransportURL == "" {
-		return false
+		return absTimeFallbackResult{}
 	}
 	media, mErr := c.client.GetMediaInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
-	if mErr != nil || ctx.Err() != nil {
-		return false
-	}
-	if media.nrTracksInvalid || media.NrTracks > 1 {
-		return false
+	if ctx.Err() != nil {
+		return absTimeFallbackResult{}
 	}
 	pos, posErr := c.client.getPositionTrackInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
-	if posErr != nil || ctx.Err() != nil {
-		return false
+	if ctx.Err() != nil {
+		return absTimeFallbackResult{}
 	}
-	if pos.trackInvalid || pos.track > 1 {
-		return false
+	var mediaURI, trackURI string
+	if mErr == nil {
+		mediaURI = strings.TrimSpace(media.CurrentURI)
 	}
-	mediaURI := strings.TrimSpace(media.CurrentURI)
-	trackURI := strings.TrimSpace(pos.TrackURI)
+	if posErr == nil {
+		trackURI = strings.TrimSpace(pos.TrackURI)
+	}
+	if posErr == nil && !positionProbeInconclusive(trackURI) && !SameMediaURI(trackURI, expectedURI) {
+		advPos := pos.PositionInfo
+		advPos.TrackURI = trackURI
+		if advPos.TrackDuration <= 0 && mErr == nil && media.MediaDuration > 0 &&
+			(positionProbeInconclusive(mediaURI) || SameMediaURI(mediaURI, trackURI)) {
+			advPos.TrackDuration = media.MediaDuration
+		}
+		session.resources.promoteMatchingRelay(trackURI)
+		cid, recorded, fn := c.recordSessionPositionInfo(session, advPos)
+		return absTimeFallbackResult{stale: true, castID: cid, pos: recorded, onUpdate: fn}
+	}
+	if (posErr != nil || positionProbeInconclusive(trackURI)) &&
+		mErr == nil && !positionProbeInconclusive(mediaURI) && !SameMediaURI(mediaURI, expectedURI) {
+		advPos := PositionInfo{
+			TrackURI:        mediaURI,
+			TrackDuration:   media.MediaDuration,
+			RelTime:         0,
+			PositionUnknown: true,
+		}
+		session.resources.promoteMatchingRelay(mediaURI)
+		cid, recorded, fn := c.recordSessionPositionInfo(session, advPos)
+		return absTimeFallbackResult{stale: true, castID: cid, pos: recorded, onUpdate: fn}
+	}
+	if mErr != nil || posErr != nil {
+		return absTimeFallbackResult{}
+	}
+	if media.nrTracksInvalid || media.NrTracks != 1 {
+		return absTimeFallbackResult{}
+	}
+	if pos.trackInvalid || pos.track != 1 {
+		return absTimeFallbackResult{}
+	}
 	matchedURI := false
 	if !positionProbeInconclusive(trackURI) {
 		if !SameMediaURI(trackURI, expectedURI) {
-			return false
+			return absTimeFallbackResult{}
 		}
 		matchedURI = true
 	}
 	if !positionProbeInconclusive(mediaURI) {
 		if !SameMediaURI(mediaURI, expectedURI) {
-			return false
+			return absTimeFallbackResult{}
 		}
 		matchedURI = true
 	}
-	return matchedURI
+	return absTimeFallbackResult{allow: matchedURI}
 }
 
 func (c *Controller) hasPublishedTrackAdvanceFrom(session *castSession, expectedURI string) bool {

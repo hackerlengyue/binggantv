@@ -24,10 +24,21 @@ const (
 	maxConcurrentIPv6Probes  = 16
 )
 
-// ipv6CacheEntry is one cached reachability answer for a hostname.
+// IPv6LookupState values returned by IPv6Detector.CachedHasIPv6Hosts.
+const (
+	IPv6LookupUnknown uint8 = iota // host not cached (or expired); caller may probe DNS
+	IPv6LookupFalse                // known non-IPv6 literal or negatively cached hostname
+	IPv6LookupTrue                 // known IPv6 literal or positively cached hostname
+)
+
+// ipv6CacheEntry is one cached reachability answer for a hostname, linked in
+// an intrusive LRU/FIFO list (head = newest, tail = oldest) for O(1) eviction.
 type ipv6CacheEntry struct {
+	host    string
 	hasIPv6 bool
 	expires time.Time
+	prev    *ipv6CacheEntry
+	next    *ipv6CacheEntry
 }
 
 type ipv6Flight struct {
@@ -43,12 +54,15 @@ type ipv6Flight struct {
 //
 // A zero value is ready to use. All methods are safe for concurrent use; the
 // mutex is never held while a DNS lookup is in flight, which keeps
-// CachedHasIPv6 safe to call from UI render frames.
+// CachedHasIPv6Until safe to call from UI render frames.
 type IPv6Detector struct {
-	mu         sync.Mutex
-	cache      map[string]ipv6CacheEntry
-	flights    map[string]*ipv6Flight
-	probeSlots chan struct{}
+	mu          sync.Mutex
+	initialized bool
+	cache       map[string]*ipv6CacheEntry
+	head        *ipv6CacheEntry // newest entry
+	tail        *ipv6CacheEntry // oldest entry (O(1) eviction victim)
+	flights     map[string]*ipv6Flight
+	probeSlots  chan struct{}
 
 	// lookupIPFn resolves host; overridable in tests for deterministic results.
 	lookupIPFn func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -64,7 +78,9 @@ type IPv6Detector struct {
 // and system AAAA resolver.
 func NewIPv6Detector() *IPv6Detector {
 	return &IPv6Detector{
-		cache:         make(map[string]ipv6CacheEntry),
+		initialized:   true,
+		cache:         make(map[string]*ipv6CacheEntry),
+		probeSlots:    make(chan struct{}, maxConcurrentIPv6Probes),
 		lookupIPFn:    ipv6DefaultLookup,
 		now:           time.Now,
 		ttl:           DefaultIPv6CacheTTL,
@@ -75,8 +91,11 @@ func NewIPv6Detector() *IPv6Detector {
 
 // defaultsLocked fills in configuration for zero-value detectors.
 func (d *IPv6Detector) defaultsLocked() {
+	if d.initialized {
+		return
+	}
 	if d.cache == nil {
-		d.cache = make(map[string]ipv6CacheEntry)
+		d.cache = make(map[string]*ipv6CacheEntry)
 	}
 	if d.probeSlots == nil {
 		d.probeSlots = make(chan struct{}, maxConcurrentIPv6Probes)
@@ -96,6 +115,7 @@ func (d *IPv6Detector) defaultsLocked() {
 	if d.lookupTimeout <= 0 {
 		d.lookupTimeout = DefaultIPv6LookupTimeout
 	}
+	d.initialized = true
 }
 
 // ipv6DefaultLookup performs an AAAA-only lookup with the system resolver.
@@ -103,20 +123,41 @@ func ipv6DefaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip6", host)
 }
 
-// IsIPv6LiteralURL reports whether rawURL's host is an IPv6 literal, without
-// any DNS traffic. Both bracketed authority forms ("http://[2001:db8::1]:8080")
-// and bare literals ("2001:db8::1", "[2001:db8::1]:8080") are recognized.
-// IPv4-mapped forms such as "::ffff:192.0.2.1" are treated as IPv4, not IPv6.
-func IsIPv6LiteralURL(rawURL string) bool {
-	host := ipv6HostFromURL(rawURL)
+// mightBeIPLiteral quickly filters out ordinary DNS hostnames before invoking
+// netip.ParseAddr, avoiding error-struct heap allocations on hostname lookups.
+func mightBeIPLiteral(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if strings.IndexByte(s, ':') >= 0 {
+		return true
+	}
+	first, last := s[0], s[len(s)-1]
+	if first < '0' || first > '9' || last < '0' || last > '9' {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseNormalizedHostOrIP normalizes rawHost once and classifies literal IP
+// addresses without calling netip.ParseAddr twice or allocating on hostnames.
+func parseNormalizedHostOrIP(rawHost string) (host string, isLiteral, isIPv6 bool) {
+	host = ipv6NormalizeHost(rawHost)
 	if host == "" {
-		return false
+		return "", false, false
 	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
+	if mightBeIPLiteral(host) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return host, true, addr.Is6() && !addr.Is4In6()
+		}
 	}
-	return addr.Is6() && !addr.Is4In6()
+	return host, false, false
 }
 
 // HasIPv6 reports whether the host of rawURL has a usable IPv6 address.
@@ -134,17 +175,12 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	if rawHost == "" {
 		return false
 	}
-	if addr, err := netip.ParseAddr(rawHost); err == nil {
-		return addr.Is6() && !addr.Is4In6()
+	host, isLiteral, isIPv6 := parseNormalizedHostOrIP(rawHost)
+	if isLiteral {
+		return isIPv6
 	}
-
-	host := ipv6NormalizeHost(rawHost)
 	if host == "" {
 		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		// IPv4 (plain, mapped, or otherwise unmappable to IPv6) literal.
-		return addr.Is6() && !addr.Is4In6()
 	}
 
 	if ctx == nil {
@@ -154,7 +190,7 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	for {
 		d.mu.Lock()
 		d.defaultsLocked()
-		if has, known, _ := d.cachedValueLocked(host); known {
+		if has, known, _ := d.cachedValueLocked(host, d.now()); known {
 			d.mu.Unlock()
 			return has
 		}
@@ -228,90 +264,213 @@ func (d *IPv6Detector) finishIPv6Flight(host string, flight *ipv6Flight) {
 	d.mu.Unlock()
 }
 
-// CachedHasIPv6 answers from literals and the TTL cache only; it never performs
-// a DNS lookup and never blocks on one. known is false when the host is neither
-// a literal nor a fresh cache entry, letting the UI show a "checking" state and
-// schedule a background HasIPv6 call.
-func (d *IPv6Detector) CachedHasIPv6(rawURL string) (hasIPv6 bool, known bool) {
-	hasIPv6, known, _ = d.CachedHasIPv6Until(rawURL)
-	return
-}
-
-// CachedHasIPv6Until also returns the deadline of a cached hostname answer.
+// CachedHasIPv6Until answers from literals and the TTL cache only (never
+// performing DNS) and returns the deadline of a cached hostname answer.
 // Literal addresses have no cache deadline.
 func (d *IPv6Detector) CachedHasIPv6Until(rawURL string) (hasIPv6 bool, known bool, expires time.Time) {
-	if d == nil {
+	if d == nil || rawURL == "" {
 		return false, false, time.Time{}
 	}
-	rawHost := ipv6HostFromURL(rawURL)
-	if rawHost == "" {
-		return false, false, time.Time{}
-	}
-	if addr, err := netip.ParseAddr(rawHost); err == nil {
-		return addr.Is6() && !addr.Is4In6(), true, time.Time{}
-	}
-
-	host := ipv6NormalizeHost(rawHost)
-	if host == "" {
-		return false, false, time.Time{}
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Is6() && !addr.Is4In6(), true, time.Time{}
+	var host string
+	if h, hasUpper, isLiteral, isIPv6, ok := fastHTTPURLHostInfo(rawURL); ok {
+		if isLiteral {
+			return isIPv6, true, time.Time{}
+		}
+		if hasUpper {
+			host = strings.ToLower(h)
+		} else {
+			host = h
+		}
+	} else {
+		rawHost := ipv6HostFromURL(rawURL)
+		if rawHost == "" {
+			return false, false, time.Time{}
+		}
+		var isLiteral, isIPv6 bool
+		host, isLiteral, isIPv6 = parseNormalizedHostOrIP(rawHost)
+		if isLiteral {
+			return isIPv6, true, time.Time{}
+		}
+		if host == "" {
+			return false, false, time.Time{}
+		}
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.defaultsLocked()
-	return d.cachedValueLocked(host)
+	if !d.initialized {
+		d.defaultsLocked()
+	}
+	hasIPv6, known, expires = d.cachedValueLocked(host, d.now())
+	d.mu.Unlock()
+	return hasIPv6, known, expires
+}
+
+// CachedHasIPv6Hosts classifies a batch of hostnames or IP literals under a
+// single mutex acquisition and clock read, returning a slice parallel to hosts
+// containing IPv6LookupUnknown, IPv6LookupFalse, or IPv6LookupTrue. If now is
+// zero, the detector's clock is sampled once.
+func (d *IPv6Detector) CachedHasIPv6Hosts(hosts []string, now time.Time) []uint8 {
+	if len(hosts) == 0 {
+		return nil
+	}
+	out := make([]uint8, len(hosts))
+	if d == nil {
+		return out
+	}
+	d.mu.Lock()
+	if !d.initialized {
+		d.defaultsLocked()
+	}
+	if now.IsZero() {
+		now = d.now()
+	}
+	var prevRaw string
+	var prevState uint8
+	for i, rawHost := range hosts {
+		if rawHost == "" {
+			continue
+		}
+		if i > 0 && rawHost == prevRaw {
+			out[i] = prevState
+			continue
+		}
+		state := d.lookupHostStateLocked(rawHost, now)
+		out[i] = state
+		prevRaw = rawHost
+		prevState = state
+	}
+	d.mu.Unlock()
+	return out
+}
+
+func (d *IPv6Detector) lookupHostStateLocked(rawHost string, now time.Time) uint8 {
+	// Fast path: cached keys are always canonical lowercase hostnames (never IP literals).
+	if entry, ok := d.cache[rawHost]; ok {
+		if !now.Before(entry.expires) {
+			d.lruRemoveLocked(entry)
+			delete(d.cache, rawHost)
+			return IPv6LookupUnknown
+		}
+		if entry.hasIPv6 {
+			return IPv6LookupTrue
+		}
+		return IPv6LookupFalse
+	}
+	host, isLiteral, isIPv6 := parseNormalizedHostOrIP(rawHost)
+	if isLiteral {
+		if isIPv6 {
+			return IPv6LookupTrue
+		}
+		return IPv6LookupFalse
+	}
+	if host == "" || host == rawHost {
+		return IPv6LookupUnknown
+	}
+	entry, ok := d.cache[host]
+	if !ok {
+		return IPv6LookupUnknown
+	}
+	if !now.Before(entry.expires) {
+		d.lruRemoveLocked(entry)
+		delete(d.cache, host)
+		return IPv6LookupUnknown
+	}
+	if entry.hasIPv6 {
+		return IPv6LookupTrue
+	}
+	return IPv6LookupFalse
+}
+
+func (d *IPv6Detector) lruPushFrontLocked(e *ipv6CacheEntry) {
+	e.prev = nil
+	e.next = d.head
+	if d.head != nil {
+		d.head.prev = e
+	} else {
+		d.tail = e
+	}
+	d.head = e
+}
+
+func (d *IPv6Detector) lruRemoveLocked(e *ipv6CacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if d.head == e {
+		d.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if d.tail == e {
+		d.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (d *IPv6Detector) lruMoveToFrontLocked(e *ipv6CacheEntry) {
+	if d.head == e {
+		return
+	}
+	d.lruRemoveLocked(e)
+	d.lruPushFrontLocked(e)
 }
 
 // cachedValueLocked returns a fresh cached answer, evicting an expired entry.
-func (d *IPv6Detector) cachedValueLocked(host string) (bool, bool, time.Time) {
-	now := d.now()
+func (d *IPv6Detector) cachedValueLocked(host string, now time.Time) (bool, bool, time.Time) {
 	entry, ok := d.cache[host]
 	if !ok {
 		return false, false, time.Time{}
 	}
 	if !now.Before(entry.expires) {
+		d.lruRemoveLocked(entry)
 		delete(d.cache, host)
 		return false, false, time.Time{}
 	}
 	return entry.hasIPv6, true, entry.expires
 }
 
-// storeResultLocked inserts an answer, purging expired entries and evicting the
-// entry closest to expiry only when adding a new key would reach capacity.
+// storeResultLocked inserts an answer, purging expired tail entries and
+// evicting the oldest entry in O(1) when adding a new key would reach capacity.
 func (d *IPv6Detector) storeResultLocked(host string, hasIPv6 bool, ttl time.Duration) {
 	now := d.now()
-	if _, exists := d.cache[host]; !exists && len(d.cache) >= d.maxEntries {
-		d.evictLocked(now)
-	}
-	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(ttl)}
-}
-
-// evictLocked drops expired entries and shrinks the cache below maxEntries so
-// the following insert cannot exceed the bound.
-func (d *IPv6Detector) evictLocked(now time.Time) {
-	if len(d.cache) < d.maxEntries {
+	if existing, exists := d.cache[host]; exists {
+		existing.hasIPv6 = hasIPv6
+		existing.expires = now.Add(ttl)
+		d.lruMoveToFrontLocked(existing)
 		return
 	}
-	for host, entry := range d.cache {
-		if !now.Before(entry.expires) {
-			delete(d.cache, host)
-		}
+	var recycled *ipv6CacheEntry
+	if len(d.cache) >= d.maxEntries {
+		recycled = d.evictLocked(now)
 	}
-	for len(d.cache) >= d.maxEntries {
-		oldestHost := ""
-		var oldestExpiry time.Time
-		for host, entry := range d.cache {
-			if oldestHost == "" || entry.expires.Before(oldestExpiry) {
-				oldestHost, oldestExpiry = host, entry.expires
-			}
-		}
-		if oldestHost == "" {
-			return
-		}
-		delete(d.cache, oldestHost)
+	if recycled == nil {
+		recycled = &ipv6CacheEntry{}
 	}
+	recycled.host = host
+	recycled.hasIPv6 = hasIPv6
+	recycled.expires = now.Add(ttl)
+	recycled.prev = nil
+	recycled.next = nil
+	d.cache[host] = recycled
+	d.lruPushFrontLocked(recycled)
+}
+
+// evictLocked drops expired tail entries and shrinks the cache below maxEntries
+// in O(1) amortized time, returning one recycled entry node when evicted.
+func (d *IPv6Detector) evictLocked(now time.Time) *ipv6CacheEntry {
+	var recycled *ipv6CacheEntry
+	for d.tail != nil && !now.Before(d.tail.expires) {
+		victim := d.tail
+		d.lruRemoveLocked(victim)
+		delete(d.cache, victim.host)
+		recycled = victim
+	}
+	for len(d.cache) >= d.maxEntries && d.tail != nil {
+		victim := d.tail
+		d.lruRemoveLocked(victim)
+		delete(d.cache, victim.host)
+		recycled = victim
+	}
+	return recycled
 }
 
 // ipv6ContainsUsableAddr reports whether any resolved address is genuine IPv6.
@@ -437,66 +596,167 @@ func ipv6LiteralHost(authority string) string {
 	return addr.String()
 }
 
-// fastHTTPURLHost extracts the hostname from a plain http:// or https:// URL
-// without calling url.Parse. Any non-trivial syntax (brackets, userinfo,
-// percent escapes, control bytes, non-numeric port) returns ("", false) so the
-// caller falls back to full url.Parse + IPv6 literal handling.
-func fastHTTPURLHost(s string) (string, bool) {
-	var rest string
-	switch {
-	case len(s) > 7 && strings.EqualFold(s[:7], "http://"):
-		rest = s[7:]
-	case len(s) > 8 && strings.EqualFold(s[:8], "https://"):
-		rest = s[8:]
-	default:
-		return "", false
+const (
+	fastURLBadTail uint8 = 1 << iota
+	fastURLBadAuth
+	fastURLAuthEnd
+	fastURLHexOrIPv6
+	fastURLDigit
+	fastURLUpper
+)
+
+var fastURLCharFlags = func() [256]uint8 {
+	var t [256]uint8
+	for c := range 256 {
+		if c <= ' ' || c >= 0x7f {
+			t[c] |= fastURLBadTail | fastURLBadAuth
+		}
 	}
+	for _, c := range []byte{'%', '"', '<', '>', '\\', '^', '`', '{', '|', '}'} {
+		t[c] |= fastURLBadTail | fastURLBadAuth
+	}
+	for _, c := range []byte{'@', '[', ']'} {
+		t[c] |= fastURLBadAuth
+	}
+	t['/'] |= fastURLAuthEnd
+	t['?'] |= fastURLAuthEnd
+	t['#'] |= fastURLAuthEnd
+	for c := '0'; c <= '9'; c++ {
+		t[c] |= fastURLDigit | fastURLHexOrIPv6
+	}
+	for c := 'a'; c <= 'f'; c++ {
+		t[c] |= fastURLHexOrIPv6
+	}
+	for c := 'A'; c <= 'F'; c++ {
+		t[c] |= fastURLHexOrIPv6
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] |= fastURLUpper
+	}
+	t[':'] |= fastURLHexOrIPv6
+	t['.'] |= fastURLHexOrIPv6
+	return t
+}()
+
+// FastHTTPURLHost extracts the hostname from a plain http:// or https:// URL
+// (including bracketed IPv6 literals without zone IDs) without calling url.Parse
+// or allocating. Any non-trivial syntax (userinfo, zone IDs, percent escapes,
+// control bytes, non-numeric port, non-HTTP scheme) returns ("", false) so the
+// caller can fall back to full url.Parse handling.
+func FastHTTPURLHost(rawURL string) (host string, ok bool) {
+	host, _, _, _, ok = fastHTTPURLHostInfo(rawURL)
+	return host, ok
+}
+
+func fastHTTPURLHost(s string) (string, bool) {
+	host, _, _, _, ok := fastHTTPURLHostInfo(s)
+	return host, ok
+}
+
+// fastHTTPURLHostInfo extracts the hostname from a plain http:// or https:// URL
+// in a single table-driven pass without calling url.Parse or allocating.
+func fastHTTPURLHostInfo(s string) (host string, hasUpper, isLiteral, isIPv6, ok bool) {
+	if len(s) <= 7 || (s[0] != 'h' && s[0] != 'H') {
+		return "", false, false, false, false
+	}
+	var rest string
+	if s[:7] == "http://" || strings.EqualFold(s[:7], "http://") {
+		rest = s[7:]
+	} else if len(s) > 8 && (s[:8] == "https://" || strings.EqualFold(s[:8], "https://")) {
+		rest = s[8:]
+	} else {
+		return "", false, false, false, false
+	}
+	if len(rest) == 0 {
+		return "", false, false, false, false
+	}
+
+	if rest[0] == '[' {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx <= 1 {
+			return "", false, false, false, false
+		}
+		literal := rest[1:closeIdx]
+		for i := 0; i < len(literal); i++ {
+			if fastURLCharFlags[literal[i]]&fastURLHexOrIPv6 == 0 {
+				return "", false, false, false, false
+			}
+		}
+		i := closeIdx + 1
+		if i < len(rest) && rest[i] == ':' {
+			i++
+			for i < len(rest) && fastURLCharFlags[rest[i]]&fastURLDigit != 0 {
+				i++
+			}
+		}
+		if i < len(rest) && fastURLCharFlags[rest[i]]&fastURLAuthEnd == 0 {
+			return "", false, false, false, false
+		}
+		for j := i; j < len(rest); j++ {
+			if fastURLCharFlags[rest[j]]&fastURLBadTail != 0 {
+				return "", false, false, false, false
+			}
+		}
+		addr, err := netip.ParseAddr(literal)
+		if err != nil || !addr.Is6() {
+			return "", false, false, false, false
+		}
+		return literal, false, true, !addr.Is4In6(), true
+	}
+
+	// Single scan across authority: detect end, bad chars, uppercase, IPv4 shape, and optional :port.
 	authEnd := len(rest)
+	colon := -1
+	allIPv4Chars := rest[0] >= '0' && rest[0] <= '9'
 	for i := 0; i < len(rest); i++ {
 		c := rest[i]
-		if c == '/' || c == '?' || c == '#' {
+		f := fastURLCharFlags[c]
+		if f&fastURLAuthEnd != 0 {
 			authEnd = i
 			break
 		}
-	}
-	// Verify tail has no control bytes or invalid percent escapes that would
-	// cause url.Parse to fail.
-	for i := authEnd; i < len(rest); i++ {
-		c := rest[i]
-		if c < 0x20 || c == 0x7f || c == '%' {
-			return "", false
-		}
-	}
-	auth := rest[:authEnd]
-	if auth == "" {
-		return "", false
-	}
-	colon := -1
-	for i := 0; i < len(auth); i++ {
-		c := auth[i]
-		if c <= ' ' || c >= 0x7f || c == '@' || c == '[' || c == ']' || c == '%' || c == '\\' {
-			return "", false
+		if f&fastURLBadAuth != 0 {
+			return "", false, false, false, false
 		}
 		if c == ':' {
 			if colon >= 0 {
-				return "", false
+				return "", false, false, false, false
 			}
 			colon = i
+			continue
 		}
-	}
-	host := auth
-	if colon >= 0 {
-		host = auth[:colon]
-		for i := colon + 1; i < len(auth); i++ {
-			if auth[i] < '0' || auth[i] > '9' {
-				return "", false
+		if colon >= 0 {
+			if f&fastURLDigit == 0 {
+				return "", false, false, false, false
+			}
+		} else {
+			if f&fastURLUpper != 0 {
+				hasUpper = true
+			}
+			if allIPv4Chars && f&fastURLDigit == 0 && c != '.' {
+				allIPv4Chars = false
 			}
 		}
 	}
-	if host == "" || len(host) > 253 {
-		return "", false
+	hostEnd := authEnd
+	if colon >= 0 {
+		hostEnd = colon
 	}
-	return host, true
+	if hostEnd == 0 || hostEnd > 253 {
+		return "", false, false, false, false
+	}
+	for i := authEnd; i < len(rest); i++ {
+		if fastURLCharFlags[rest[i]]&fastURLBadTail != 0 {
+			return "", false, false, false, false
+		}
+	}
+	host = rest[:hostEnd]
+	if allIPv4Chars && host[hostEnd-1] >= '0' && host[hostEnd-1] <= '9' {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return host, false, true, addr.Is6() && !addr.Is4In6(), true
+		}
+	}
+	return host, hasUpper, false, false, true
 }
 
 // validIPv6Host rejects empty, over-long and URL-delimiter-bearing hostnames.

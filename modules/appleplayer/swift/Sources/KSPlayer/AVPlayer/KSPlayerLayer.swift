@@ -5,15 +5,11 @@
 //  Created by kintan on 16/4/28.
 //
 //
+import AppKit
 import AVFoundation
 import AVKit
 import MediaPlayer
 import os
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-#endif
 
 /**
  Player status emun
@@ -89,11 +85,9 @@ open class KSPlayerLayer: NSObject {
     public var isPipActive = false {
         didSet {
             guard isPipActive != oldValue else { return }
-            #if os(macOS)
             runOnMainThread { [weak self] in
                 self?.updateDisplaySleepAssertion()
             }
-            #endif
             guard !suppressPipActiveObserverAction else { return }
             if #available(tvOS 14.0, *) {
                 guard let pipController = player.pipController else {
@@ -141,21 +135,10 @@ open class KSPlayerLayer: NSObject {
                 guard let self else { return }
                 self.interruptionResumeRecord = nil
                 if let oldView = oldValue.view, let superview = oldView.superview, let view = player.view {
-                    #if canImport(UIKit)
-                    superview.insertSubview(view, belowSubview: oldView)
-                    view.translatesAutoresizingMaskIntoConstraints = false
-                    NSLayoutConstraint.activate([
-                        view.topAnchor.constraint(equalTo: superview.topAnchor),
-                        view.leadingAnchor.constraint(equalTo: superview.leadingAnchor),
-                        view.bottomAnchor.constraint(equalTo: superview.bottomAnchor),
-                        view.trailingAnchor.constraint(equalTo: superview.trailingAnchor),
-                    ])
-                    #else
                     view.translatesAutoresizingMaskIntoConstraints = true
                     view.autoresizingMask = [.width, .height]
                     view.frame = superview.bounds
                     superview.addSubview(view, positioned: .below, relativeTo: oldView)
-                    #endif
                 }
                 oldValue.view?.removeFromSuperview()
             }
@@ -367,7 +350,6 @@ open class KSPlayerLayer: NSObject {
     private var isAutoPlay: Bool
     // Pause changes playback intent even before this engine has been opened.
     private var hasStartedPreparing = false
-    #if os(macOS)
     @MainActor package var managesDisplaySleep = true {
         didSet { updateDisplaySleepAssertion() }
     }
@@ -380,7 +362,6 @@ open class KSPlayerLayer: NSObject {
     @MainActor public var isPictureInPictureActive = false {
         didSet { updateDisplaySleepAssertion() }
     }
-    #endif
     private var isWirelessRouteActive = false
     private var bufferedCount = 0
     private var pendingSeekTime: TimeInterval?
@@ -409,19 +390,6 @@ open class KSPlayerLayer: NSObject {
         if isAutoPlay {
             prepareToPlay()
         }
-        #if canImport(UIKit)
-        runOnMainThread { [weak self] in
-            guard let self else { return }
-            NotificationCenter.default.addObserver(self, selector: #selector(enterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
-            NotificationCenter.default.addObserver(self, selector: #selector(enterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
-        }
-        #if !os(xrOS)
-        NotificationCenter.default.addObserver(self, selector: #selector(wirelessRouteActiveDidChange(notification:)), name: .MPVolumeViewWirelessRouteActiveDidChange, object: nil)
-        #endif
-        #endif
-        #if !os(macOS)
-        NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted), name: AVAudioSession.interruptionNotification, object: nil)
-        #else
         runOnMainThread { [weak self] in
             guard let self else { return }
             self.appHidden = NSApp?.isHidden ?? false
@@ -433,7 +401,6 @@ open class KSPlayerLayer: NSObject {
             distributed.addObserver(self, selector: #selector(screenLockChanged(_:)), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
             self.updateDisplaySleepAssertion()
         }
-        #endif
     }
 
     static func firstPlayerType(
@@ -452,19 +419,13 @@ open class KSPlayerLayer: NSObject {
     }
 
     deinit {
-        #if os(macOS)
         if holdsSleepAssertion {
             DisplaySleepAssertion.release()
         }
-        #endif
         timer?.invalidate()
-        if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
-            player.pipController?.contentSource = nil
-        }
+        player.pipController?.contentSource = nil
         NotificationCenter.default.removeObserver(self)
-        #if os(macOS)
         DistributedNotificationCenter.default().removeObserver(self)
-        #endif
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             MPRemoteCommandCenter.shared().playCommand.removeTarget(nil)
@@ -512,18 +473,12 @@ open class KSPlayerLayer: NSObject {
 
     package func setPlaybackSleepPrevention(_ enabled: Bool) {
         runOnMainThread { [weak self] in
-            #if os(macOS)
             guard let self else { return }
             self.sleepPreventionRequested = enabled
             self.updateDisplaySleepAssertion()
-            #else
-            guard self != nil else { return }
-            UIApplication.shared.isIdleTimerDisabled = enabled
-            #endif
         }
     }
 
-    #if os(macOS)
     @MainActor
     public func setPlaybackWindow(_ window: NSWindow?) {
         let center = NotificationCenter.default
@@ -603,7 +558,6 @@ open class KSPlayerLayer: NSObject {
             DisplaySleepAssertion.release()
         }
     }
-    #endif
 
     open func play() {
         playbackIntent.submit(.playing) { [weak self] intent in
@@ -872,7 +826,6 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         let generation = stopGeneration.withLock { $0 }
         state = .readyToPlay
         guard player === self.player, stopGeneration.withLock({ $0 == generation }), !playbackIntent.isStopping else { return }
-        #if os(macOS)
         runOnMainThread { [weak self] in
             guard let self else { return }
             if let window = player.view?.window, options.automaticWindowResize {
@@ -886,14 +839,6 @@ extension KSPlayerLayer: MediaPlayerDelegate {
                 }
             }
         }
-        #endif
-        #if !os(macOS) && !os(tvOS)
-        if #available(iOS 14.2, *) {
-            if options.canStartPictureInPictureAutomaticallyFromInline {
-                player.pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-            }
-        }
-        #endif
         if options.registerRemoteControll {
             updateNowPlayingInfo()
         }
@@ -1087,7 +1032,6 @@ extension KSPlayerLayer: AVPictureInPictureControllerDelegate {
             completionHandler(false)
             return
         }
-        #if os(macOS)
         guard let window = player.view?.window else {
             completionHandler(false)
             return
@@ -1096,7 +1040,6 @@ extension KSPlayerLayer: AVPictureInPictureControllerDelegate {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
-        #endif
         isPipActive = false
         completionHandler(true)
     }
@@ -1273,40 +1216,6 @@ extension KSPlayerLayer {
         }
     }
 
-    @objc private func enterBackground() {
-        guard state.isPlaying, !player.isExternalPlaybackActive else {
-            return
-        }
-        if #available(tvOS 14.0, *), player.pipController?.isPictureInPictureActive == true {
-            return
-        }
-
-        if KSOptions.canBackgroundPlay {
-            player.enterBackground()
-            return
-        }
-        pause()
-    }
-
-    @objc private func enterForeground() {
-        if KSOptions.canBackgroundPlay {
-            player.enterForeground()
-        }
-    }
-
-    #if canImport(UIKit) && !os(xrOS)
-    @MainActor
-    @objc private func wirelessRouteActiveDidChange(notification: Notification) {
-        guard let volumeView = notification.object as? MPVolumeView, isWirelessRouteActive != volumeView.isWirelessRouteActive else { return }
-        if volumeView.isWirelessRouteActive {
-            if !player.allowsExternalPlayback {
-                isWirelessRouteActive = true
-            }
-            player.usesExternalPlaybackWhileExternalScreenIsActive = true
-        }
-        isWirelessRouteActive = volumeView.isWirelessRouteActive
-    }
-    #endif
     func handleAudioInterruptionBegan() {
         runOnMainThread { [weak self] in
             self?.handleAudioInterruptionBeganOnMainThread()
@@ -1359,31 +1268,4 @@ extension KSPlayerLayer {
             self.play()
         }
     }
-
-    #if !os(macOS)
-    @objc private func audioInterrupted(notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeValue)
-        else {
-            return
-        }
-        switch type {
-        case .began:
-            handleAudioInterruptionBegan()
-
-        case .ended:
-            let shouldResume: Bool
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsValue).contains(.shouldResume)
-            } else {
-                shouldResume = false
-            }
-            handleAudioInterruptionEnded(shouldResume: shouldResume)
-
-        default:
-            break
-        }
-    }
-    #endif
 }

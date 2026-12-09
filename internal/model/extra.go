@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/http/httpguts"
+
+	"binggantv/internal/netx"
 )
 
 // Additional channel dictionary keys for split audio/video fusion and delay calibration (APTV Ch. 3.3 & 7.4).
@@ -1135,52 +1137,8 @@ func RedactXtreamStreamPath(path string) string {
 // host:port (or [ipv6]:port) gets that scheme, conflicting protocol families
 // are rejected, and SOCKS5 requires a port.
 func normalizeShareProxyURL(proxyType, raw string) (string, bool) {
-	addr := strings.TrimSpace(raw)
-	if addr == "" || hasDeepLinkControls(addr) || strings.ContainsAny(addr, " \t\r\n") {
-		return "", false
-	}
-	pt := strings.ToUpper(strings.TrimSpace(proxyType))
-	full := addr
-	if !strings.Contains(full, "://") {
-		if pt == "" {
-			return "", false
-		}
-		defaultScheme := "http"
-		switch pt {
-		case "HTTPS", "SOCKS5", "SOCKS5H":
-			defaultScheme = strings.ToLower(pt)
-		}
-		full = defaultScheme + "://" + full
-	}
-	u, err := url.Parse(full)
-	if err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return "", false
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return "", false
-	}
-	schemeLower := strings.ToLower(u.Scheme)
-	switch schemeLower {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return "", false
-	}
-	switch pt {
-	case "SOCKS5", "SOCKS5H":
-		if schemeLower != "socks5" && schemeLower != "socks5h" {
-			return "", false
-		}
-	case "HTTP", "HTTPS":
-		if schemeLower != "http" && schemeLower != "https" {
-			return "", false
-		}
-	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n <= 0 || n > 65535 {
-			return "", false
-		}
-	} else if pt != "" && strings.HasPrefix(schemeLower, "socks5") {
+	u, kind := netx.ParseProxyURL(proxyType, raw, netx.ProxyURLOptions{RejectControls: true})
+	if kind != netx.ProxyValid {
 		return "", false
 	}
 	return u.String(), true
@@ -1309,7 +1267,9 @@ func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, ref
 	return ua, referer, block, meta, nil
 }
 
-var shareSemicolonValueHeaders = map[string]struct{}{
+// semicolonValueHeaders are HTTP headers whose standard syntax natively uses ';'
+// inside a single header value (cookie pairs, media-type parameters, link params, etc.).
+var semicolonValueHeaders = map[string]struct{}{
 	"cookie":                    {},
 	"content-type":              {},
 	"content-disposition":       {},
@@ -1323,7 +1283,16 @@ var shareSemicolonValueHeaders = map[string]struct{}{
 	"strict-transport-security": {},
 }
 
-func splitShareHeaderKV(seg string) (string, string, byte, bool) {
+// IsSemicolonValueHeader reports whether name is an HTTP header whose standard
+// value syntax natively contains ';' separators.
+func IsSemicolonValueHeader(name string) bool {
+	_, ok := semicolonValueHeaders[strings.ToLower(name)]
+	return ok
+}
+
+// SplitCustomHeaderKV splits a single header assignment at the earliest valid '='
+// or ':' delimiter, returning key, value, delimiter ('=' or ':'), and ok.
+func SplitCustomHeaderKV(seg string) (string, string, byte, bool) {
 	eqIdx := strings.IndexByte(seg, '=')
 	colIdx := strings.IndexByte(seg, ':')
 	var delim byte
@@ -1346,12 +1315,23 @@ func splitShareHeaderKV(seg string) (string, string, byte, bool) {
 	return k, v, delim, true
 }
 
-func visitShareHeaderLine(line string, visit func(name, value string)) {
+// CustomHeaderLineOptions configures optional extensions when visiting
+// semicolon-delimited custom header assignments on a single line.
+type CustomHeaderLineOptions struct {
+	CutSegment          func(line string) (segment, rest string, found bool)
+	IsParamContinuation func(headerName, paramKey string, delim byte) bool
+	PreserveRestSpacing bool
+}
+
+// VisitCustomHeaderLine parses a single header line (colon assignment or
+// semicolon-delimited '=' assignments) and invokes visit for each entry.
+func VisitCustomHeaderLine(line string, opts CustomHeaderLineOptions, visit func(name, value string)) {
 	line = strings.Trim(line, " \t")
 	if line == "" {
 		return
 	}
-	if name, value, delim, ok := splitShareHeaderKV(line); ok && delim == ':' {
+	// A colon assignment treats the remainder of the line as its value.
+	if name, value, delim, ok := SplitCustomHeaderKV(line); ok && delim == ':' {
 		visit(name, value)
 		return
 	}
@@ -1365,13 +1345,27 @@ func visitShareHeaderLine(line string, visit func(name, value string)) {
 		visit(name, value)
 	}
 	for line != "" {
-		segment, rest, _ := strings.Cut(line, ";")
-		line = strings.Trim(rest, " \t")
-		segment = strings.Trim(segment, " \t")
+		var rawSegment, rawRest string
+		if opts.CutSegment != nil {
+			rawSegment, rawRest, _ = opts.CutSegment(line)
+			line = rawRest
+		} else {
+			rawSegment, rawRest, _ = strings.Cut(line, ";")
+			line = strings.Trim(rawRest, " \t")
+		}
+		segment := strings.Trim(rawSegment, " \t")
 		if segment == "" {
 			continue
 		}
-		key, val, _, ok := splitShareHeaderKV(segment)
+		key, val, delim, ok := SplitCustomHeaderKV(segment)
+		if ok && name != "" && opts.IsParamContinuation != nil && opts.IsParamContinuation(name, key, delim) {
+			if continuation.Len() == 0 {
+				continuation.WriteString(value)
+			}
+			continuation.WriteByte(';')
+			continuation.WriteString(strings.TrimRight(rawSegment, " \t"))
+			continue
+		}
 		if !ok && name != "" {
 			if continuation.Len() == 0 {
 				continuation.WriteString(value)
@@ -1388,12 +1382,21 @@ func visitShareHeaderLine(line string, visit func(name, value string)) {
 			continue
 		}
 		name, value = key, val
-		if _, wholeLine := shareSemicolonValueHeaders[strings.ToLower(key)]; wholeLine {
-			if line != "" {
-				if value != "" {
-					value += "; "
+		if IsSemicolonValueHeader(key) {
+			trimmedRest := strings.Trim(rawRest, " \t")
+			if trimmedRest != "" {
+				if opts.PreserveRestSpacing {
+					if value != "" {
+						value += ";" + strings.TrimRight(rawRest, " \t")
+					} else {
+						value = trimmedRest
+					}
+				} else {
+					if value != "" {
+						value += "; "
+					}
+					value += trimmedRest
 				}
-				value += line
 			}
 			break
 		}
@@ -1428,7 +1431,7 @@ func parseShareHeaderBlockMap(raw string) (map[string]string, error) {
 	keyByLower := make(map[string]string)
 	var parseErr error
 	for _, line := range strings.Split(normalized, "\n") {
-		visitShareHeaderLine(line, func(name, value string) {
+		VisitCustomHeaderLine(line, CustomHeaderLineOptions{}, func(name, value string) {
 			if parseErr != nil {
 				return
 			}

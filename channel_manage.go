@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,6 +67,49 @@ func (a *app) resolveUA(raw string) string {
 	return s
 }
 
+// channelHasOwnProxyOverride reports whether ch carries per-channel proxy fields or
+// detached source credentials that prevent reusing a config-level proxy resolution.
+func channelHasOwnProxyOverride(cfg *model.Config, ch model.Channel) bool {
+	return ch[model.KeySOCKS5Proxy] != "" ||
+		ch[model.KeyHTTPProxy] != "" ||
+		ch[model.KeySourceProxyID] != "" ||
+		ch[model.KeySourceDirectProxy] != "" ||
+		source.IsDetachedSourceSnapshot(cfg, ch)
+}
+
+func (a *app) resolveUserProxyURL(proxyID, missingFmt string) (string, error) {
+	for _, p := range a.userProxies {
+		if p.ID == proxyID {
+			u, err := source.ParseProxyURL(p.Type, p.URLString())
+			if err != nil {
+				return "", err
+			}
+			return u.String(), nil
+		}
+	}
+	return "", fmt.Errorf(missingFmt, proxyID)
+}
+
+// resolveProxyURLForConfig resolves the config/global proxy tier shared by channels
+// without per-channel proxy overrides.
+func (a *app) resolveProxyURLForConfig(cfg *model.Config) (string, error) {
+	if cfg != nil && cfg.DirectProxy() {
+		return "", nil
+	}
+	if cfg != nil && strings.TrimSpace(cfg.ProxyID) != "" {
+		return a.resolveUserProxyURL(cfg.ProxyID, "配置绑定的代理 %q 不存在或已被删除")
+	}
+	if a.settings.useCustomProxy {
+		proxyType, proxyAddr := a.resolveGlobalProxyTypeAddr()
+		u, err := source.ParseProxyURL(proxyType, proxyAddr)
+		if err != nil {
+			return "", err
+		}
+		return u.String(), nil
+	}
+	return "", nil
+}
+
 // resolveProxyURLForChannel returns the effective proxy URL for a channel + config pair
 // following APTV Ch. 4.11 inheritance: channel proxy > config.ProxyID > global custom proxy > "".
 // Any configured proxy that is malformed fails closed with a non-nil error instead of falling back to direct access.
@@ -90,44 +132,12 @@ func (a *app) resolveProxyURLForChannel(cfg *model.Config, ch model.Channel) (st
 		return u.String(), nil
 	}
 	if srcPID := strings.TrimSpace(ch[model.KeySourceProxyID]); srcPID != "" {
-		for _, p := range a.userProxies {
-			if p.ID == srcPID {
-				u, err := source.ParseProxyURL(p.Type, p.URLString())
-				if err != nil {
-					return "", err
-				}
-				return u.String(), nil
-			}
-		}
-		return "", fmt.Errorf("渠道绑定的代理 %q 不存在或已被删除", srcPID)
+		return a.resolveUserProxyURL(srcPID, "渠道绑定的代理 %q 不存在或已被删除")
 	}
 	if strings.TrimSpace(ch[model.KeySourceDirectProxy]) == "1" {
 		return "", nil
 	}
-	if cfg != nil && cfg.DirectProxy() {
-		return "", nil
-	}
-	if cfg != nil && strings.TrimSpace(cfg.ProxyID) != "" {
-		for _, p := range a.userProxies {
-			if p.ID == cfg.ProxyID {
-				u, err := source.ParseProxyURL(p.Type, p.URLString())
-				if err != nil {
-					return "", err
-				}
-				return u.String(), nil
-			}
-		}
-		return "", fmt.Errorf("配置绑定的代理 %q 不存在或已被删除", cfg.ProxyID)
-	}
-	if a.settings.useCustomProxy {
-		proxyType, proxyAddr := a.resolveGlobalProxyTypeAddr()
-		u, err := source.ParseProxyURL(proxyType, proxyAddr)
-		if err != nil {
-			return "", err
-		}
-		return u.String(), nil
-	}
-	return "", nil
+	return a.resolveProxyURLForConfig(cfg)
 }
 
 // disableSystemProxyForChannel reports whether ambient HTTP_PROXY/HTTPS_PROXY must be bypassed
@@ -549,38 +559,14 @@ var metadataHosts = map[string]bool{
 }
 
 var (
-	logoNAT64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
 	logoLocalNAT64       = netip.MustParsePrefix("64:ff9b:1::/48")
-	logoIPv4Translated   = netip.MustParsePrefix("::ffff:0:0:0/96")
-	logoIPv4Compatible   = netip.MustParsePrefix("::/96")
-	logoSixToFour        = netip.MustParsePrefix("2002::/16")
 	teredoPrefix         = netip.MustParsePrefix("2001::/32")
 	ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
 )
 
 // unwrapLogoEmbeddedIPv4s extracts IPv4 addresses from transition formats with fixed layouts.
-func unwrapLogoEmbeddedIPv4s(addr netip.Addr) [3]netip.Addr {
-	var embedded [3]netip.Addr
-	if !addr.Is6() || addr.Is4In6() {
-		return embedded
-	}
-	b := addr.As16()
-	switch {
-	case logoNAT64WellKnown.Contains(addr), logoIPv4Translated.Contains(addr),
-		logoIPv4Compatible.Contains(addr) && !addr.IsUnspecified() && !addr.IsLoopback():
-		embedded[0] = netip.AddrFrom4([4]byte(b[12:16]))
-	case logoSixToFour.Contains(addr):
-		embedded[0] = netip.AddrFrom4([4]byte(b[2:6]))
-	case teredoPrefix.Contains(addr):
-		// Teredo carries the server address and the bitwise-complemented client address.
-		embedded[0] = netip.AddrFrom4([4]byte(b[4:8]))
-		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
-	}
-	// An ISATAP interface ID can coexist with another transition prefix.
-	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
-		embedded[2] = netip.AddrFrom4([4]byte(b[12:16]))
-	}
-	return embedded
+func unwrapLogoEmbeddedIPv4s(addr netip.Addr) [6]netip.Addr {
+	return netx.UnwrapEmbeddedIPv4s(addr, netx.EmbeddedIPv4Standard)
 }
 
 // classifyLogoHost tiers a URL host name. Names without a known tier are
@@ -690,38 +676,7 @@ func classifyLogoIP(addr netip.Addr) logoHostTier {
 func parseLogoIP(host string) netip.Addr {
 	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr
-	}
-	parts := strings.SplitN(strings.ToLower(host), ".", 5)
-	if len(parts) > 4 {
-		return netip.Addr{}
-	}
-	var address uint32
-	for i, part := range parts {
-		base := 10
-		if strings.HasPrefix(part, "0x") {
-			base, part = 16, part[2:]
-		} else if len(part) > 1 && part[0] == '0' {
-			base = 8
-		}
-		value, err := strconv.ParseUint(part, base, 32)
-		if err != nil {
-			return netip.Addr{}
-		}
-		if i == len(parts)-1 {
-			if value >= 1<<(8*(5-len(parts))) {
-				return netip.Addr{}
-			}
-			address |= uint32(value)
-		} else {
-			if value > 255 {
-				return netip.Addr{}
-			}
-			address |= uint32(value) << (8 * (3 - i))
-		}
-	}
-	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)})
+	return netx.ParseHostIP(host)
 }
 
 // logoOriginTier grants LAN and loopback access to a configured local source. Favorites, history,
@@ -1297,139 +1252,120 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 		dstW, dstH = max(1, (srcW*maxDim+srcH/2)/srcH), maxDim
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	forEachBox := func(fn func(sx0, sy0, sx1, sy1, dstOff int)) *image.RGBA {
+		for dy := range dstH {
+			sy0 := b.Min.Y + dy*srcH/dstH
+			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
+			dstRow := dy * dst.Stride
+			for dx := range dstW {
+				sx0 := b.Min.X + dx*srcW/dstW
+				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+				fn(sx0, sy0, sx1, sy1, dstRow+dx*4)
+			}
+		}
+		return dst
+	}
 	switch s := src.(type) {
 	case *image.RGBA:
-		for dy := range dstH {
-			sy0 := b.Min.Y + dy*srcH/dstH
-			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-			dstRow := dy * dst.Stride
-			for dx := range dstW {
-				sx0 := b.Min.X + dx*srcW/dstW
-				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
-				var sr, sg, sb, sa uint64
-				for sy := sy0; sy < sy1; sy++ {
-					rowOff := (sy - s.Rect.Min.Y) * s.Stride
-					for sx := sx0; sx < sx1; sx++ {
-						off := rowOff + (sx-s.Rect.Min.X)*4
-						sr += uint64(s.Pix[off+0])
-						sg += uint64(s.Pix[off+1])
-						sb += uint64(s.Pix[off+2])
-						sa += uint64(s.Pix[off+3])
-					}
+		return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
+			var sr, sg, sb, sa uint64
+			for sy := sy0; sy < sy1; sy++ {
+				rowOff := (sy - s.Rect.Min.Y) * s.Stride
+				for sx := sx0; sx < sx1; sx++ {
+					off := rowOff + (sx-s.Rect.Min.X)*4
+					sr += uint64(s.Pix[off+0])
+					sg += uint64(s.Pix[off+1])
+					sb += uint64(s.Pix[off+2])
+					sa += uint64(s.Pix[off+3])
 				}
-				count := uint64((sx1 - sx0) * (sy1 - sy0))
-				half, off := count/2, dstRow+dx*4
-				dst.Pix[off+0] = uint8((sr + half) / count)
-				dst.Pix[off+1] = uint8((sg + half) / count)
-				dst.Pix[off+2] = uint8((sb + half) / count)
-				dst.Pix[off+3] = uint8((sa + half) / count)
 			}
-		}
-		return dst
+			count := uint64((sx1 - sx0) * (sy1 - sy0))
+			half := count / 2
+			dst.Pix[dstOff+0] = uint8((sr + half) / count)
+			dst.Pix[dstOff+1] = uint8((sg + half) / count)
+			dst.Pix[dstOff+2] = uint8((sb + half) / count)
+			dst.Pix[dstOff+3] = uint8((sa + half) / count)
+		})
 	case *image.NRGBA:
 		pix, minX, minY, stride := s.Pix, s.Rect.Min.X, s.Rect.Min.Y, s.Stride
-		for dy := range dstH {
-			sy0 := b.Min.Y + dy*srcH/dstH
-			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-			dstRow := dy * dst.Stride
-			for dx := range dstW {
-				sx0 := b.Min.X + dx*srcW/dstW
-				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
-				var sr, sg, sb, sa uint64
-				xOff0, xOff1 := (sx0-minX)*4, (sx1-minX)*4
-				for sy := sy0; sy < sy1; sy++ {
-					row := pix[(sy-minY)*stride:]
-					for off := xOff0; off < xOff1; off += 4 {
-						p := row[off : off+4 : off+4]
-						switch ca := uint32(p[3]); ca {
-						case 0:
-						case 0xff:
-							sr += uint64(p[0]) * 0x101
-							sg += uint64(p[1]) * 0x101
-							sb += uint64(p[2]) * 0x101
-							sa += 0xffff
-						default:
-							caScale := ca * 0x101
-							sr += uint64((uint32(p[0]) * caScale) / 0xff)
-							sg += uint64((uint32(p[1]) * caScale) / 0xff)
-							sb += uint64((uint32(p[2]) * caScale) / 0xff)
-							sa += uint64(caScale)
-						}
+		return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
+			var sr, sg, sb, sa uint64
+			xOff0, xOff1 := (sx0-minX)*4, (sx1-minX)*4
+			for sy := sy0; sy < sy1; sy++ {
+				row := pix[(sy-minY)*stride:]
+				for off := xOff0; off < xOff1; off += 4 {
+					p := row[off : off+4 : off+4]
+					switch ca := uint32(p[3]); ca {
+					case 0:
+					case 0xff:
+						sr += uint64(p[0]) * 0x101
+						sg += uint64(p[1]) * 0x101
+						sb += uint64(p[2]) * 0x101
+						sa += 0xffff
+					default:
+						caScale := ca * 0x101
+						sr += uint64((uint32(p[0]) * caScale) / 0xff)
+						sg += uint64((uint32(p[1]) * caScale) / 0xff)
+						sb += uint64((uint32(p[2]) * caScale) / 0xff)
+						sa += uint64(caScale)
 					}
 				}
-				writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 			}
-		}
-		return dst
+			writeBoxAvg16(dst.Pix, dstOff, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
+		})
 	case *image.YCbCr:
 		yPix, cbPix, crPix := s.Y, s.Cb, s.Cr
 		minX, minY, yStride, cStride, ratio := s.Rect.Min.X, s.Rect.Min.Y, s.YStride, s.CStride, s.SubsampleRatio
 		if ratio == image.YCbCrSubsampleRatio420 && minX >= 0 && minY >= 0 {
 			minX2, minY2 := minX>>1, minY>>1
-			for dy := range dstH {
-				sy0 := b.Min.Y + dy*srcH/dstH
-				sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-				dstRow := dy * dst.Stride
-				for dx := range dstW {
-					sx0 := b.Min.X + dx*srcW/dstW
-					sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
-					var sr, sg, sb uint64
-					for sy := sy0; sy < sy1; sy++ {
-						yRow := yPix[(sy-minY)*yStride:]
-						cRowOff := (sy>>1 - minY2) * cStride
-						cbRow, crRow := cbPix[cRowOff:], crPix[cRowOff:]
-						for sx := sx0; sx < sx1; {
-							ci := sx>>1 - minX2
-							cb1, cr1 := int32(cbRow[ci])-128, int32(crRow[ci])-128
-							rC, gC, bC := 91881*cr1, -22554*cb1-46802*cr1, 116130*cb1
-							for endPair := min(sx1, (sx|1)+1); sx < endPair; sx++ {
-								yy1 := int32(yRow[sx-minX]) * 0x10101
-								sr += clampYCbCr16(yy1 + rC)
-								sg += clampYCbCr16(yy1 + gC)
-								sb += clampYCbCr16(yy1 + bC)
-							}
-						}
-					}
-					writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
-				}
-			}
-			return dst
-		}
-		for dy := range dstH {
-			sy0 := b.Min.Y + dy*srcH/dstH
-			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-			dstRow := dy * dst.Stride
-			for dx := range dstW {
-				sx0 := b.Min.X + dx*srcW/dstW
-				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+			return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
 				var sr, sg, sb uint64
 				for sy := sy0; sy < sy1; sy++ {
-					yRow := (sy - minY) * yStride
-					cRow := (sy - minY) * cStride
-					if ratio == image.YCbCrSubsampleRatio420 || ratio == image.YCbCrSubsampleRatio440 || ratio == image.YCbCrSubsampleRatio410 {
-						cRow = (sy/2 - minY/2) * cStride
-					}
-					for sx := sx0; sx < sx1; sx++ {
-						var ci int
-						switch ratio {
-						case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422:
-							ci = cRow + (sx/2 - minX/2)
-						case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
-							ci = cRow + (sx/4 - minX/4)
-						default:
-							ci = cRow + (sx - minX)
+					yRow := yPix[(sy-minY)*yStride:]
+					cRowOff := (sy>>1 - minY2) * cStride
+					cbRow, crRow := cbPix[cRowOff:], crPix[cRowOff:]
+					for sx := sx0; sx < sx1; {
+						ci := sx>>1 - minX2
+						cb1, cr1 := int32(cbRow[ci])-128, int32(crRow[ci])-128
+						rC, gC, bC := 91881*cr1, -22554*cb1-46802*cr1, 116130*cb1
+						for endPair := min(sx1, (sx|1)+1); sx < endPair; sx++ {
+							yy1 := int32(yRow[sx-minX]) * 0x10101
+							sr += clampYCbCr16(yy1 + rC)
+							sg += clampYCbCr16(yy1 + gC)
+							sb += clampYCbCr16(yy1 + bC)
 						}
-						yy1 := int32(yPix[yRow+(sx-minX)]) * 0x10101
-						cb1, cr1 := int32(cbPix[ci])-128, int32(crPix[ci])-128
-						sr += clampYCbCr16(yy1 + 91881*cr1)
-						sg += clampYCbCr16(yy1 - 22554*cb1 - 46802*cr1)
-						sb += clampYCbCr16(yy1 + 116130*cb1)
 					}
 				}
-				writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
-			}
+				writeBoxAvg16(dst.Pix, dstOff, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
+			})
 		}
-		return dst
+		return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
+			var sr, sg, sb uint64
+			for sy := sy0; sy < sy1; sy++ {
+				yRow := (sy - minY) * yStride
+				cRow := (sy - minY) * cStride
+				if ratio == image.YCbCrSubsampleRatio420 || ratio == image.YCbCrSubsampleRatio440 || ratio == image.YCbCrSubsampleRatio410 {
+					cRow = (sy/2 - minY/2) * cStride
+				}
+				for sx := sx0; sx < sx1; sx++ {
+					var ci int
+					switch ratio {
+					case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422:
+						ci = cRow + (sx/2 - minX/2)
+					case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+						ci = cRow + (sx/4 - minX/4)
+					default:
+						ci = cRow + (sx - minX)
+					}
+					yy1 := int32(yPix[yRow+(sx-minX)]) * 0x10101
+					cb1, cr1 := int32(cbPix[ci])-128, int32(crPix[ci])-128
+					sr += clampYCbCr16(yy1 + 91881*cr1)
+					sg += clampYCbCr16(yy1 - 22554*cb1 - 46802*cr1)
+					sb += clampYCbCr16(yy1 + 116130*cb1)
+				}
+			}
+			writeBoxAvg16(dst.Pix, dstOff, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
+		})
 	case *image.Paletted:
 		if len(s.Palette) > 0 {
 			var pal [256][4]uint32
@@ -1443,51 +1379,35 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 				}
 			}
 			pix, minX, minY, stride := s.Pix, s.Rect.Min.X, s.Rect.Min.Y, s.Stride
-			for dy := range dstH {
-				sy0 := b.Min.Y + dy*srcH/dstH
-				sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-				dstRow := dy * dst.Stride
-				for dx := range dstW {
-					sx0 := b.Min.X + dx*srcW/dstW
-					sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
-					var sr, sg, sb, sa uint64
-					for sy := sy0; sy < sy1; sy++ {
-						rowOff := (sy - minY) * stride
-						for sx := sx0; sx < sx1; sx++ {
-							c := pal[pix[rowOff+(sx-minX)]]
-							sr += uint64(c[0])
-							sg += uint64(c[1])
-							sb += uint64(c[2])
-							sa += uint64(c[3])
-						}
+			return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
+				var sr, sg, sb, sa uint64
+				for sy := sy0; sy < sy1; sy++ {
+					rowOff := (sy - minY) * stride
+					for sx := sx0; sx < sx1; sx++ {
+						c := pal[pix[rowOff+(sx-minX)]]
+						sr += uint64(c[0])
+						sg += uint64(c[1])
+						sb += uint64(c[2])
+						sa += uint64(c[3])
 					}
-					writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 				}
-			}
-			return dst
+				writeBoxAvg16(dst.Pix, dstOff, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
+			})
 		}
 	}
-	for dy := range dstH {
-		sy0 := b.Min.Y + dy*srcH/dstH
-		sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
-		dstRow := dy * dst.Stride
-		for dx := range dstW {
-			sx0 := b.Min.X + dx*srcW/dstW
-			sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
-			var sr, sg, sb, sa uint64
-			for sy := sy0; sy < sy1; sy++ {
-				for sx := sx0; sx < sx1; sx++ {
-					cr, cg, cb, ca := src.At(sx, sy).RGBA()
-					sr += uint64(cr)
-					sg += uint64(cg)
-					sb += uint64(cb)
-					sa += uint64(ca)
-				}
+	return forEachBox(func(sx0, sy0, sx1, sy1, dstOff int) {
+		var sr, sg, sb, sa uint64
+		for sy := sy0; sy < sy1; sy++ {
+			for sx := sx0; sx < sx1; sx++ {
+				cr, cg, cb, ca := src.At(sx, sy).RGBA()
+				sr += uint64(cr)
+				sg += uint64(cg)
+				sb += uint64(cb)
+				sa += uint64(ca)
 			}
-			writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 		}
-	}
-	return dst
+		writeBoxAvg16(dst.Pix, dstOff, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
+	})
 }
 
 // readRemoteLogoBody reads a response body up to maxRemoteLogoBytes, so a stream that never
@@ -2025,21 +1945,26 @@ func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL s
 	return nil
 }
 
+func ensureBoundedMapSlot[V any](dst *map[string]V, key string, limit int) map[string]V {
+	if *dst == nil {
+		*dst = make(map[string]V)
+	}
+	if _, exists := (*dst)[key]; !exists && len(*dst) >= limit {
+		for k := range *dst {
+			delete(*dst, k)
+			break
+		}
+	}
+	return *dst
+}
+
 // recordRemoteLogoFailure updates retry state while remoteLogoMu is held.
 func (a *app) recordRemoteLogoFailure(cacheKey string, transient bool) {
 	delay := 60 * time.Second
 	if transient {
-		if a.remoteLogoFailCount == nil {
-			a.remoteLogoFailCount = make(map[string]int)
-		}
-		if len(a.remoteLogoFailCount) >= 256 && a.remoteLogoFailCount[cacheKey] == 0 {
-			for key := range a.remoteLogoFailCount {
-				delete(a.remoteLogoFailCount, key)
-				break
-			}
-		}
-		a.remoteLogoFailCount[cacheKey]++
-		failures := a.remoteLogoFailCount[cacheKey]
+		counts := ensureBoundedMapSlot(&a.remoteLogoFailCount, cacheKey, 256)
+		counts[cacheKey]++
+		failures := counts[cacheKey]
 		if failures == 1 {
 			delete(a.remoteLogoRetryAfter, cacheKey)
 			return
@@ -2049,16 +1974,7 @@ func (a *app) recordRemoteLogoFailure(cacheKey string, transient bool) {
 	} else {
 		delete(a.remoteLogoFailCount, cacheKey)
 	}
-	if a.remoteLogoRetryAfter == nil {
-		a.remoteLogoRetryAfter = make(map[string]time.Time)
-	}
-	if len(a.remoteLogoRetryAfter) >= 256 && a.remoteLogoRetryAfter[cacheKey].IsZero() {
-		for key := range a.remoteLogoRetryAfter {
-			delete(a.remoteLogoRetryAfter, key)
-			break
-		}
-	}
-	a.remoteLogoRetryAfter[cacheKey] = time.Now().Add(delay)
+	ensureBoundedMapSlot(&a.remoteLogoRetryAfter, cacheKey, 256)[cacheKey] = time.Now().Add(delay)
 }
 
 const (
@@ -3127,10 +3043,6 @@ func (a *app) requestChannelProbeKeyedSettled(cfg *model.Config, ch model.Channe
 	}
 }
 
-func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool) bool {
-	return a.requestChannelLatencySettled(ctx, cfg, ch, key, streamURL, ua, referer, headers, force, nil)
-}
-
 func (a *app) requestChannelLatencySettled(ctx context.Context, cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool, onSettled func()) bool {
 	client, err := a.httpClientForChannel(cfg, ch)
 	if err != nil {
@@ -3239,6 +3151,28 @@ func dlnaReceivedHistoryChannel(ch model.Channel, origin string) model.Channel {
 	return cp
 }
 
+func (a *app) findDLNAGuardProxy(rawURL string, requireLive bool) *dlnaGuardProxy {
+	matches := func(p *dlnaGuardProxy) bool {
+		return p != nil && p.localURL == rawURL && (!requireLive || p.live())
+	}
+	if v, ok := dlnaGuardProxies.Load(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && matches(p) {
+			return p
+		}
+	}
+	if ex := a.playerExtra(); ex != nil && matches(ex.dlnaReplayGuard) {
+		return ex.dlnaReplayGuard
+	}
+	if s, ok := a.lookupSplitState(); ok && s != nil {
+		for i := range s.slots {
+			if p := s.slots[i].dlnaReplayGuard; matches(p) {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
 // sanitizeDLNARecentlyPlayedChannel replaces the transient loopback guard URL a DLNA
 // cast or guarded replay opened with the renderer's raw URL. The guard proxy lives
 // only for the active cast or playback session, so persisting 127.0.0.1:<port>/p/
@@ -3251,20 +3185,8 @@ func (a *app) sanitizeDLNARecentlyPlayedChannel(ch model.Channel) model.Channel 
 	if raw == "" {
 		return ch
 	}
-	if v, ok := dlnaGuardProxies.Load(a); ok {
-		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.localURL == raw && p.originURL != "" {
-			return dlnaReceivedHistoryChannel(ch, p.originURL)
-		}
-	}
-	if ex := a.playerExtra(); ex != nil && ex.dlnaReplayGuard != nil && ex.dlnaReplayGuard.localURL == raw && ex.dlnaReplayGuard.originURL != "" {
-		return dlnaReceivedHistoryChannel(ch, ex.dlnaReplayGuard.originURL)
-	}
-	if s, ok := a.lookupSplitState(); ok && s != nil {
-		for i := range s.slots {
-			if p := s.slots[i].dlnaReplayGuard; p != nil && p.localURL == raw && p.originURL != "" {
-				return dlnaReceivedHistoryChannel(ch, p.originURL)
-			}
-		}
+	if p := a.findDLNAGuardProxy(raw, false); p != nil && p.originURL != "" {
+		return dlnaReceivedHistoryChannel(ch, p.originURL)
 	}
 	// A stopped proxy is dropped from dlnaGuardProxies before the record lands.
 	// Only an exact match against the loopback URL the receiver actually served
@@ -3292,25 +3214,7 @@ func (a *app) ownsDLNAGuardProxyURL(rawURL string) bool {
 		return false
 	}
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return false
-	}
-	if v, ok := dlnaGuardProxies.Load(a); ok {
-		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.live() && p.localURL == trimmed {
-			return true
-		}
-	}
-	if ex := a.playerExtra(); ex != nil && ex.dlnaReplayGuard != nil && ex.dlnaReplayGuard.live() && ex.dlnaReplayGuard.localURL == trimmed {
-		return true
-	}
-	if s, ok := a.lookupSplitState(); ok && s != nil {
-		for i := range s.slots {
-			if p := s.slots[i].dlnaReplayGuard; p != nil && p.live() && p.localURL == trimmed {
-				return true
-			}
-		}
-	}
-	return false
+	return trimmed != "" && a.findDLNAGuardProxy(trimmed, true) != nil
 }
 
 func (a *app) validateDLNAReplayTarget(raw string) (*url.URL, bool, bool) {
@@ -3852,6 +3756,10 @@ func (a *app) deleteChannelFromConfig(cfgID, entryID string) error {
 
 // batchDeleteChannelsFromConfig atomically removes all matching entryIDs from a writable config.
 func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bool) error {
+	return a.batchDeleteChannelsFromConfigWithDone(cfgID, entryIDs, nil)
+}
+
+func (a *app) batchDeleteChannelsFromConfigWithDone(cfgID string, entryIDs map[string]bool, afterDelete func()) error {
 	return a.applyChannelBatchMutation(cfgID, entryIDs, "仅本地配置和空白配置支持删除频道", func(cp *model.Config) int {
 		before := len(cp.Channels)
 		cp.Channels = slices.DeleteFunc(cp.Channels, func(ch model.Channel) bool {
@@ -3859,6 +3767,9 @@ func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bo
 		})
 		return before - len(cp.Channels)
 	}, func(removed int) {
+		if afterDelete != nil {
+			afterDelete()
+		}
 		a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
 	})
 }
@@ -4469,16 +4380,61 @@ func (a *app) applyDeletedFavorites(keySet map[string]bool, deleted int) {
 	a.publishUI(changeCatalog | changeNavigation)
 }
 
+// collectMovedIDs validates a drag range against listed, checks that the drag actually
+// changes the listed order, and returns the set of moved item IDs.
+func collectMovedIDs[T any](listed []T, from []int, to int, idOf func(T) string) (map[string]bool, bool) {
+	if len(listed) == 0 || len(from) == 0 || to < 0 || to > len(listed) {
+		return nil, false
+	}
+	moved := make(map[string]bool, len(from))
+	for _, idx := range from {
+		if idx >= 0 && idx < len(listed) {
+			if id := idOf(listed[idx]); id != "" {
+				moved[id] = true
+			}
+		}
+	}
+	if len(moved) == 0 || sameOrder(moveIndicesBefore(listed, from, to), listed, idOf) {
+		return nil, false
+	}
+	return moved, true
+}
+
+// applyAnchoredReorder maps a drag on a visible projection back into full using moved IDs
+// and the surviving drop anchor ID, keeping hidden items around the dragged ones in place.
+func applyAnchoredReorder[T any](full []T, movedIDs map[string]bool, anchorID string, afterLast bool, idOf func(T) string) ([]T, bool) {
+	fullFrom := make([]int, 0, len(movedIDs))
+	anchorIdx := -1
+	for i, item := range full {
+		id := idOf(item)
+		if movedIDs[id] {
+			fullFrom = append(fullFrom, i)
+		}
+		if id == anchorID {
+			anchorIdx = i
+		}
+	}
+	if len(fullFrom) == 0 || anchorIdx < 0 {
+		return nil, false
+	}
+	anchor := anchorIdx
+	if afterLast {
+		anchor++
+	}
+	next := moveIndicesBefore(full, fullFrom, anchor)
+	if sameOrder(next, full, idOf) {
+		return nil, false
+	}
+	return next, true
+}
+
 // reorderListedFavorites moves the favorites at the listed positions before listed position
 // to, persisting the new seq order before mutating in-memory state so a SQLite error leaves
 // memory and other windows untouched. The favorites page lists every favorite while its
 // search box is empty; a drag is only wired then, and a listing of another length or order
 // is refused so a filtered or mutated page can never scramble the full order.
 func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int) bool {
-	if len(from) == 0 || len(a.favorites) == 0 || to < 0 || to > len(listed) {
-		return false
-	}
-	if len(listed) != len(a.favorites) {
+	if len(a.favorites) == 0 || len(listed) != len(a.favorites) {
 		return false
 	}
 	for i := range listed {
@@ -4486,14 +4442,9 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 			return false
 		}
 	}
-	if sameOrder(moveIndicesBefore(a.favorites, from, to), a.favorites, func(f model.Favorite) string { return f.Key }) {
+	moved, ok := collectMovedIDs(listed, from, to, func(ch model.Channel) string { return itemSelectionID(ch, true) })
+	if !ok {
 		return false
-	}
-	moved := make(map[string]bool, len(from))
-	for _, idx := range from {
-		if idx >= 0 && idx < len(listed) {
-			moved[a.favorites[idx].Key] = true
-		}
 	}
 	// Store the drop location by key so an earlier queued toggle or delete can
 	// change row positions without redirecting the drag to another favorite.
@@ -4528,22 +4479,9 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 // The listed positions are mapped to the config's channels by entry id, so channels hidden by a
 // banned category keep their relative places.
 func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from []int, to int) bool {
-	if len(listed) == 0 || len(from) == 0 || to < 0 || to > len(listed) {
-		return false
-	}
-	movedIDs := make(map[string]bool, len(from))
-	for _, idx := range from {
-		if idx >= 0 && idx < len(listed) {
-			movedIDs[listed[idx].EntryID()] = true
-		}
-	}
-	if len(movedIDs) == 0 {
-		return false
-	}
-	// A drag that does not change the listed order must not reshuffle the channels the
-	// page hides: the visible result would be identical while a banned category's channels
-	// silently crossed the dragged ones.
-	if sameOrder(moveIndicesBefore(listed, from, to), listed, func(ch model.Channel) string { return ch.EntryID() }) {
+	chID := func(ch model.Channel) string { return ch.EntryID() }
+	movedIDs, ok := collectMovedIDs(listed, from, to, chID)
+	if !ok {
 		return false
 	}
 	// Anchoring by entry id survives a CAS reload; dropping past the last listed channel
@@ -4554,45 +4492,20 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 	if cur == nil || !isConfigWritable(cur) {
 		return false
 	}
-	moveListedChannels := func(cp *model.Config) bool {
-		fullFrom := make([]int, 0, len(movedIDs))
-		anchorIdx := -1
-		for i, ch := range cp.Channels {
-			id := ch.EntryID()
-			if movedIDs[id] {
-				fullFrom = append(fullFrom, i)
-			}
-			if id == anchorID {
-				anchorIdx = i
-			}
+	moveListedChannels := func(cp *model.Config) error {
+		if !isConfigWritable(cp) {
+			return errChannelsUnchanged
 		}
-		if len(fullFrom) == 0 {
-			return false
-		}
-		if anchorIdx < 0 {
-			// If a concurrent change removed the visible drop anchor (even when dropping
-			// after the last visible item), abort cleanly rather than appending past hidden
-			// tail rows.
-			return false
-		}
-		anchor := anchorIdx
-		if afterLast {
-			anchor++
-		}
-		next := moveIndicesBefore(cp.Channels, fullFrom, anchor)
-		if sameOrder(next, cp.Channels, func(ch model.Channel) string { return ch.EntryID() }) {
-			return false
+		next, changed := applyAnchoredReorder(cp.Channels, movedIDs, anchorID, afterLast, chID)
+		if !changed {
+			return errChannelsUnchanged
 		}
 		cp.Channels = next
-		return true
+		cp.NormalizeDefaults()
+		return nil
 	}
 	if a.store != nil && a.hasDispatcher() {
-		a.mutateStoredChannels(cfgID, func(cfg *model.Config) error {
-			if !moveListedChannels(cfg) {
-				return errChannelsUnchanged
-			}
-			return nil
-		}, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
+		a.mutateStoredChannels(cfgID, moveListedChannels, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
 		return true
 	}
 	finish, err := a.beginUIStoreWrite(channelOrderErrorPrefix)
@@ -4601,63 +4514,13 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 		return false
 	}
 	defer finish()
-	reloaded := false
-	invalidated := false
-	defer func() {
-		if reloaded && !invalidated {
-			a.publishUI(changeCatalog | changeNavigation)
-		}
-	}()
-	const maxAttempts = 4
-	for range maxAttempts {
-		cp := shallowCloneConfig(cur)
-		if !moveListedChannels(cp) {
-			return false
-		}
-		cp.NormalizeDefaults()
-
-		if a.store == nil {
-			cp.Selected = cur.Selected
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.publishUI(changeCatalog | changeNavigation)
-			invalidated = true
-			return true
-		}
-		prep, err := store.PrepareConfigSaveNormalized(cp)
-		if err != nil {
-			a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
-			return false
-		}
-		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
-		if err == nil {
-			cp.Selected = cur.Selected
-			cp.Rev = newRev
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.publishUI(changeCatalog | changeNavigation)
-			invalidated = true
-			return true
-		}
-		if !errors.Is(err, store.ErrConfigConflict) {
-			a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
-			return false
-		}
-		fresh, getErr := a.store.GetConfig(cur.ID)
-		if getErr != nil {
-			a.setNotice(a.locText(channelOrderErrorPrefix)+getErr.Error(), true)
-			return false
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = cur.Selected
-		*cur = *fresh
-		a.bumpConfigRev(cur.ID)
-		reloaded = true
-		if !isConfigWritable(cur) {
-			return false
-		}
+	err = a.commitConfigMutationCASWith(cur, channelOrderErrorPrefix, true, false, changeCatalog|changeNavigation, moveListedChannels)
+	if err == nil {
+		return true
 	}
-	a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, store.ErrConfigConflict), true)
+	if !errors.Is(err, errChannelsUnchanged) {
+		a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
+	}
 	return false
 }
 
@@ -4666,47 +4529,22 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 // a.configs, Seq, and other windows untouched. Configs the page hides (archived ones, ones a
 // search filtered out) keep their places, as 上移/下移 step over them.
 func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) bool {
-	if len(listed) == 0 || len(from) == 0 || len(a.configs) == 0 || to < 0 || to > len(listed) {
+	if len(a.configs) == 0 {
 		return false
 	}
-	fullOf := func(id string) int {
-		return slices.IndexFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
-	}
-	movedIDs := make([]string, 0, len(from))
-	for _, idx := range from {
-		if idx >= 0 && idx < len(listed) && listed[idx] != nil {
-			movedIDs = append(movedIDs, listed[idx].ID)
+	cfgID := func(cfg *model.Config) string {
+		if cfg == nil {
+			return ""
 		}
+		return cfg.ID
 	}
-	if len(movedIDs) == 0 {
+	movedIDs, ok := collectMovedIDs(listed, from, to, cfgID)
+	if !ok {
 		return false
 	}
-	// As with channels, a drag that leaves the listed order as it was must not reorder the
-	// archived or searched-out configs it passed over.
-	if sameOrder(moveIndicesBefore(listed, from, to), listed, func(cfg *model.Config) string { return cfg.ID }) {
-		return false
-	}
-	anchorID := listed[min(to, len(listed)-1)].ID
-	anchorIdx := fullOf(anchorID)
-	if anchorIdx < 0 {
-		return false
-	}
-	anchor := anchorIdx
-	if to >= len(listed) {
-		anchor++
-	}
-	fullFrom := make([]int, 0, len(movedIDs))
-	for _, id := range movedIDs {
-		if i := fullOf(id); i >= 0 {
-			fullFrom = append(fullFrom, i)
-		}
-	}
-	if len(fullFrom) == 0 {
-		return false
-	}
-	slices.Sort(fullFrom)
-	next := moveIndicesBefore(a.configs, fullFrom, anchor)
-	if sameOrder(next, a.configs, func(c *model.Config) string { return c.ID }) {
+	anchorID := cfgID(listed[min(to, len(listed)-1)])
+	next, changed := applyAnchoredReorder(a.configs, movedIDs, anchorID, to >= len(listed), cfgID)
+	if !changed {
 		return false
 	}
 	return a.commitConfigOrder(next)
@@ -4843,6 +4681,18 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 	ui.Watch(modalErr.Get, func(v, _ string) { a.catModalError = v })
 	inlineActive := func() bool { return deleteConfirm.Get() != "" || renameOrig.Get() != "" }
 	renameGen := 0
+	onCatMutationDone := func(cfgID string, modalGen uint64, onSuccess func()) func(error) {
+		return func(err error) {
+			if !a.categoryModalSessionActive(cfgID, modalGen) {
+				return
+			}
+			if err != nil {
+				modalErr.Set(categoryMutationErrorText(a.settings.language, err))
+				return
+			}
+			onSuccess()
+		}
+	}
 	lobeModalKeyed("modal-cat-manage", open, closeModal, func() {
 		body := ui.Column().Style(a3ModalWidth(w, 520), s.Gap(12))
 		body.OnKey(func(ev ui.KeyEvent) bool {
@@ -4891,18 +4741,10 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 						if cfg == nil {
 							return
 						}
-						cfgID, modalGen := cfg.ID, a.catModalGen
-						a.addCategoryToConfigAsync(cfg, newName.Peek(), func(err error) {
-							if !a.categoryModalSessionActive(cfgID, modalGen) {
-								return
-							}
-							if err != nil {
-								modalErr.Set(categoryMutationErrorText(a.settings.language, err))
-								return
-							}
+						a.addCategoryToConfigAsync(cfg, newName.Peek(), onCatMutationDone(cfg.ID, a.catModalGen, func() {
 							newName.Set("")
 							modalErr.Set("")
-						})
+						}))
 					}
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
@@ -4961,20 +4803,13 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 											saveRename := func() {
 												submitted := cat
 												renameGen++
-												gen, cfgID, modalGen := renameGen, cfg.ID, a.catModalGen
-												a.renameCategoryInConfigAsync(cfg, submitted, renameNew.Peek(), func(err error) {
-													if !a.categoryModalSessionActive(cfgID, modalGen) {
-														return
-													}
-													if err != nil {
-														modalErr.Set(categoryMutationErrorText(a.settings.language, err))
-														return
-													}
+												gen := renameGen
+												a.renameCategoryInConfigAsync(cfg, submitted, renameNew.Peek(), onCatMutationDone(cfg.ID, a.catModalGen, func() {
 													if renameGen == gen && renameOrig.Peek() == submitted {
 														cancelRename()
 														deleteConfirm.Set("")
 													}
-												})
+												}))
 											}
 											ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 												in := lobeInput(renameNew, tr("分类名称"), nil, func() bool { return modalErr.Get() != "" })
@@ -5009,18 +4844,10 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 												ui.Show(func() bool { return deleteConfirm.Get() == cat }, func() {
 													action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
 														Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })).OnClick(func() {
-														cfgID, modalGen := cfg.ID, a.catModalGen
-														a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
-															if !a.categoryModalSessionActive(cfgID, modalGen) {
-																return
-															}
-															if err != nil {
-																modalErr.Set(categoryMutationErrorText(a.settings.language, err))
-																return
-															}
+														a.deleteCategoryInConfigAsync(cfg, cat, onCatMutationDone(cfg.ID, a.catModalGen, func() {
 															deleteConfirm.Set("")
 															modalErr.Set("")
-														})
+														}))
 													})
 													action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).
 														AutoFocus().OnClick(func() { deleteConfirm.Set(""); modalErr.Set("") })
@@ -5300,13 +5127,14 @@ func toggleCategoryInSlice(list []string, cat string) []string {
 	return append(next, cat)
 }
 
-func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
-	if cfg == nil || cat == "" {
-		return
-	}
-	clearSel := func(banned []string) bool { return a.selectedFilter == cat && slices.Contains(banned, cat) }
+func (a *app) mutateBanCategories(
+	cfg *model.Config,
+	clearSel func([]string) bool,
+	memoryNext func(*model.Config) []string,
+	storeUpdate func(st *store.Store, cfgID string, prevRev int64, wasHydrated bool) (int64, []string, *model.Config, error),
+) {
 	if a.store == nil {
-		cfg.BanCategoryList = toggleCategoryInSlice(cfg.BanCategoryList, cat)
+		cfg.BanCategoryList = memoryNext(cfg)
 		a.bumpConfigRev(cfg.ID)
 		if a.activeConfigID == cfg.ID && clearSel(cfg.BanCategoryList) {
 			a.selectedFilter = ""
@@ -5318,16 +5146,30 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
 		return
 	}
-	cfgID, wasHydrated := cfg.ID, a.channelsLoaded[cfg.ID]
+	cfgID, prevRev, wasHydrated := cfg.ID, cfg.Rev, a.channelsLoaded[cfg.ID]
 	a.runSerializedStoreMutation(func(st *store.Store) func() {
-		var next []string
-		var newRev int64
-		var fresh *model.Config
-		base, err := st.GetConfig(cfgID)
-		if err == nil {
+		newRev, next, fresh, err := storeUpdate(st, cfgID, prevRev, wasHydrated)
+		return func() { a.finishBanCategoriesMutation(cfgID, newRev, next, fresh, err, clearSel) }
+	})
+}
+
+func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
+	if cfg == nil || cat == "" {
+		return
+	}
+	a.mutateBanCategories(
+		cfg,
+		func(banned []string) bool { return a.selectedFilter == cat && slices.Contains(banned, cat) },
+		func(c *model.Config) []string { return toggleCategoryInSlice(c.BanCategoryList, cat) },
+		func(st *store.Store, cfgID string, _ int64, wasHydrated bool) (int64, []string, *model.Config, error) {
+			base, err := st.GetConfig(cfgID)
+			if err != nil {
+				return 0, nil, nil, err
+			}
 			base.NormalizeDefaults()
-			next = toggleCategoryInSlice(base.BanCategoryList, cat)
-			newRev, err = st.UpdateConfigBanCategories(cfgID, next)
+			next := toggleCategoryInSlice(base.BanCategoryList, cat)
+			newRev, err := st.UpdateConfigBanCategories(cfgID, next)
+			var fresh *model.Config
 			if err == nil && wasHydrated {
 				if newRev != base.Rev+1 {
 					if reloaded, rErr := st.GetConfig(cfgID); rErr == nil {
@@ -5339,9 +5181,9 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 					fresh = base
 				}
 			}
-		}
-		return func() { a.finishBanCategoriesMutation(cfgID, newRev, next, fresh, err, clearSel) }
-	})
+			return newRev, next, fresh, err
+		},
+	)
 }
 
 type previewRefreshMode uint8
@@ -5586,40 +5428,31 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 	if cfg == nil {
 		return
 	}
-	clearSel := func([]string) bool { return banAll }
-	if a.store == nil {
-		var next []string
-		if banAll {
-			cats := cfg.CategoryList
+	a.mutateBanCategories(
+		cfg,
+		func([]string) bool { return banAll },
+		func(c *model.Config) []string {
+			if !banAll {
+				return nil
+			}
+			cats := c.CategoryList
 			if len(cats) == 0 {
-				cats = model.ExtractCategories(cfg.Channels)
+				cats = model.ExtractCategories(c.Channels)
 			}
-			next = slices.Clone(cats)
-		}
-		cfg.BanCategoryList = next
-		a.bumpConfigRev(cfg.ID)
-		if a.activeConfigID == cfg.ID && banAll {
-			a.selectedFilter = ""
-		}
-		a.publishUI(changeCatalog)
-		return
-	}
-	if a.storeRestorePending.Load() {
-		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
-		return
-	}
-	cfgID, prevRev, wasHydrated := cfg.ID, cfg.Rev, a.channelsLoaded[cfg.ID]
-	a.runSerializedStoreMutation(func(st *store.Store) func() {
-		newRev, next, err := st.SetAllCategoriesBanned(cfgID, banAll)
-		var fresh *model.Config
-		if err == nil && wasHydrated && newRev != prevRev+1 {
-			if reloaded, getErr := st.GetConfig(cfgID); getErr == nil {
-				reloaded.NormalizeDefaults()
-				fresh = reloaded
+			return slices.Clone(cats)
+		},
+		func(st *store.Store, cfgID string, prevRev int64, wasHydrated bool) (int64, []string, *model.Config, error) {
+			newRev, next, err := st.SetAllCategoriesBanned(cfgID, banAll)
+			var fresh *model.Config
+			if err == nil && wasHydrated && newRev != prevRev+1 {
+				if reloaded, getErr := st.GetConfig(cfgID); getErr == nil {
+					reloaded.NormalizeDefaults()
+					fresh = reloaded
+				}
 			}
-		}
-		return func() { a.finishBanCategoriesMutation(cfgID, newRev, next, fresh, err, clearSel) }
-	})
+			return newRev, next, fresh, err
+		},
+	)
 }
 
 // commitCategoryOrderCAS atomically saves a category ordering transformation to SQLite using
@@ -5731,6 +5564,37 @@ type channelMutationNotice struct {
 	errorPrefix string
 }
 
+func saveStoredConfigCAS(st *store.Store, id, readOnlyMsg string, mutate func(*model.Config) error) (*model.Config, error) {
+	var err error
+	for range 4 {
+		var fresh *model.Config
+		fresh, err = st.GetConfig(id)
+		if err != nil {
+			return nil, err
+		}
+		if !isConfigWritable(fresh) {
+			return nil, errors.New(readOnlyMsg)
+		}
+		fresh.NormalizeDefaults()
+		if err = mutate(fresh); err != nil {
+			return nil, err
+		}
+		var prep *store.PreparedConfigSave
+		prep, err = store.PrepareConfigSaveNormalized(fresh)
+		if err != nil {
+			return nil, err
+		}
+		fresh.Rev, err = st.SavePreparedConfigCAS(prep, fresh.Rev)
+		if !errors.Is(err, store.ErrConfigConflict) {
+			if err != nil {
+				return nil, err
+			}
+			return fresh, nil
+		}
+	}
+	return nil, err
+}
+
 // mutateStoredChannels reads a complete private row on the worker for each
 // CAS attempt. A newer committed revision always wins during publication.
 // Channel additions use the default notice. Other callers supply the message
@@ -5741,31 +5605,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 		notice = notices[0]
 	}
 	a.runStoreMutation(func(st *store.Store) func() {
-		var cfg *model.Config
-		var err error
-		for range 4 {
-			cfg, err = st.GetConfig(id)
-			if err != nil {
-				break
-			}
-			if !isConfigWritable(cfg) {
-				err = errors.New(notice.readOnly)
-				break
-			}
-			cfg.NormalizeDefaults()
-			if err = mutate(cfg); err != nil {
-				break
-			}
-			var prep *store.PreparedConfigSave
-			prep, err = store.PrepareConfigSaveNormalized(cfg)
-			if err != nil {
-				break
-			}
-			cfg.Rev, err = st.SavePreparedConfigCAS(prep, cfg.Rev)
-			if !errors.Is(err, store.ErrConfigConflict) {
-				break
-			}
-		}
+		cfg, err := saveStoredConfigCAS(st, id, notice.readOnly, mutate)
 		return func() {
 			if errors.Is(err, errChannelsUnchanged) {
 				return
@@ -5801,10 +5641,14 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 // A committed change reaches every window that shows the config, so they are asked to repaint.
 // Async channel edits use mutateStoredChannels, which already runs under the restore lock.
 func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.Config) error) error {
+	return a.commitConfigMutationCASWith(cfg, "保存配置失败：", false, true, changeCatalog, mutate)
+}
+
+func (a *app) commitConfigMutationCASWith(cfg *model.Config, busyPrefix string, shallow, hydrate bool, publishBits uiChange, mutate func(cp *model.Config) error) error {
 	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
-	finish, err := a.beginUIStoreWrite("保存配置失败：")
+	finish, err := a.beginUIStoreWrite(busyPrefix)
 	if err != nil {
 		return err
 	}
@@ -5813,7 +5657,7 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 	// wipe the persisted playlist, and its summary rev still matches SQLite so the CAS
 	// conflict that would reload the full row never fires. Hydrate before the first
 	// attempt; abort visibly when the row cannot be read instead of erasing channels.
-	if a.store != nil && cfg.ID != "" && !a.channelsLoaded[cfg.ID] {
+	if hydrate && a.store != nil && cfg.ID != "" && !a.channelsLoaded[cfg.ID] {
 		fresh, err := a.store.GetConfig(cfg.ID)
 		if err != nil {
 			return fmt.Errorf("读取配置失败：%w", err)
@@ -5821,23 +5665,31 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 		fresh.NormalizeDefaults()
 		fresh.Selected = cfg.Selected
 		*cfg = *fresh
-		if a.channelsLoaded == nil {
-			a.channelsLoaded = make(map[string]bool)
-		}
-		a.channelsLoaded[cfg.ID] = true
+		a.markConfigChannelsLoaded(cfg.ID)
 	}
+	reloaded, committed := false, false
+	defer func() {
+		if reloaded && !committed && publishBits != changeCatalog {
+			a.publishUI(publishBits)
+		}
+	}()
 	const maxAttempts = 4
 	for range maxAttempts {
-		cp := cloneConfig(cfg)
+		var cp *model.Config
+		if shallow {
+			cp = shallowCloneConfig(cfg)
+		} else {
+			cp = cloneConfig(cfg)
+		}
 		if err := mutate(cp); err != nil {
 			return err
 		}
-
 		if a.store == nil {
 			cp.Selected = cfg.Selected
 			*cfg = *cp
 			a.bumpConfigRev(cfg.ID)
-			a.publishUI(changeCatalog)
+			a.publishUI(publishBits)
+			committed = true
 			return nil
 		}
 		prep, err := store.PrepareConfigSaveNormalized(cp)
@@ -5850,7 +5702,8 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 			cp.Rev = newRev
 			*cfg = *cp
 			a.bumpConfigRev(cfg.ID)
-			a.publishUI(changeCatalog)
+			a.publishUI(publishBits)
+			committed = true
 			return nil
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
@@ -5864,6 +5717,7 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 		fresh.Selected = cfg.Selected
 		*cfg = *fresh
 		a.bumpConfigRev(cfg.ID)
+		reloaded = true
 	}
 	return store.ErrConfigConflict
 }
@@ -6147,35 +6001,7 @@ func (a *app) commitCategoryMutationCASAsync(cfg *model.Config, readOnlyMsg stri
 	}
 	cfgID := cfg.ID
 	a.runSerializedStoreMutation(func(st *store.Store) func() {
-		var updated *model.Config
-		var err error
-		for range 4 {
-			var fresh *model.Config
-			fresh, err = st.GetConfig(cfgID)
-			if err != nil {
-				break
-			}
-			if !isConfigWritable(fresh) {
-				err = errors.New(readOnlyMsg)
-				break
-			}
-			fresh.NormalizeDefaults()
-			if err = mutate(fresh); err != nil {
-				break
-			}
-			var prep *store.PreparedConfigSave
-			prep, err = store.PrepareConfigSaveNormalized(fresh)
-			if err != nil {
-				break
-			}
-			fresh.Rev, err = st.SavePreparedConfigCAS(prep, fresh.Rev)
-			if !errors.Is(err, store.ErrConfigConflict) {
-				if err == nil {
-					updated = fresh
-				}
-				break
-			}
-		}
+		updated, err := saveStoredConfigCAS(st, cfgID, readOnlyMsg, mutate)
 		return func() {
 			if err == nil && updated != nil {
 				if cur := a.findConfigByID(cfgID); cur != nil && cur.Rev < updated.Rev {
@@ -6194,25 +6020,25 @@ func (a *app) commitCategoryMutationCASAsync(cfg *model.Config, readOnlyMsg stri
 	})
 }
 
+func invokeErrDone(onDone func(error), err error) {
+	if onDone != nil {
+		onDone(err)
+	}
+}
+
 func (a *app) addCategoryToConfigAsync(cfg *model.Config, name string, onDone func(error)) {
 	name = strings.TrimSpace(name)
 	if cfg == nil {
-		if onDone != nil {
-			onDone(errors.New("目标配置不存在"))
-		}
+		invokeErrDone(onDone, errors.New("目标配置不存在"))
 		return
 	}
 	const readOnly = "仅本地配置和空白配置支持添加分类"
 	if !isConfigWritable(cfg) {
-		if onDone != nil {
-			onDone(errors.New(readOnly))
-		}
+		invokeErrDone(onDone, errors.New(readOnly))
 		return
 	}
 	if err := validateNewCategoryName(name); err != nil {
-		if onDone != nil {
-			onDone(err)
-		}
+		invokeErrDone(onDone, err)
 		return
 	}
 	a.commitCategoryMutationCASAsync(cfg, readOnly, func(cp *model.Config) error {
@@ -6233,9 +6059,7 @@ func (a *app) addCategoryToConfigAsync(cfg *model.Config, name string, onDone fu
 func (a *app) renameCategoryInConfigAsync(cfg *model.Config, oldName, newName string, onDone func(error)) {
 	trimmed, noop, err := prepareCategoryRename(cfg, oldName, newName)
 	if err != nil || noop {
-		if onDone != nil {
-			onDone(err)
-		}
+		invokeErrDone(onDone, err)
 		return
 	}
 	cfgID := cfg.ID
@@ -6245,30 +6069,22 @@ func (a *app) renameCategoryInConfigAsync(cfg *model.Config, oldName, newName st
 		if err == nil && a.activeConfigID == cfgID && a.selectedFilter == oldName {
 			a.selectedFilter = trimmed
 		}
-		if onDone != nil {
-			onDone(err)
-		}
+		invokeErrDone(onDone, err)
 	})
 }
 
 func (a *app) deleteCategoryInConfigAsync(cfg *model.Config, cat string, onDone func(error)) {
 	if cfg == nil || cat == "" {
-		if onDone != nil {
-			onDone(nil)
-		}
+		invokeErrDone(onDone, nil)
 		return
 	}
 	if cat == model.FilterAllChannels || cat == model.DefaultUncategorizedGroup {
-		if onDone != nil {
-			onDone(&ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: cat})
-		}
+		invokeErrDone(onDone, &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: cat})
 		return
 	}
 	const readOnly = "仅本地配置和空白配置支持删除分类"
 	if !isConfigWritable(cfg) {
-		if onDone != nil {
-			onDone(errors.New(readOnly))
-		}
+		invokeErrDone(onDone, errors.New(readOnly))
 		return
 	}
 	cfgID := cfg.ID
@@ -6294,9 +6110,7 @@ func (a *app) deleteCategoryInConfigAsync(cfg *model.Config, cat string, onDone 
 		if err == nil && a.activeConfigID == cfgID && a.selectedFilter == cat {
 			a.selectedFilter = ""
 		}
-		if onDone != nil {
-			onDone(err)
-		}
+		invokeErrDone(onDone, err)
 	})
 }
 
@@ -6354,7 +6168,6 @@ func (a *app) openCategoryManageModal(cfg *model.Config) {
 	a.catRenameNew = ""
 	extra := a.pagesExtra()
 	extra.catDeleteConfirmName = ""
-	extra.catSearchSeen = ""
 	a.publishUI(changeModal)
 }
 
@@ -6664,13 +6477,8 @@ func (a *app) handleDeepLink(rawURL string) {
 		// Never silently drop a link's required proxy and play via the recipient's default route.
 		var normalizedProxy string
 		if dl.HasProxy {
-			if strings.TrimSpace(dl.Proxy) == "" {
-				a.focusMainWindow()
-				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
-				return
-			}
 			u, proxyErr := source.ParseProxyURL("", dl.Proxy)
-			if proxyErr != nil {
+			if strings.TrimSpace(dl.Proxy) == "" || proxyErr != nil {
 				a.focusMainWindow()
 				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
 				return

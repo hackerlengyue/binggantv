@@ -28,6 +28,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
 	"binggantv/internal/store/fileops"
@@ -277,6 +278,39 @@ func (sel BackupSelection) Any() bool {
 		sel.BrowserBookmarks
 }
 
+func (sel BackupSelection) summaryFor(prep *preparedBackup, usePreparedConfigLen bool) BackupRestoreSummary {
+	var summary BackupRestoreSummary
+	if sel.Configs {
+		if usePreparedConfigLen {
+			summary.Configs = len(prep.configs)
+		} else {
+			summary.Configs = prep.configCount
+		}
+	}
+	if sel.Favorites {
+		summary.Favorites = len(prep.favorites)
+	}
+	if sel.UserProxies {
+		summary.UserProxies = len(prep.proxies)
+	}
+	if sel.Settings {
+		summary.Settings = len(prep.settingKeys)
+	}
+	if sel.FusionCalibrations {
+		summary.FusionCalibrations = len(prep.calibrations)
+	}
+	if sel.RecentlyPlayed {
+		summary.RecentlyPlayed = len(prep.recentlyPlayed)
+	}
+	if sel.PlaybackProgress {
+		summary.PlaybackProgress = len(prep.playbackProgress)
+	}
+	if sel.BrowserBookmarks {
+		summary.BrowserBookmarks = len(prep.bookmarks)
+	}
+	return summary
+}
+
 // InspectBackupSummary validates a raw backup payload read-only and returns
 // per-section counts so callers can present non-empty sections before writing
 // to SQLite.
@@ -286,16 +320,7 @@ func InspectBackupSummary(raw []byte) (summary BackupRestoreSummary, err error) 
 	if err != nil {
 		return BackupRestoreSummary{}, err
 	}
-	return BackupRestoreSummary{
-		Configs:            prep.configCount,
-		Favorites:          len(prep.favorites),
-		UserProxies:        len(prep.proxies),
-		Settings:           len(prep.settingKeys),
-		FusionCalibrations: len(prep.calibrations),
-		RecentlyPlayed:     len(prep.recentlyPlayed),
-		PlaybackProgress:   len(prep.playbackProgress),
-		BrowserBookmarks:   len(prep.bookmarks),
-	}, nil
+	return AllBackupSections().summaryFor(prep, false), nil
 }
 
 // ExportBackup reads all configs, favorites, user_proxies, kv_settings, fusion_calibration,
@@ -420,19 +445,7 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 		if len(fav.Key) > maxBackupStringLen {
 			return nil, fmt.Errorf("备份导出内容未通过恢复校验：备份字符串过长（最大 %d 字节）", maxBackupStringLen)
 		}
-		if err := budget.prepareExportChannel(fav.Channel, exportChannelContext{allowLocal: true}, 0); err != nil {
-			return nil, err
-		}
-		preBytes := channelSnapshotBytes(fav.Channel)
-		ck := fav.Channel.RecomputeKey()
-		fav.Channel[model.KeyEntryID] = ck
-		if len(fav.Channel) > maxBackupRouteKeys {
-			return nil, errors.New("备份频道字段数量超过上限")
-		}
-		if len(ck) > maxBackupStringLen {
-			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
-		}
-		if err := budget.chargeBytes(channelSnapshotBytes(fav.Channel) - preBytes); err != nil {
+		if _, err := budget.prepareAndFinalizeExportChannel(fav.Channel, exportChannelContext{allowLocal: true}, true); err != nil {
 			return nil, err
 		}
 	}
@@ -656,6 +669,46 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 
 // validateExportedPayloadInline enforces the exact import-side non-config validation rules
 // and structural budgets during export without re-parsing or re-marshaling the serialized JSON.
+// validateBackupUserProxy validates and normalizes one backup UserProxy entry,
+// shared between export self-validation and import parsing.
+func validateBackupUserProxy(i int, p model.UserProxy, seenIDs map[string]struct{}, assignDefaults bool) (model.UserProxy, error) {
+	p.ID = strings.TrimSpace(p.ID)
+	if p.ID != "" {
+		if _, dup := seenIDs[p.ID]; dup {
+			return model.UserProxy{}, fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID", i)
+		}
+		seenIDs[p.ID] = struct{}{}
+	} else if assignDefaults {
+		p.ID = NewID("proxy")
+	}
+	p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
+	switch p.Type {
+	case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
+	default:
+		return model.UserProxy{}, fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
+	}
+	host, err := validateUserProxyHost(p.Host)
+	if err != nil {
+		return model.UserProxy{}, fmt.Errorf("备份代理 userProxies[%d] 主机地址无效：%w", i, err)
+	}
+	p.Host = host
+	port, err := validateUserProxyPort(p.Port)
+	if err != nil {
+		return model.UserProxy{}, fmt.Errorf("备份代理 userProxies[%d] 端口无效", i)
+	}
+	p.Port = port
+	if err := validateUserProxyURL(p); err != nil {
+		return model.UserProxy{}, fmt.Errorf("备份代理 userProxies[%d] 地址无效：%w", i, err)
+	}
+	if assignDefaults {
+		p.Name = strings.TrimSpace(p.Name)
+		if p.CreatedAt.IsZero() {
+			p.CreatedAt = time.Now()
+		}
+	}
+	return p, nil
+}
+
 func validateExportedPayloadInline(payload *BackupPayload, sel BackupSelection, budget *backupChannelBudget) error {
 	if sel.UserProxies {
 		seenProxyIDs := make(map[string]struct{}, len(payload.UserProxies))
@@ -666,31 +719,8 @@ func validateExportedPayloadInline(payload *BackupPayload, sel BackupSelection, 
 				len(p.Password) > maxBackupStringLen {
 				return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
 			}
-			id := strings.TrimSpace(p.ID)
-			if id != "" {
-				if _, dup := seenProxyIDs[id]; dup {
-					return fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID", i)
-				}
-				seenProxyIDs[id] = struct{}{}
-			}
-			p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
-			switch p.Type {
-			case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
-			default:
-				return fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
-			}
-			host, err := validateUserProxyHost(p.Host)
-			if err != nil {
-				return fmt.Errorf("备份代理 userProxies[%d] 主机地址无效：%w", i, err)
-			}
-			p.Host = host
-			port, err := validateUserProxyPort(p.Port)
-			if err != nil {
-				return fmt.Errorf("备份代理 userProxies[%d] 端口无效", i)
-			}
-			p.Port = port
-			if err := validateUserProxyURL(p); err != nil {
-				return fmt.Errorf("备份代理 userProxies[%d] 地址无效：%w", i, err)
+			if _, err := validateBackupUserProxy(i, p, seenProxyIDs, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -1233,31 +1263,23 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 	}
 
 	if mode == BackupRestoreReplace {
-		tables := make([]string, 0, 7)
-		if sel.Configs {
-			tables = append(tables, "configs")
-		}
-		if sel.Favorites {
-			tables = append(tables, "favorites")
-		}
-		if sel.UserProxies {
-			tables = append(tables, "user_proxies")
-		}
-		if sel.FusionCalibrations {
-			tables = append(tables, "fusion_calibration")
-		}
-		if sel.RecentlyPlayed {
-			tables = append(tables, "recently_play")
-		}
-		if sel.PlaybackProgress {
-			tables = append(tables, "playback_progress")
-		}
-		if sel.BrowserBookmarks {
-			tables = append(tables, "browser_bookmarks")
-		}
-		for _, table := range tables {
-			if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("clear %s: %w", table, err)
+		for _, item := range [...]struct {
+			selected bool
+			table    string
+		}{
+			{sel.Configs, "configs"},
+			{sel.Favorites, "favorites"},
+			{sel.UserProxies, "user_proxies"},
+			{sel.FusionCalibrations, "fusion_calibration"},
+			{sel.RecentlyPlayed, "recently_play"},
+			{sel.PlaybackProgress, "playback_progress"},
+			{sel.BrowserBookmarks, "browser_bookmarks"},
+		} {
+			if !item.selected {
+				continue
+			}
+			if _, err := tx.Exec(`DELETE FROM ` + item.table); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("clear %s: %w", item.table, err)
 			}
 		}
 		if sel.Settings {
@@ -1734,32 +1756,7 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 			}
 		}
 	}
-	summary = BackupRestoreSummary{}
-	if sel.Configs {
-		summary.Configs = len(prep.configs)
-	}
-	if sel.Favorites {
-		summary.Favorites = len(prep.favorites)
-	}
-	if sel.UserProxies {
-		summary.UserProxies = len(prep.proxies)
-	}
-	if sel.Settings {
-		summary.Settings = len(prep.settingKeys)
-	}
-	if sel.FusionCalibrations {
-		summary.FusionCalibrations = len(prep.calibrations)
-	}
-	if sel.RecentlyPlayed {
-		summary.RecentlyPlayed = len(prep.recentlyPlayed)
-	}
-	if sel.PlaybackProgress {
-		summary.PlaybackProgress = len(prep.playbackProgress)
-	}
-	if sel.BrowserBookmarks {
-		summary.BrowserBookmarks = len(prep.bookmarks)
-	}
-	return summary, nil
+	return sel.summaryFor(prep, true), nil
 }
 
 // incomingProgressResolution carries the pre-v2 backup's unambiguous legacy->current moves
@@ -4261,61 +4258,38 @@ func validateBackupProxyAddr(raw string) error {
 	if hasForbiddenURLScheme(addr) {
 		return errors.New("备份设置 customProxyAddr 使用了不支持的 URL 协议")
 	}
-	full := addr
 	hostPort := addr
 	if idx := strings.Index(addr, "://"); idx >= 0 {
-		scheme := strings.ToLower(addr[:idx])
-		switch scheme {
+		switch strings.ToLower(addr[:idx]) {
 		case "http", "https", "socks5", "socks5h":
 		default:
 			return errors.New("备份设置 customProxyAddr 使用了不支持的代理协议")
 		}
 		hostPort = addr[idx+3:]
-	} else {
-		full = "http://" + addr
 	}
-	// source.ParseProxyURL accepts an optional root slash ("http://proxy.example:8080/")
-	// and drops it when dialing; a manual proxy URL saved with one must not block export or
-	// restore. Any other path, query or fragment would be silently dropped by the proxy
-	// dialer and can hide an unintended target.
-	if strings.HasSuffix(hostPort, "/") {
-		hostPort = strings.TrimSuffix(hostPort, "/")
-		full = strings.TrimSuffix(full, "/")
-	}
+	hostPort = strings.TrimSuffix(hostPort, "/")
 	if strings.ContainsAny(hostPort, "/?#") {
 		return errors.New("备份设置 customProxyAddr 只能包含主机与端口")
 	}
 	if strings.ContainsRune(hostPort, '@') {
-		// Credentials in the address are legal for a proxy URL, but the UI stores them in the
-		// named-proxy table instead; an embedded pair would reach the dialer unseen.
 		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
 	}
-	u, err := url.Parse(full)
-	if err != nil {
-		if strings.Contains(err.Error(), "invalid port") {
-			return errors.New("备份设置 customProxyAddr 端口无效")
-		}
-		return errors.New("备份设置 customProxyAddr 主机无效")
-	}
-	if strings.HasSuffix(u.Host, ":") {
+	_, kind := netx.ParseProxyURL("", strings.TrimSuffix(addr, "/"), netx.ProxyURLOptions{
+		AllowBareWithoutType: true,
+		ValidateHostStrict:   true,
+		CanonicalPortOnly:    true,
+		ForbidUserInfo:       true,
+	})
+	switch kind {
+	case netx.ProxyValid:
+		return nil
+	case netx.ProxyErrInvalidPort, netx.ProxyErrEmptyPort:
 		return errors.New("备份设置 customProxyAddr 端口无效")
-	}
-	if u.Host == "" || u.Hostname() == "" ||
-		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return errors.New("备份设置 customProxyAddr 主机无效")
-	}
-	if u.User != nil {
+	case netx.ProxyErrUserInfoForbidden:
 		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
-	}
-	if _, err := validateUserProxyHost(u.Hostname()); err != nil {
+	default:
 		return errors.New("备份设置 customProxyAddr 主机无效")
 	}
-	if port := u.Port(); port != "" {
-		if _, err := validateUserProxyPort(port); err != nil {
-			return errors.New("备份设置 customProxyAddr 端口无效")
-		}
-	}
-	return nil
 }
 
 // Keep errors tied to schema names and positions. A malformed backup may contain
@@ -4996,41 +4970,11 @@ func parseAndValidateBackupMode(raw []byte, inspectOnly bool) (*preparedBackup, 
 	seenProxyIDs := make(map[string]struct{}, len(payload.UserProxies))
 	proxies := make([]model.UserProxy, 0, len(payload.UserProxies))
 	for i, p := range payload.UserProxies {
-		p.ID = strings.TrimSpace(p.ID)
-		if p.ID != "" {
-			if _, dup := seenProxyIDs[p.ID]; dup {
-				return nil, fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID", i)
-			}
-			seenProxyIDs[p.ID] = struct{}{}
-		} else {
-			p.ID = NewID("proxy")
-		}
-		p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
-		// Accept every type the runtime supports; importing an HTTPS or SOCKS5H entry must
-		// not fail (or silently degrade the route) just because older code only knew two.
-		switch p.Type {
-		case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
-		default:
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
-		}
-		host, err := validateUserProxyHost(p.Host)
+		norm, err := validateBackupUserProxy(i, p, seenProxyIDs, true)
 		if err != nil {
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 主机地址无效：%w", i, err)
+			return nil, err
 		}
-		p.Host = host
-		port, err := validateUserProxyPort(p.Port)
-		if err != nil {
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 端口无效", i)
-		}
-		p.Port = port
-		if err := validateUserProxyURL(p); err != nil {
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 地址无效：%w", i, err)
-		}
-		p.Name = strings.TrimSpace(p.Name)
-		if p.CreatedAt.IsZero() {
-			p.CreatedAt = time.Now()
-		}
-		proxies = append(proxies, p)
+		proxies = append(proxies, norm)
 	}
 
 	settings, settingKeys, err := prepareBackupSettings(topLevel["settings"], proxies)
@@ -5129,11 +5073,12 @@ func parseAndValidateBackupMode(raw []byte, inspectOnly bool) (*preparedBackup, 
 			continue
 		}
 		if incomingProgressScan != nil {
+			sctx := source.NewMergeSourceContext(cfg)
 			for _, ch := range cfg.Channels {
-				incomingProgressScan.noteSnapshotForIDs(source.SnapshotChannelWithSource(ch, cfg), legacyProgressIDs)
+				incomingProgressScan.noteSnapshotForIDsWithSource(ch, cfg, sctx, legacyProgressIDs)
 			}
 			if len(cfg.LastPlay) > 0 {
-				incomingProgressScan.noteSnapshotForIDs(source.SnapshotChannelWithSource(cfg.LastPlay, cfg), legacyProgressIDs)
+				incomingProgressScan.noteSnapshotForIDsWithSource(cfg.LastPlay, cfg, sctx, legacyProgressIDs)
 			}
 		}
 		p, err := PrepareConfigSaveNormalized(cfg)
@@ -5635,8 +5580,8 @@ func validateBackupConfigMetadata(cfg *model.Config, idx int, configAllowsLocal 
 	return allowLocal, nil
 }
 
-func internChannelFieldKey(s string) string {
-	switch s {
+func internChannelFieldKeyBytes(b []byte) string {
+	switch string(b) {
 	case model.KeyName:
 		return model.KeyName
 	case model.KeyURL:
@@ -5670,7 +5615,21 @@ func internChannelFieldKey(s string) string {
 	case model.KeySourceProxyID:
 		return model.KeySourceProxyID
 	}
-	return strings.Clone(s)
+	return string(b)
+}
+
+func decodeJSONStringValue(raw jsontext.Value) (string, error) {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[1 : len(raw)-1]
+		if bytes.IndexByte(inner, '\\') < 0 {
+			return string(inner), nil
+		}
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 func readStreamedChannelInto(dec *jsontext.Decoder, dst model.Channel) (model.Channel, bool, error) {
@@ -5687,19 +5646,32 @@ func readStreamedChannelInto(dec *jsontext.Decoder, dst model.Channel) (model.Ch
 	}
 	clear(dst)
 	for dec.PeekKind() != jsontext.KindEndObject {
-		kTok, err := dec.ReadToken()
-		if err != nil || kTok.Kind() != jsontext.KindString {
+		kVal, err := dec.ReadValue()
+		if err != nil || kVal.Kind() != '"' {
 			return nil, false, errors.New("invalid channel key")
 		}
-		key := internChannelFieldKey(kTok.String())
-		vTok, err := dec.ReadToken()
+		var key string
+		if len(kVal) >= 2 && bytes.IndexByte(kVal[1:len(kVal)-1], '\\') < 0 {
+			key = internChannelFieldKeyBytes(kVal[1 : len(kVal)-1])
+		} else {
+			ks, err := decodeJSONStringValue(kVal)
+			if err != nil {
+				return nil, false, errors.New("invalid channel key")
+			}
+			key = internChannelFieldKeyBytes([]byte(ks))
+		}
+		vVal, err := dec.ReadValue()
 		if err != nil {
 			return nil, false, err
 		}
-		switch vTok.Kind() {
-		case jsontext.KindString:
-			dst[key] = strings.Clone(vTok.String())
-		case jsontext.KindNull:
+		switch vVal.Kind() {
+		case '"':
+			vs, err := decodeJSONStringValue(vVal)
+			if err != nil {
+				return nil, false, err
+			}
+			dst[key] = vs
+		case 'n':
 			dst[key] = ""
 		default:
 			return nil, false, errors.New("invalid channel value")
@@ -5792,8 +5764,15 @@ func isBackupGuideReference(raw string) bool {
 }
 
 func isBackupLocalMediaURL(raw string) bool {
+	if len(raw) >= 5 && (raw[0]|0x20) == 'h' && (raw[1]|0x20) == 't' && (raw[2]|0x20) == 't' && (raw[3]|0x20) == 'p' &&
+		(raw[4] == ':' || (len(raw) >= 6 && (raw[4]|0x20) == 's' && raw[5] == ':')) {
+		return false
+	}
 	if isBackupLocalPath(raw) {
 		return true
+	}
+	if len(raw) < 5 || !strings.EqualFold(raw[:5], "file:") {
+		return false
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "file" || hasPathTraversal(u.Path) {
@@ -6229,56 +6208,54 @@ func validateBackupChannelProxy(key, raw string) error {
 	if addr == "" {
 		return nil
 	}
-	// The dialer accepts "host:port" and a proxy URL; nothing else, and never a file target.
 	if strings.ContainsRune(addr, '\\') || hasForbiddenURLScheme(addr) {
 		return fmt.Errorf("频道 %s 的代理地址无效", key)
 	}
-	scheme := "http"
 	hostPort := addr
 	if idx := strings.Index(addr, "://"); idx >= 0 {
-		scheme = strings.ToLower(addr[:idx])
 		hostPort = addr[idx+3:]
 	} else if isBackupUnixAbsolutePath(addr) {
 		return fmt.Errorf("频道 %s 的代理地址无效", key)
 	}
-	// The proxy dialer accepts one optional root slash ("http://proxy.example:8080/") and drops
-	// it when dialing. A Quick Play proxy saved with one must not block export or restore. Any
-	// other path, query or fragment would be silently dropped, so it stays rejected.
 	hostPort = strings.TrimSuffix(hostPort, "/")
 	if strings.ContainsAny(hostPort, "/?#") {
 		return fmt.Errorf("频道 %s 只能包含主机与端口", key)
 	}
-	switch scheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
+	u, kind := netx.ParseProxyURL("", strings.TrimSuffix(addr, "/"), netx.ProxyURLOptions{
+		AllowBareWithoutType: true,
+		ValidateHostStrict:   true,
+		CanonicalPortOnly:    true,
+	})
+	switch kind {
+	case netx.ProxyValid:
+		if strings.ContainsRune(hostPort, '@') {
+			if u.User == nil {
+				return fmt.Errorf("频道 %s 的代理地址无效", key)
+			}
+			credential, _ := u.User.Password()
+			if hasControlChars(u.User.Username()) || hasControlChars(credential) {
+				return fmt.Errorf("频道 %s 包含控制字符", key)
+			}
+		}
+		return nil
+	case netx.ProxyErrUnsupportedScheme:
 		return fmt.Errorf("频道 %s 使用了不支持的代理协议", key)
-	}
-	if hostPort == "" || strings.ContainsAny(hostPort, " \t\r\n") {
-		return fmt.Errorf("频道 %s 的代理地址无效", key)
-	}
-	u, err := url.Parse(scheme + "://" + hostPort)
-	if err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") ||
-		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return fmt.Errorf("频道 %s 的代理地址无效", key)
-	}
-	if strings.ContainsRune(hostPort, '@') {
-		if u.User == nil {
-			return fmt.Errorf("频道 %s 的代理地址无效", key)
-		}
-		credential, _ := u.User.Password()
-		if hasControlChars(u.User.Username()) || hasControlChars(credential) {
-			return fmt.Errorf("频道 %s 包含控制字符", key)
-		}
-	}
-	if _, err := validateUserProxyHost(u.Hostname()); err != nil {
-		return fmt.Errorf("频道 %s 的主机地址无效", key)
-	}
-	if port := u.Port(); port != "" {
-		if _, err := validateUserProxyPort(port); err != nil {
+	case netx.ProxyErrInvalidPort:
+		if u != nil && u.Port() != "" {
 			return fmt.Errorf("频道 %s 的代理端口无效", key)
 		}
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	case netx.ProxyErrControlChars, netx.ProxyErrEmpty, netx.ProxyErrBracketMismatch,
+		netx.ProxyErrIllegalBrackets, netx.ProxyErrSchemeOrIllegalChars,
+		netx.ProxyErrInvalidIPv6, netx.ProxyErrInvalidIPv6Zone, netx.ProxyErrIllegalChars,
+		netx.ProxyErrInvalidDNSName, netx.ProxyErrEmptyDNSLabel, netx.ProxyErrHyphenDNSLabel, netx.ProxyErrLongDNSLabel:
+		if u != nil {
+			return fmt.Errorf("频道 %s 的主机地址无效", key)
+		}
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	default:
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
 	}
-	return nil
 }
 
 func readBackupRoute(dec *jsontext.Decoder, exporting bool) (model.Channel, error) {
@@ -6581,12 +6558,21 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte, ctx exportChannelCon
 		extraFields, extraBytes := 0, 0
 		storedKey, hadKey := ch[model.KeyChannelKey]
 		normKey := storedKey
-		if strings.TrimSpace(storedKey) == "" || ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
-			normKey = ch.RecomputeKey()
-			if hadKey {
-				ch[model.KeyChannelKey] = storedKey
-			} else {
-				delete(ch, model.KeyChannelKey)
+		if ch != nil {
+			trimmedKey := strings.TrimSpace(storedKey)
+			hasHeaderOrFusion := ch[model.KeyFusionAudio] != "" ||
+				ch[model.KeyHTTPHeader] != "" ||
+				ch[model.KeyHTTPUserAgent] != "" ||
+				ch[model.KeyHTTPReferrer] != "" ||
+				ch[model.KeyHTTPUserAgentLiteral] != ""
+			if trimmedKey == "" {
+				normKey = ch.Key()
+			} else if hasHeaderOrFusion {
+				if trimmedKey == storedKey {
+					normKey = ch.Key()
+				} else if ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
+					normKey = ch.Key()
+				}
 			}
 		}
 		if len(normKey) > maxBackupStringLen {
@@ -6793,24 +6779,36 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
 		}
 		ctx := exportChannelContext{allowLocal: rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), merged: kind == model.ConfigTypeMerge}
-		if err := budget.prepareExportChannel(rec.Channel, ctx, 0); err != nil {
+		key, err := budget.prepareAndFinalizeExportChannel(rec.Channel, ctx, false)
+		if err != nil {
 			return nil, err
 		}
-		preBytes := channelSnapshotBytes(rec.Channel)
-		rec.Key = rec.Channel.RecomputeKey()
-		if len(rec.Channel) > maxBackupRouteKeys {
-			return nil, errors.New("备份频道字段数量超过上限")
-		}
-		if len(rec.Key) > maxBackupStringLen {
-			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
-		}
-		if err := budget.chargeBytes(channelSnapshotBytes(rec.Channel) - preBytes); err != nil {
-			return nil, err
-		}
+		rec.Key = key
 		rec.PlayedAt = time.Unix(playedUnix, 0)
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func (b *backupChannelBudget) prepareAndFinalizeExportChannel(ch model.Channel, ctx exportChannelContext, setEntryID bool) (string, error) {
+	if err := b.prepareExportChannel(ch, ctx, 0); err != nil {
+		return "", err
+	}
+	preBytes := channelSnapshotBytes(ch)
+	key := ch.RecomputeKey()
+	if setEntryID {
+		ch[model.KeyEntryID] = key
+	}
+	if len(ch) > maxBackupRouteKeys {
+		return "", errors.New("备份频道字段数量超过上限")
+	}
+	if len(key) > maxBackupStringLen {
+		return "", fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+	}
+	if err := b.chargeBytes(channelSnapshotBytes(ch) - preBytes); err != nil {
+		return "", err
+	}
+	return key, nil
 }
 
 func listPlaybackProgressQuery(q sqlQueryer) ([]model.PlaybackProgress, error) {

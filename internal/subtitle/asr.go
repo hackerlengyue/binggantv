@@ -1841,57 +1841,48 @@ func removeDeferredPathLocked(target string) {
 }
 
 // removeDeferredFlatPathLocked removes one flat model weight that still carries
-// a deletion sidecar. The versioned sidecar's strong identity (size,
-// modification time, file type and full SHA-256) is checked under the
-// cross-process model-root lock, so a same-size replacement that preserves the
-// metadata is still recognized. Unreadable, corrupt or non-regular sidecars
-// authorize nothing: the weight and the marker are left untouched, and the
-// deferred entry is dropped so an intact model is not hidden as uninstalled.
-// Callers must hold asrDirMu; the flat lock is taken before any target or
-// sidecar mutation.
+// a deletion sidecar. Callers must hold asrDirMu.
 func removeDeferredFlatPathLocked(clean string) {
-	sidecar := clean + asrDeletePendingMarker
+	removeFlatASRWeightWithSidecarLocked(clean+asrDeletePendingMarker, clean, false)
+}
+
+// removeFlatASRWeightWithSidecarLocked removes one flat model weight queued by
+// a deletion sidecar under the cross-process model-root lock. The versioned
+// sidecar's strong identity (size, modification time, file type and full
+// SHA-256) is verified before unlinking so a concurrent replacement at the same
+// name is never erased. Unreadable, corrupt, missing, or non-regular sidecars
+// authorize nothing and drop stale deferred bookkeeping so intact models remain
+// visible. Callers must hold asrDirMu.
+func removeFlatASRWeightWithSidecarLocked(sidecar, target string, isSweep bool) {
 	clearDeferred := false
 	keepDeferred := false
-	lockErr := withASRFlatLock(filepath.Dir(clean), func() error {
+	lockDir := filepath.Dir(target)
+	if isSweep {
+		lockDir = filepath.Dir(sidecar)
+	}
+	lockErr := withASRFlatLock(lockDir, func() error {
 		markerPresent, markerErr := lstatASRDeletionMarker(sidecar)
-		if markerErr != nil {
-			// A non-regular marker or an Lstat error never authorizes a
-			// deletion, so the target stays live and visible. Only the marker
-			// file itself is left for a later sweep to reclassify.
-			clearDeferred = true
-			return nil
-		}
-		if !markerPresent {
-			// The path is unmarked. It is either a replacement install or a
-			// deletion that already completed; either way the deferred entry
-			// is stale.
+		if markerErr != nil || !markerPresent {
 			clearDeferred = true
 			return nil
 		}
 		identity, state := asrReadWeightSidecarFn(sidecar)
 		switch state {
-		case asrWeightSidecarUnreadable, asrWeightSidecarCorrupt:
-			// A marker that cannot be read or parsed must never authorize
-			// deleting whatever now sits at the target path. It is equally
-			// unable to hide an intact model, so the deferred entry is dropped.
-			clearDeferred = true
-			return nil
-		case asrWeightSidecarMissing:
-			// The marker vanished between the Lstat above and the read. Nothing
-			// on disk authorizes this deletion any more, and the path may hold a
-			// fresh install, so never fall through to an unlink.
-			clearDeferred = true
-			return nil
 		case asrWeightSidecarLegacy, asrWeightSidecarVersioned:
-			// Actionable; the versioned identity is verified below.
+			// Actionable; versioned identity is verified below.
 		default:
-			// An unknown classification is neither an authorization nor a
-			// reason to hide the target.
 			clearDeferred = true
 			return nil
 		}
-		cur, err := os.Lstat(clean)
+		if isSweep {
+			if isASRReservedFlatName(filepath.Base(target)) {
+				return nil
+			}
+			// Tests model a second process publishing a replacement weight while
+			// this sweep is paused right after reading the sidecar.
+			asrFlatSweepReadFn()
+		}
+		cur, err := os.Lstat(target)
 		if errors.Is(err, os.ErrNotExist) {
 			removeRegularFileIfPresent(sidecar)
 			clearDeferred = !pathExistsLstat(sidecar)
@@ -1903,31 +1894,28 @@ func removeDeferredFlatPathLocked(clean string) {
 			return nil
 		}
 		if state == asrWeightSidecarVersioned {
-			matches, matchErr := identity.matches(clean)
+			matches, matchErr := identity.matches(target)
 			if matchErr != nil {
-				// The target could not be hashed; never unlink on a failed
-				// identity read.
 				keepDeferred = true
 				return nil
 			}
 			if !matches {
-				// The sidecar describes a weight that no longer exists: another
-				// process replaced it. Drop the stale marker, never the weight.
+				// The sidecar describes a weight replaced by another process.
+				// Drop the stale marker, never the replacement weight.
 				removeRegularFileIfPresent(sidecar)
 				clearDeferred = !pathExistsLstat(sidecar)
 				keepDeferred = !clearDeferred
 				return nil
 			}
 		}
-		if asrTargetIsControlAliasLocked(filepath.Dir(clean), clean) {
-			// Never unlink the lock inode or a live pointer through an alias.
+		if asrTargetIsControlAliasLocked(lockDir, target) {
 			keepDeferred = true
 			return nil
 		}
-		rmErr := asrRemoveFn(clean)
+		rmErr := asrRemoveFn(target)
 		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			if pathExistsLstat(clean) {
-				_ = asrWeightTombstoneWriteFn(clean)
+			if pathExistsLstat(target) {
+				_ = asrWeightTombstoneWriteFn(target)
 			}
 			keepDeferred = true
 			return nil
@@ -1938,17 +1926,19 @@ func removeDeferredFlatPathLocked(clean string) {
 		return nil
 	})
 	if lockErr != nil {
-		// Never mark an unmarked live weight as deferred because the lock could
-		// not be taken: another process may have published a fresh install and
-		// removed its sidecar while this operation waited.
-		keepDeferred = false
-		clearDeferred = !hasDeletePendingMarker(clean)
+		if isSweep {
+			keepDeferred = hasDeletePendingMarker(target)
+			clearDeferred = !keepDeferred
+		} else {
+			keepDeferred = false
+			clearDeferred = !hasDeletePendingMarker(target)
+		}
 	}
 	if clearDeferred {
-		delete(asrDeferredCleanup, clean)
+		delete(asrDeferredCleanup, target)
 	}
 	if keepDeferred {
-		asrDeferredCleanup[clean] = true
+		asrDeferredCleanup[target] = true
 	}
 }
 
@@ -2438,12 +2428,7 @@ type asrCleanupPlan struct {
 	stages       []string
 	reap         []string
 	flat         []asrFlatCleanup
-	// tombstoned is retained for tests that inspect the plan. Production
-	// collection never populates it: a live model path is never deleted after
-	// the lock is released, because another process (or a path alias) could
-	// vacate the path and install a fresh model in between.
-	tombstoned []string
-	marked     []string
+	marked       []string
 }
 
 func (p *asrCleanupPlan) markLocked(path string) {
@@ -2642,124 +2627,13 @@ func collectStaleASRTempDirsLocked(modelsDir string, sweepStages bool) *asrClean
 }
 
 // cleanupFlatASRWeight removes one flat weight queued by a deletion sidecar.
-// The deferred entry, pin state, marker and target are re-checked under asrDirMu
-// immediately before the cross-process flat lock is taken, and the sidecar's
-// recorded identity is verified immediately before the unlink, so a replacement
-// weight published at the same name is never erased. On lock contention the
-// deferred flag is derived from a validated marker, never from stale pre-lock
-// state: a publisher that finished while this sweep waited has already removed
-// the marker and must be reported as installed, and a corrupt or mismatched
-// marker must not hide the weight it fails to authorize deleting.
 func cleanupFlatASRWeight(sidecar, target string) {
 	asrDirMu.Lock()
 	defer asrDirMu.Unlock()
 	if isPathPinnedLocked(target) || asrActiveTempPaths[target] > 0 {
 		return
 	}
-	clearDeferred := false
-	keepDeferred := false
-	lockErr := withASRFlatLock(filepath.Dir(sidecar), func() error {
-		markerPresent, markerErr := lstatASRDeletionMarker(sidecar)
-		if markerErr != nil {
-			// A non-regular marker or an Lstat error never authorizes a
-			// deletion, so the weight stays live and visible.
-			clearDeferred = true
-			return nil
-		}
-		if !markerPresent {
-			// The queue entry is already gone; a publisher may have replaced
-			// both the weight and its marker.
-			clearDeferred = true
-			return nil
-		}
-		identity, state := asrReadWeightSidecarFn(sidecar)
-		switch state {
-		case asrWeightSidecarUnreadable, asrWeightSidecarCorrupt:
-			// An unreadable or corrupt marker must never authorize unlinking
-			// the target. It also cannot prove a deletion is queued, so it must
-			// not hide the target from the catalog.
-			clearDeferred = true
-			return nil
-		case asrWeightSidecarMissing:
-			// The marker disappeared between the Lstat above and the read: no
-			// deletion is queued any more, so the weight must survive.
-			clearDeferred = true
-			return nil
-		case asrWeightSidecarLegacy, asrWeightSidecarVersioned:
-			// Actionable; a versioned identity is verified below.
-		default:
-			// An unknown classification is neither an authorization nor a
-			// reason to hide the target.
-			clearDeferred = true
-			return nil
-		}
-		if isASRReservedFlatName(filepath.Base(target)) {
-			// A sidecar whose derived target is a private control path can never
-			// authorize unlinking it. Leave all deferred bookkeeping untouched.
-			return nil
-		}
-		// Tests model a second process publishing a replacement weight while
-		// this sweep is paused right after reading the sidecar.
-		asrFlatSweepReadFn()
-		cur, err := os.Lstat(target)
-		if errors.Is(err, os.ErrNotExist) {
-			removeRegularFileIfPresent(sidecar)
-			clearDeferred = !pathExistsLstat(sidecar)
-			keepDeferred = !clearDeferred
-			return nil
-		}
-		if err != nil || cur.IsDir() {
-			keepDeferred = true
-			return nil
-		}
-		if state == asrWeightSidecarVersioned {
-			matches, matchErr := identity.matches(target)
-			if matchErr != nil {
-				keepDeferred = true
-				return nil
-			}
-			if !matches {
-				// The weight at this name is a replacement: the sidecar
-				// describes a file another process already reaped. Drop the
-				// stale marker and leave the replacement untouched.
-				removeRegularFileIfPresent(sidecar)
-				clearDeferred = !pathExistsLstat(sidecar)
-				keepDeferred = !clearDeferred
-				return nil
-			}
-		}
-		if asrTargetIsControlAliasLocked(filepath.Dir(sidecar), target) {
-			// Never unlink the lock inode or a live pointer through an alias.
-			keepDeferred = true
-			return nil
-		}
-		rmErr := asrRemoveFn(target)
-		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			if pathExistsLstat(target) {
-				_ = asrWeightTombstoneWriteFn(target)
-			}
-			keepDeferred = true
-			return nil
-		}
-		removeRegularFileIfPresent(sidecar)
-		clearDeferred = !pathExistsLstat(sidecar)
-		keepDeferred = !clearDeferred
-		return nil
-	})
-	if lockErr != nil {
-		// A competing operation holds the model-root lock. Leave the weight and
-		// its marker for the next sweep and derive visibility from the marker
-		// actually on disk: only a valid legacy or identity-matching v2 marker
-		// may hide an installed weight.
-		keepDeferred = hasDeletePendingMarker(target)
-		clearDeferred = !keepDeferred
-	}
-	if clearDeferred {
-		delete(asrDeferredCleanup, target)
-	}
-	if keepDeferred {
-		asrDeferredCleanup[target] = true
-	}
+	removeFlatASRWeightWithSidecarLocked(sidecar, target, true)
 }
 
 // unpinASRPathByIDLocked releases exactly the acquisition recorded for id.
@@ -2990,9 +2864,123 @@ func asrChildPrefixMatches(base, candidate, rel string) bool {
 // selected by KANKAN_ASR_MODEL_DIR or the user's kankan/asr-models configuration directory.
 // It is idempotent when the model is not installed and defers removal of any
 // model path currently pinned by an active LiveASRSession until that session ends.
-// The optional punctuation model (ID "punctuation") is handled by DeletePunctuationModel.
+// The optional punctuation model (ID "punctuation") is handled by DeletePunctuationModelIn.
 func DeleteASRModel(spec ASRModelSpec) error {
 	return DeleteASRModelIn(spec, "")
+}
+
+// deleteInstalledModelIn removes an installed ASR or punctuation model under
+// the model-root OS lock, vacating directories before reaping outside the lock
+// and deferring any path currently pinned by an active LiveASRSession.
+func deleteInstalledModelIn(modelDir, kindLabel, primaryDir string, collectTargets func(cleanBase string, addTarget func(string))) error {
+	rawBase := asrModelDir(modelDir)
+	if rawBase == "" {
+		return errors.New("cannot determine ASR model directory")
+	}
+	cleanBase, ok := asrValidModelRoot(rawBase)
+	if !ok {
+		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
+	}
+
+	asrDirMu.Lock()
+
+	if _, err := os.Stat(cleanBase); errors.Is(err, os.ErrNotExist) {
+		asrDirMu.Unlock()
+		return nil
+	} else if err != nil {
+		asrDirMu.Unlock()
+		return err
+	}
+
+	var firstErr error
+	var reaps []string
+	// The model-root OS lock spans pointer removal, generation enumeration, and
+	// every removal or tombstoning so a concurrent publisher cannot race into
+	// the enumerated target set.
+	lockErr := withASRFlatLock(cleanBase, func() error {
+		ptrPath := filepath.Join(cleanBase, primaryDir+".active")
+		if isSafeChildPath(cleanBase, ptrPath) {
+			if asrSameFileIdentity(ptrPath, filepath.Join(cleanBase, asrFlatLockName)) {
+				return fmt.Errorf("refusing to unlink ASR control lock via pointer %q", ptrPath)
+			}
+			if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove %s model pointer %q: %w", kindLabel, ptrPath, err)
+			}
+			asrDeleteCriticalSectionFn("pointer-removed")
+		}
+
+		seen := map[string]struct{}{}
+		var targets []string
+		addTarget := func(p string) {
+			p = canonicalPath(p)
+			if !isSafeChildPath(cleanBase, p) {
+				return
+			}
+			if _, ok := seen[p]; ok {
+				return
+			}
+			seen[p] = struct{}{}
+			targets = append(targets, p)
+		}
+		collectTargets(cleanBase, addTarget)
+		asrDeleteCriticalSectionFn("targets-enumerated")
+
+		for _, cand := range targets {
+			info, err := os.Lstat(cand)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("stat %s model path %q: %w", kindLabel, cand, err)
+				}
+				continue
+			}
+			if isPathPinnedLocked(cand) {
+				if deferErr := markDeferredCleanupRootLocked(cand); deferErr != nil && firstErr == nil {
+					firstErr = deferErr
+				}
+				asrDeleteCriticalSectionFn("target-deferred")
+				continue
+			}
+			if info.IsDir() {
+				if reapPath, ok := vacateASRPathLocked(cand); ok {
+					reaps = append(reaps, reapPath)
+					delete(asrDeferredCleanup, cand)
+					asrDeleteCriticalSectionFn("target-removed")
+					continue
+				}
+			}
+			var rmErr error
+			if info.IsDir() {
+				rmErr = removeTombstonedDir(cand)
+			} else {
+				rmErr = deleteFlatASRWeightUnderLock(cand)
+			}
+			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				if pathExistsLstat(cand) && info.IsDir() {
+					if deferErr := markDeferredCleanupRootLocked(cand); deferErr != nil && firstErr == nil {
+						firstErr = deferErr
+					}
+				}
+				if firstErr == nil {
+					firstErr = fmt.Errorf("remove %s model path %q: %w", kindLabel, cand, rmErr)
+				}
+			} else if !pathExistsLstat(cand) && info.IsDir() {
+				delete(asrDeferredCleanup, cand)
+			}
+			asrDeleteCriticalSectionFn("target-removed")
+		}
+		return nil
+	})
+	asrDirMu.Unlock()
+	for _, reapPath := range reaps {
+		reapASRDir(reapPath)
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	return firstErr
 }
 
 // DeleteASRModelIn removes an installed built-in ASR model from modelDir
@@ -3016,59 +3004,7 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 	if model == nil {
 		return fmt.Errorf("unknown ASR model ID: %q", spec.ID)
 	}
-
-	rawBase := asrModelDir(modelDir)
-	if rawBase == "" {
-		return errors.New("cannot determine ASR model directory")
-	}
-	cleanBase, ok := asrValidModelRoot(rawBase)
-	if !ok {
-		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
-	}
-
-	asrDirMu.Lock()
-
-	if _, err := os.Stat(cleanBase); errors.Is(err, os.ErrNotExist) {
-		asrDirMu.Unlock()
-		return nil
-	} else if err != nil {
-		asrDirMu.Unlock()
-		return err
-	}
-
-	var firstErr error
-	var reaps []string
-	// The model-root OS lock is held from before the .active pointer removal
-	// through generation enumeration and every removal or tombstoning. Holding
-	// it only around the pointer removal left a window in which a concurrent
-	// publisher could install a generation that the deletion then enumerated
-	// and removed.
-	lockErr := withASRFlatLock(cleanBase, func() error {
-		ptrPath := filepath.Join(cleanBase, model.directory+".active")
-		if isSafeChildPath(cleanBase, ptrPath) {
-			if asrSameFileIdentity(ptrPath, filepath.Join(cleanBase, asrFlatLockName)) {
-				return fmt.Errorf("refusing to unlink ASR control lock via pointer %q", ptrPath)
-			}
-			if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove ASR model pointer %q: %w", ptrPath, err)
-			}
-			asrDeleteCriticalSectionFn("pointer-removed")
-		}
-
-		seen := map[string]struct{}{}
-		var targets []string
-		addTarget := func(p string) {
-			p = canonicalPath(p)
-			if !isSafeChildPath(cleanBase, p) {
-				return
-			}
-			if _, ok := seen[p]; ok {
-				return
-			}
-			seen[p] = struct{}{}
-			targets = append(targets, p)
-		}
-
+	return deleteInstalledModelIn(modelDir, "ASR", model.directory, func(cleanBase string, addTarget func(string)) {
 		addTarget(filepath.Join(cleanBase, model.directory))
 		addTarget(filepath.Join(cleanBase, model.id))
 		if aliasPointer := filepath.Join(cleanBase, model.id+".active"); isRegularFileLstat(aliasPointer) {
@@ -3084,71 +3020,7 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 		for _, name := range flatASRWhisperNames(model.id) {
 			addTarget(filepath.Join(cleanBase, name))
 		}
-		asrDeleteCriticalSectionFn("targets-enumerated")
-
-		for _, cand := range targets {
-			info, err := os.Lstat(cand)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("stat ASR model path %q: %w", cand, err)
-				}
-				continue
-			}
-			if isPathPinnedLocked(cand) {
-				if deferErr := markDeferredCleanupRootLocked(cand); deferErr != nil && firstErr == nil {
-					firstErr = deferErr
-				}
-				asrDeleteCriticalSectionFn("target-deferred")
-				continue
-			}
-			if info.IsDir() {
-				// Vacate the live path under the lock and delete the private path
-				// afterwards: a concurrent download may reinstall to the same
-				// directory name the instant the lock is released.
-				if reapPath, ok := vacateASRPathLocked(cand); ok {
-					reaps = append(reaps, reapPath)
-					delete(asrDeferredCleanup, cand)
-					asrDeleteCriticalSectionFn("target-removed")
-					continue
-				}
-			}
-			var rmErr error
-			if info.IsDir() {
-				rmErr = removeTombstonedDir(cand)
-			} else {
-				// Flat weights and pointer files are deleted under the same
-				// cross-process lock their publication uses. The lock is
-				// already held for the whole deletion, so the under-lock
-				// variant is required.
-				rmErr = deleteFlatASRWeightUnderLock(cand)
-			}
-			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				if pathExistsLstat(cand) && info.IsDir() {
-					if deferErr := markDeferredCleanupRootLocked(cand); deferErr != nil && firstErr == nil {
-						firstErr = deferErr
-					}
-				}
-				if firstErr == nil {
-					firstErr = fmt.Errorf("remove ASR model path %q: %w", cand, rmErr)
-				}
-			} else if !pathExistsLstat(cand) && info.IsDir() {
-				delete(asrDeferredCleanup, cand)
-			}
-			asrDeleteCriticalSectionFn("target-removed")
-		}
-		return nil
 	})
-	asrDirMu.Unlock()
-	for _, reapPath := range reaps {
-		reapASRDir(reapPath)
-	}
-	if lockErr != nil {
-		return lockErr
-	}
-	return firstErr
 }
 
 // BuiltinASRModelsIn checks an explicit directory, as used by LiveASRConfig.
@@ -4639,12 +4511,6 @@ type stderrTailPipe struct {
 	once        sync.Once
 }
 
-// newStderrTail points cmd.Stderr at a fresh pipe. The caller must call
-// started() after cmd starts (or fails to) and finish() when done.
-func newStderrTail(cmd *exec.Cmd) (*tailBuffer, *stderrTailPipe, error) {
-	return newStderrTailWithLineHook(cmd, nil)
-}
-
 func newStderrTailWithLineHook(cmd *exec.Cmd, onLine func(string)) (*tailBuffer, *stderrTailPipe, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
@@ -4805,22 +4671,6 @@ func (s *LiveASRSession) audioCaptureArgsForOffsetWithSeekPolicy(streamURL strin
 		}
 	}
 	return s.appendAudioCaptureInputForOffsetWithSeekPolicy(args, input, audioTrackIndex, startOffset, accurateSeek, hlsSegmentRetry), nil
-}
-
-func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []string {
-	return s.appendAudioCaptureInputForOffset(args, input, s.config.AudioTrackIndex, s.config.StartOffset)
-}
-
-func (s *LiveASRSession) appendAudioCaptureInputFor(args []string, input string, audioTrackIndex int) []string {
-	return s.appendAudioCaptureInputForOffset(args, input, audioTrackIndex, s.config.StartOffset)
-}
-
-func (s *LiveASRSession) appendAudioCaptureInputForOffset(args []string, input string, audioTrackIndex int, startOffset time.Duration) []string {
-	return s.appendAudioCaptureInputForOffsetWithSeek(args, input, audioTrackIndex, startOffset, true)
-}
-
-func (s *LiveASRSession) appendAudioCaptureInputForOffsetWithSeek(args []string, input string, audioTrackIndex int, startOffset time.Duration, accurateSeek bool) []string {
-	return s.appendAudioCaptureInputForOffsetWithSeekPolicy(args, input, audioTrackIndex, startOffset, accurateSeek, true)
 }
 
 func (s *LiveASRSession) appendAudioCaptureInputForOffsetWithSeekPolicy(args []string, input string, audioTrackIndex int, startOffset time.Duration, accurateSeek, hlsSegmentRetry bool) []string {
@@ -5080,6 +4930,7 @@ func (s *LiveASRSession) fetchHLSPlaylistDocument(ctx context.Context, endpoint 
 	if err != nil {
 		return nil, false
 	}
+	defer baseClient.CloseIdleConnections()
 	doClient, cleanup := subtitleURLClient(baseClient, endpoint)
 	defer cleanup()
 
@@ -5482,6 +5333,11 @@ func isASRHLSPreSegmentTag(line string) bool {
 	return false
 }
 
+// maxASRHLSTotalDuration bounds individual and cumulative #EXTINF durations so
+// float-seconds -> time.Duration and delta -> PCM skipBytes conversions can
+// never overflow int64.
+const maxASRHLSTotalDuration = 365 * 24 * time.Hour
+
 // parseASRHLSMediaPlaylist parses a complete HLS media playlist. ok=false for
 // master playlists, playlists without #EXT-X-ENDLIST (a rolling window cannot
 // be frozen into a local seek playlist), and malformed durations.
@@ -5515,14 +5371,19 @@ func parseASRHLSMediaPlaylist(body string) (*asrHLSMediaPlaylist, bool) {
 			}
 			if !open {
 				if strings.HasPrefix(line, "#EXTINF:") {
+					const maxDurSecs = float64(maxASRHLSTotalDuration) / float64(time.Second)
 					secs, err := strconv.ParseFloat(strings.TrimSpace(strings.SplitN(line[len("#EXTINF:"):], ",", 2)[0]), 64)
-					if err != nil || secs < 0 || math.IsNaN(secs) || math.IsInf(secs, 0) {
+					if err != nil || secs < 0 || math.IsNaN(secs) || math.IsInf(secs, 0) || secs > maxDurSecs {
+						return nil, false
+					}
+					dur := time.Duration(math.Round(secs * float64(time.Second)))
+					if dur < 0 || dur > maxASRHLSTotalDuration {
 						return nil, false
 					}
 					tags := make([]string, 0, len(pendingTags)+1)
 					tags = append(tags, pendingTags...)
 					tags = append(tags, line)
-					current = asrHLSSegment{tags: tags, duration: time.Duration(math.Round(secs * float64(time.Second)))}
+					current = asrHLSSegment{tags: tags, duration: dur}
 					pendingTags = nil
 					open = true
 					continue
@@ -5531,13 +5392,25 @@ func parseASRHLSMediaPlaylist(body string) (*asrHLSMediaPlaylist, bool) {
 				// whole playlist even when a segment-scoped tag such as
 				// #EXT-X-KEY precedes them (RFC 8216 section 4.3.3.2), so they
 				// belong in the header rather than in pendingTags. Once segments
-				// exist, every tag between them stays scoped to the next one.
+				// exist, every tag between them stays scoped to the next one,
+				// except playlist-level sequence tags which are invalid after
+				// the first segment.
+				if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") || strings.HasPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:") {
+					if len(pl.segments) > 0 {
+						return nil, false
+					}
+					pl.header = append(pl.header, line)
+					continue
+				}
 				if len(pl.segments) == 0 && !isASRHLSPreSegmentTag(line) {
 					pl.header = append(pl.header, line)
 					continue
 				}
 				pendingTags = append(pendingTags, line)
 				continue
+			}
+			if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") || strings.HasPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:") {
+				return nil, false
 			}
 			current.tags = append(current.tags, line)
 			continue
@@ -5581,7 +5454,13 @@ func buildASRHLSSegmentSeekPlan(pl *asrHLSMediaPlaylist, startOffset time.Durati
 	}
 	cumulative := make([]time.Duration, len(pl.segments)+1)
 	for i, seg := range pl.segments {
+		if seg.duration < 0 || seg.duration > maxASRHLSTotalDuration-cumulative[i] {
+			return nil, false
+		}
 		cumulative[i+1] = cumulative[i] + seg.duration
+	}
+	if startOffset >= cumulative[len(pl.segments)] {
+		return nil, false
 	}
 	first := 0
 	for i := range pl.segments {
@@ -5593,6 +5472,9 @@ func buildASRHLSSegmentSeekPlan(pl *asrHLSMediaPlaylist, startOffset time.Durati
 	}
 	delta := startOffset - cumulative[first]
 	samples := int64(math.Round(float64(delta) * asrSampleRate / float64(time.Second)))
+	if samples < 0 || samples > math.MaxInt64/asrBytesPerSample {
+		return nil, false
+	}
 	skipBytes := samples * asrBytesPerSample
 
 	resolvedByteRanges, ok := resolveASRHLSImplicitByteRanges(pl)
@@ -5640,6 +5522,12 @@ func buildASRHLSSegmentSeekPlan(pl *asrHLSMediaPlaylist, startOffset time.Durati
 		}
 		b.WriteString(rewritten)
 		b.WriteByte('\n')
+	}
+	if mediaSequence > math.MaxInt-first {
+		return nil, false
+	}
+	if discontinuitySequence > math.MaxInt-droppedDiscontinuities {
+		return nil, false
 	}
 	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", mediaSequence+first)
 	if hasDiscontinuitySequence || droppedDiscontinuities > 0 {
@@ -5916,31 +5804,81 @@ func resolveASRHLSImplicitByteRanges(pl *asrHLSMediaPlaylist) (map[int]string, b
 	return resolved, true
 }
 
-// asrHLSURIAttributeRe matches URI="..." attributes in EXT-X-KEY, EXT-X-MAP
-// and related tags whose relative value would otherwise resolve against the
-// local seek playlist instead of the origin.
-var asrHLSURIAttributeRe = regexp.MustCompile(`(?i)\bURI="([^"]*)"`)
-
-// absolutizeASRHLSURIAttributes rewrites every URI="..." attribute in an HLS
-// tag line to the absolute URL resolveURI returns.
+// absolutizeASRHLSURIAttributes rewrites every standalone URI="..." attribute
+// in an HLS attribute-list tag line to the absolute URL resolveURI returns.
+// Non-attribute tags such as #EXTINF titles, custom attributes whose name ends
+// in URI (e.g. X-AD-URI="..."), and URI="..." substrings inside quoted values
+// are left untouched.
 func absolutizeASRHLSURIAttributes(line string, resolveURI func(string) (string, bool)) (string, bool) {
-	if !asrHLSURIAttributeRe.MatchString(line) {
+	if strings.HasPrefix(line, "#EXTINF:") {
 		return line, true
 	}
-	failed := false
-	rewritten := asrHLSURIAttributeRe.ReplaceAllStringFunc(line, func(match string) string {
-		raw := asrHLSURIAttributeRe.FindStringSubmatch(match)[1]
-		abs, ok := resolveURI(raw)
-		if !ok {
-			failed = true
-			return match
-		}
-		return `URI="` + abs + `"`
-	})
-	if failed {
-		return "", false
+	colon := strings.IndexByte(line, ':')
+	if colon < 0 {
+		return line, true
 	}
-	return rewritten, true
+	rest := line[colon+1:]
+	var b strings.Builder
+	lastCopied := 0
+	rewrote := false
+	pos := 0
+	for pos < len(rest) {
+		for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t' || rest[pos] == ',') {
+			pos++
+		}
+		if pos >= len(rest) {
+			break
+		}
+		nameStart := pos
+		eqRel := strings.IndexByte(rest[pos:], '=')
+		if eqRel < 0 {
+			break
+		}
+		eqPos := pos + eqRel
+		if commaRel := strings.IndexByte(rest[nameStart:eqPos], ','); commaRel >= 0 {
+			pos = nameStart + commaRel + 1
+			continue
+		}
+		key := strings.TrimSpace(rest[nameStart:eqPos])
+		valStart := eqPos + 1
+		if valStart >= len(rest) {
+			break
+		}
+		if rest[valStart] == '"' {
+			endRel := strings.IndexByte(rest[valStart+1:], '"')
+			if endRel < 0 {
+				break
+			}
+			valEnd := valStart + 1 + endRel
+			if strings.EqualFold(key, "URI") {
+				abs, ok := resolveURI(rest[valStart+1 : valEnd])
+				if !ok {
+					return "", false
+				}
+				if !rewrote {
+					b.Grow(len(line) + len(abs))
+					b.WriteString(line[:colon+1])
+					rewrote = true
+				}
+				b.WriteString(rest[lastCopied : valStart+1])
+				b.WriteString(abs)
+				b.WriteByte('"')
+				lastCopied = valEnd + 1
+			}
+			pos = valEnd + 1
+		} else {
+			commaRel := strings.IndexByte(rest[valStart:], ',')
+			if commaRel < 0 {
+				break
+			}
+			pos = valStart + commaRel + 1
+		}
+	}
+	if !rewrote {
+		return line, true
+	}
+	b.WriteString(rest[lastCopied:])
+	return b.String(), true
 }
 
 // asrSeekPlaylistServer serves one generated media playlist to the FFmpeg
@@ -5998,6 +5936,7 @@ func (s *LiveASRSession) fetchCapturePlaylistDocument(ctx context.Context, input
 		if err != nil {
 			return nil
 		}
+		defer client.CloseIdleConnections()
 		fetchCtx, cancel := context.WithTimeout(ctx, asrHLSResolveTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, inputURL, nil)

@@ -95,22 +95,6 @@ func NewSubtitleStabilizer(mode DisplayMode, smoothWindow time.Duration) *Subtit
 	}
 }
 
-// SetMode changes the display mode and resets the smoothing window. The next
-// partial update after switching is emitted immediately.
-func (s *SubtitleStabilizer) SetMode(mode DisplayMode) {
-	if s == nil {
-		return
-	}
-	next := normalizeDisplayMode(mode)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if next == s.mode {
-		return
-	}
-	s.mode = next
-	s.resetLocked()
-}
-
 // Mode returns the current display mode.
 func (s *SubtitleStabilizer) Mode() DisplayMode {
 	if s == nil {
@@ -119,16 +103,6 @@ func (s *SubtitleStabilizer) Mode() DisplayMode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.mode
-}
-
-// SmoothWindow returns the configured partial-update jitter window.
-func (s *SubtitleStabilizer) SmoothWindow() time.Duration {
-	if s == nil {
-		return DefaultSmoothWindow
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.smoothFor
 }
 
 // Reset clears smoothing state, for example when the audio stream restarts.

@@ -31,6 +31,22 @@ type pendingDeepLinkPlay struct {
 	proxy            string
 }
 
+func (a *app) openShareLinkSheet(cfg *model.Config, ch model.Channel, secretCapable bool) {
+	a.shareLinkCfg = cfg
+	a.shareLinkChannel = ch
+	a.shareLinkSecretCapable = secretCapable
+	a.shareIncludeSecrets = false
+	a.shareLinkOpen = true
+	a.shareLinkURL = ""
+	a.shareLinkErr = ""
+	a.regenerateShareLink()
+	if a.shareLinkErr != "" {
+		errMsg := i18n.T(a.settings.language, a.shareLinkErr)
+		a.closeShareLinkModal()
+		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+errMsg, true)
+	}
+}
+
 // openShareConfigDeepLink arms the share sheet for cfg. The default is always
 // a credential-free link; the user must explicitly opt in to secrets.
 func (a *app) openShareConfigDeepLink(cfg *model.Config) {
@@ -52,19 +68,7 @@ func (a *app) openShareConfigDeepLink(cfg *model.Config) {
 	} else {
 		cp.URLTvgs = nil
 	}
-	a.shareLinkCfg = &cp
-	a.shareLinkChannel = nil
-	a.shareLinkSecretCapable = a.configShareSecretCapable(&cp)
-	a.shareIncludeSecrets = false
-	a.shareLinkOpen = true
-	a.shareLinkURL = ""
-	a.shareLinkErr = ""
-	a.regenerateShareLink()
-	if a.shareLinkErr != "" {
-		errMsg := i18n.T(a.settings.language, a.shareLinkErr)
-		a.closeShareLinkModal()
-		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+errMsg, true)
-	}
+	a.openShareLinkSheet(&cp, nil, a.configShareSecretCapable(&cp))
 }
 
 // openShareChannelDeepLink arms the share sheet for one channel. A named
@@ -76,19 +80,8 @@ func (a *app) openShareChannelDeepLink(ch model.Channel) {
 	if len(ch) == 0 {
 		return
 	}
-	a.shareLinkCfg = nil
-	a.shareLinkChannel = ch.Clone()
-	a.shareLinkSecretCapable = a.channelShareSecretCapable(a.shareLinkChannel)
-	a.shareIncludeSecrets = false
-	a.shareLinkOpen = true
-	a.shareLinkURL = ""
-	a.shareLinkErr = ""
-	a.regenerateShareLink()
-	if a.shareLinkErr != "" {
-		errMsg := i18n.T(a.settings.language, a.shareLinkErr)
-		a.closeShareLinkModal()
-		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+errMsg, true)
-	}
+	cloned := ch.Clone()
+	a.openShareLinkSheet(nil, cloned, a.channelShareSecretCapable(cloned))
 }
 
 func (a *app) closeShareLinkModal() {
@@ -173,17 +166,7 @@ func (a *app) regenerateShareLink() {
 	a.shareLinkErr = ""
 	a.shareLinkURL = ""
 	a.shareLinkReport = model.ShareDeepLinkReport{}
-	if a.shareLinkCfg != nil {
-		proxyURL := ""
-		missingNamedProxy := false
-		if id := strings.TrimSpace(a.shareLinkCfg.ProxyID); id != "" && id != proxyChoiceDirect {
-			if p, ok := a.userProxyByID(id); ok {
-				proxyURL = p.URLString()
-			} else {
-				missingNamedProxy = true
-			}
-		}
-		rep, err := model.InspectConfigDeepLinkWithProxy(a.shareLinkCfg, proxyURL, a.shareIncludeSecrets)
+	applyReport := func(rep model.ShareDeepLinkReport, missingNamedProxy bool, err error) {
 		if err != nil {
 			a.shareLinkErr = err.Error()
 			return
@@ -193,6 +176,18 @@ func (a *app) regenerateShareLink() {
 		}
 		a.shareLinkReport = rep
 		a.shareLinkURL = rep.URL
+	}
+	if a.shareLinkCfg != nil {
+		proxyURL, missingNamedProxy := "", false
+		if id := strings.TrimSpace(a.shareLinkCfg.ProxyID); id != "" && id != proxyChoiceDirect {
+			if p, ok := a.userProxyByID(id); ok {
+				proxyURL = p.URLString()
+			} else {
+				missingNamedProxy = true
+			}
+		}
+		rep, err := model.InspectConfigDeepLinkWithProxy(a.shareLinkCfg, proxyURL, a.shareIncludeSecrets)
+		applyReport(rep, missingNamedProxy, err)
 		return
 	}
 	if len(a.shareLinkChannel) != 0 {
@@ -213,15 +208,7 @@ func (a *app) regenerateShareLink() {
 			}
 		}
 		rep, err := model.InspectChannelPlayDeepLink(ch, a.shareIncludeSecrets)
-		if err != nil {
-			a.shareLinkErr = err.Error()
-			return
-		}
-		if missingNamedProxy {
-			rep.InvalidProxyOmitted = true
-		}
-		a.shareLinkReport = rep
-		a.shareLinkURL = rep.URL
+		applyReport(rep, missingNamedProxy, err)
 	}
 }
 
@@ -301,44 +288,34 @@ func (a *app) shareLinkNoticeLines(tr func(string) string) []string {
 		return nil
 	}
 	var lines []string
-	var omitted []string
-	omitted = append(omitted, rep.OmittedHeaders...)
-	if rep.OmittedAccountCredentials {
-		omitted = append(omitted, tr("账号/密码"))
+	type flagLabel struct {
+		on  bool
+		key string
 	}
-	if rep.OmittedURLCredentials {
-		omitted = append(omitted, tr("地址内凭据"))
+	appendGroup := func(prefixKey string, base []string, flags ...flagLabel) {
+		items := append([]string(nil), base...)
+		for _, fl := range flags {
+			if fl.on {
+				items = append(items, tr(fl.key))
+			}
+		}
+		if len(items) > 0 {
+			lines = append(lines, tr(prefixKey)+strings.Join(items, ", "))
+		}
 	}
-	if rep.OmittedProxyCredentials {
-		omitted = append(omitted, tr("代理凭据"))
-	}
-	if len(omitted) > 0 {
-		lines = append(lines, tr("当前链接未包含（开启敏感凭据后可包含）：")+strings.Join(omitted, ", "))
-	}
-
-	var confirm []string
-	confirm = append(confirm, rep.ConfirmationHeaders...)
-	if rep.ProxyConfirmation {
-		confirm = append(confirm, tr("专用代理"))
-	}
-	if len(confirm) > 0 {
-		lines = append(lines, tr("打开链接时需接收端手动确认后才会应用：")+strings.Join(confirm, ", "))
-	}
-
-	var unsupported []string
-	unsupported = append(unsupported, rep.UnsupportedHeaders...)
-	if rep.ProxyIgnoredOnOpen {
-		unsupported = append(unsupported, tr("专用代理（导入配置时需手动选择）"))
-	}
-	if rep.DirectProxyOmitted {
-		unsupported = append(unsupported, tr("直连模式（不使用代理）"))
-	}
-	if rep.InvalidProxyOmitted {
-		unsupported = append(unsupported, tr("无效或已失效的代理"))
-	}
-	if len(unsupported) > 0 {
-		lines = append(lines, tr("以下设置无法通过深链自动应用：")+strings.Join(unsupported, ", "))
-	}
+	appendGroup("当前链接未包含（开启敏感凭据后可包含）：", rep.OmittedHeaders,
+		flagLabel{rep.OmittedAccountCredentials, "账号/密码"},
+		flagLabel{rep.OmittedURLCredentials, "地址内凭据"},
+		flagLabel{rep.OmittedProxyCredentials, "代理凭据"},
+	)
+	appendGroup("打开链接时需接收端手动确认后才会应用：", rep.ConfirmationHeaders,
+		flagLabel{rep.ProxyConfirmation, "专用代理"},
+	)
+	appendGroup("以下设置无法通过深链自动应用：", rep.UnsupportedHeaders,
+		flagLabel{rep.ProxyIgnoredOnOpen, "专用代理（导入配置时需手动选择）"},
+		flagLabel{rep.DirectProxyOmitted, "直连模式（不使用代理）"},
+		flagLabel{rep.InvalidProxyOmitted, "无效或已失效的代理"},
+	)
 	return lines
 }
 
@@ -423,119 +400,128 @@ func (a *app) copyShareLink(text string) {
 	})
 }
 
-func (a *app) mountShareLinkDialog(w *windowSignals, sm *shareModalSignals) {
+func shareOutlinedBlock(radius s.Attr, padV, padH float32, children func()) {
+	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
+		Style(s.Width(s.Fill), radius, s.Padding(padV, padH)).
+		Children(children)
+}
+
+func (a *app) mountShareDialogShell(
+	w *windowSignals,
+	modalKey string,
+	open *ui.Signal[bool],
+	titleKey, closeKey, actionsKey string,
+	onDismiss, onClose func(),
+	body func(lang i18n.Lang, tr func(string) func() string),
+	actions func(tr func(string) func() string),
+) {
 	tr := trFunc(w)
-	lobeModalKeyed("modal-share-link", w.modal.shareOpen, func() {
-		// The sheet's own dismiss can arrive after a deep link already closed
-		// it; running close again then would republish and, before the split
-		// above, cancel a just-armed play confirmation.
-		if a.shareLinkOpen {
-			a.closeShareLinkModal()
-		}
-	}, func() {
-		ui.DynamicOn(func() i18n.Lang { return w.appearance.resolvedLang.Get() }, func(lang i18n.Lang) {
+	lobeModalKeyed(modalKey, open, onDismiss, func() {
+		ui.DynamicOn(w.appearance.resolvedLang.Get, func(lang i18n.Lang) {
 			ui.Column().Style(a9ModalWidth(w, 580), s.Gap(12)).Children(func() {
-				lobeModalHeader(tr("分享链接"), staticBool(false), "share-link-close", tr("关闭"), func() {
-					a.closeShareLinkModal()
-				})
-				ui.Show(func() bool { return sm.err.Get() != "" }, func() {
-					ui.Text(func() string {
-						return i18n.TForLang(lang, "生成分享链接失败：") + i18n.TForLang(lang, sm.err.Get())
-					}).Style(s.FontSize(12.5), a9ErrorTextStyle())
-				}, func() {
-					layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-						Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(10, 12)).
-						Children(func() {
-							layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-									ui.Text(func() string { return i18n.IsolateDisplayPathForLocale(string(lang), sm.url.Get()) }).
-									Style(s.FontSize(12), a9PrimaryTextStyle())
-							}).Style(s.Width(s.Fill), s.MaxHeight(108))
-						})
-					ui.Show(func() bool { return len(sm.notices.Get()) > 0 }, func() {
-						layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-							Style(s.Width(s.Fill), a9RadiusStyle(), s.Padding(8, 10)).
-							Children(func() {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-									ui.For(sm.notices, func(line string) string { return line }, func(line string) {
-										ui.Text(line).Style(s.FontSize(11.5), a9WarningTextStyle())
-									})
-								})
-							})
-					})
-				})
-				ui.Show(sm.secretCapable.Get, func() {
-					lobeSettingsSwitchRow("share-link-secrets",
-						tr("包含账号密码与敏感请求头"),
-						tr("分享链接包含敏感凭据，请仅发送给可信的人。"),
-						sm.secrets, false, func(on bool) {
-							a.shareIncludeSecrets = on
-							a.regenerateShareLink()
-							a.publishUI(changeModal)
-						})
-				})
-				ui.Row().Key("share-link-actions").
+				lobeModalHeader(tr(titleKey), staticBool(false), closeKey, tr("关闭"), onClose)
+				body(lang, tr)
+				ui.Row().Key(actionsKey).
 					Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).
-					Children(func() {
-						action.Button(tr("复制链接"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}).
-							Disabled(func() bool { return sm.err.Get() != "" || sm.url.Get() == "" }).
-							OnClick(func() { a.copyShareLink(sm.url.Peek()) })
-						action.Button(tr("关闭"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-							OnClick(a.closeShareLinkModal)
-					})
+					Children(func() { actions(tr) })
 			})
 		})
 	})
 }
 
-func (a *app) mountDeepLinkConfirmDialog(w *windowSignals, sm *shareModalSignals) {
-	tr := trFunc(w)
-	lobeModalKeyed("modal-deeplink-play-confirm", w.modal.deepLinkConfirmOpen, func() {
-		a.cancelDeepLinkPlay()
-	}, func() {
-		ui.DynamicOn(func() i18n.Lang { return w.appearance.resolvedLang.Get() }, func(lang i18n.Lang) {
-			authLine := func() string {
-				return i18n.TForLang(lang, "认证请求头：") + strings.Join(sm.dlAuth.Get(), ", ") + " " + i18n.TForLang(lang, "（凭据值已隐藏）")
+func (a *app) mountShareLinkDialog(w *windowSignals, sm *shareModalSignals) {
+	a.mountShareDialogShell(w, "modal-share-link", w.modal.shareOpen,
+		"分享链接", "share-link-close", "share-link-actions",
+		func() {
+			// The sheet's own dismiss can arrive after a deep link already closed
+			// it; running close again then would republish and, before the split
+			// above, cancel a just-armed play confirmation.
+			if a.shareLinkOpen {
+				a.closeShareLinkModal()
 			}
-			ui.Column().Style(a9ModalWidth(w, 580), s.Gap(12)).Children(func() {
-				lobeModalHeader(tr("确认打开外部播放链接"), staticBool(false), "deeplink-play-close", tr("关闭"), func() {
-					a.cancelDeepLinkPlay()
+		},
+		a.closeShareLinkModal,
+		func(lang i18n.Lang, tr func(string) func() string) {
+			ui.Show(func() bool { return sm.err.Get() != "" }, func() {
+				ui.Text(func() string {
+					return i18n.TForLang(lang, "生成分享链接失败：") + i18n.TForLang(lang, sm.err.Get())
+				}).Style(s.FontSize(12.5), a9ErrorTextStyle())
+			}, func() {
+				shareOutlinedBlock(a9RadiusLGStyle(), 10, 12, func() {
+					layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+						ui.Text(func() string { return i18n.IsolateDisplayPathForLocale(string(lang), sm.url.Get()) }).
+							Style(s.FontSize(12), a9PrimaryTextStyle())
+					}).Style(s.Width(s.Fill), s.MaxHeight(108))
 				})
-				ui.Text(tr("此播放链接包含自定义代理或认证请求头，请确认来源可信后再继续。")).
-					Style(s.FontSize(12.5), a9WarningTextStyle())
-				layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-					Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(10, 12)).
-					Children(func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-							ui.Text(func() string {
-								return i18n.TForLang(lang, "目标地址：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlURL.Get())
-							}).Style(s.FontSize(12), a9PrimaryTextStyle())
-							ui.Show(func() bool { return sm.dlProxy.Get() != "" }, func() {
-								ui.Text(func() string {
-									line := i18n.TForLang(lang, "专用代理：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlProxy.Get())
-									if model.ShareURLHasEmbeddedSecrets(a.deepLinkPendingProxy()) {
-										line += " " + i18n.TForLang(lang, "（包含代理认证凭据，已隐藏）")
-									}
-									return line
-								}).Style(s.FontSize(12), a9PrimaryTextStyle())
-							})
-							ui.Show(func() bool { return len(sm.dlAuth.Get()) > 0 }, func() {
-								ui.Text(authLine).Style(s.FontSize(12), a9PrimaryTextStyle())
+				ui.Show(func() bool { return len(sm.notices.Get()) > 0 }, func() {
+					shareOutlinedBlock(a9RadiusStyle(), 8, 10, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+							ui.For(sm.notices, func(line string) string { return line }, func(line string) {
+								ui.Text(line).Style(s.FontSize(11.5), a9WarningTextStyle())
 							})
 						})
 					})
-				ui.Row().Key("deeplink-play-actions").
-					Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).
-					Children(func() {
-						action.Button(tr("取消"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-							OnClick(a.cancelDeepLinkPlay)
-						action.Button(tr("忽略代理与认证播放"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-							OnClick(func() { a.confirmDeepLinkPlay(false) })
-						action.Button(tr("应用并播放"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
-							OnClick(func() { a.confirmDeepLinkPlay(true) })
+				})
+			})
+			ui.Show(sm.secretCapable.Get, func() {
+				lobeSettingsSwitchRow("share-link-secrets",
+					tr("包含账号密码与敏感请求头"),
+					tr("分享链接包含敏感凭据，请仅发送给可信的人。"),
+					sm.secrets, false, func(on bool) {
+						a.shareIncludeSecrets = on
+						a.regenerateShareLink()
+						a.publishUI(changeModal)
 					})
 			})
-		})
-	})
+		},
+		func(tr func(string) func() string) {
+			action.Button(tr("复制链接"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}).
+				Disabled(func() bool { return sm.err.Get() != "" || sm.url.Get() == "" }).
+				OnClick(func() { a.copyShareLink(sm.url.Peek()) })
+			action.Button(tr("关闭"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				OnClick(a.closeShareLinkModal)
+		},
+	)
+}
+
+func (a *app) mountDeepLinkConfirmDialog(w *windowSignals, sm *shareModalSignals) {
+	a.mountShareDialogShell(w, "modal-deeplink-play-confirm", w.modal.deepLinkConfirmOpen,
+		"确认打开外部播放链接", "deeplink-play-close", "deeplink-play-actions",
+		a.cancelDeepLinkPlay, a.cancelDeepLinkPlay,
+		func(lang i18n.Lang, tr func(string) func() string) {
+			ui.Text(tr("此播放链接包含自定义代理或认证请求头，请确认来源可信后再继续。")).
+				Style(s.FontSize(12.5), a9WarningTextStyle())
+			shareOutlinedBlock(a9RadiusLGStyle(), 10, 12, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Text(func() string {
+						return i18n.TForLang(lang, "目标地址：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlURL.Get())
+					}).Style(s.FontSize(12), a9PrimaryTextStyle())
+					ui.Show(func() bool { return sm.dlProxy.Get() != "" }, func() {
+						ui.Text(func() string {
+							line := i18n.TForLang(lang, "专用代理：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlProxy.Get())
+							if model.ShareURLHasEmbeddedSecrets(a.deepLinkPendingProxy()) {
+								line += " " + i18n.TForLang(lang, "（包含代理认证凭据，已隐藏）")
+							}
+							return line
+						}).Style(s.FontSize(12), a9PrimaryTextStyle())
+					})
+					ui.Show(func() bool { return len(sm.dlAuth.Get()) > 0 }, func() {
+						ui.Text(func() string {
+							return i18n.TForLang(lang, "认证请求头：") + strings.Join(sm.dlAuth.Get(), ", ") + " " + i18n.TForLang(lang, "（凭据值已隐藏）")
+						}).Style(s.FontSize(12), a9PrimaryTextStyle())
+					})
+				})
+			})
+		},
+		func(tr func(string) func() string) {
+			action.Button(tr("取消"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				OnClick(a.cancelDeepLinkPlay)
+			action.Button(tr("忽略代理与认证播放"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				OnClick(func() { a.confirmDeepLinkPlay(false) })
+			action.Button(tr("应用并播放"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
+				OnClick(func() { a.confirmDeepLinkPlay(true) })
+		},
+	)
 }
 
 // deepLinkPendingProxy returns the pending deep link's proxy for the embedded

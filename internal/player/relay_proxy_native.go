@@ -72,20 +72,18 @@ func (r *RelayServer) StartNativeProxySession(ctx context.Context, req SessionRe
 	// than issuing a blocking startup HTTP fetch (which would stall surf.Open
 	// and double-consume non-master single-use IPTV URLs).
 	opts.HLSPreselect = false
-	sess, err := r.StartHTTPProxySession(ctx, opts)
+	sess, err := r.startPublicHTTPProxySession(ctx, opts, httpProxySessionInit{
+		relayMode:          nativeProxyRelayMode,
+		nativeHLSPreselect: passiveHLSPreselect,
+		nativePreferredDPI: preferredDPI,
+	})
 	if err != nil {
-		// StartHTTPProxySession reports every failure as an "hls-proxy"
-		// RelayStartError; keep the message and cause but advertise the mode that
-		// the caller actually asked for.
 		var startErr *RelayStartError
-		if errors.As(err, &startErr) && startErr != nil && startErr.Err != nil {
-			err = startErr.Err
+		if !errors.As(err, &startErr) {
+			return nil, &RelayStartError{Mode: nativeProxyRelayMode, Err: err}
 		}
-		return nil, &RelayStartError{Mode: nativeProxyRelayMode, Err: err}
+		return nil, err
 	}
-	sess.RelayMode = nativeProxyRelayMode
-	sess.nativeHLSPreselect = passiveHLSPreselect
-	sess.nativePreferredDPI = preferredDPI
 	return sess, nil
 }
 
@@ -317,18 +315,19 @@ func (s *Session) SetNativeMediaObserver(mediaURL string, fn func(NativeMediaObs
 		return
 	}
 	var immediate NativeMediaObservation
-	hasImmediate := false
+	deliver := false
 	s.mu.Lock()
 	if !s.stopped {
 		s.nativeMediaURL = strings.TrimSpace(mediaURL)
 		s.nativeMediaObserver = fn
-		if v := ManifestLiveness(s.manifestLiveness.Load()); v != ManifestLivenessUnknown && s.nativeMediaObserved.CompareAndSwap(false, true) {
-			immediate = NativeMediaObservation{Liveness: v}
-			hasImmediate = true
+		if s.hasNativeMediaObs && !s.nativeMediaDelivered {
+			s.nativeMediaDelivered = true
+			immediate = s.nativeMediaObs
+			deliver = true
 		}
 	}
 	s.mu.Unlock()
-	if hasImmediate {
+	if deliver {
 		fn(immediate)
 	}
 }
@@ -340,15 +339,24 @@ func (s *Session) reportNativeMediaObservation(obs NativeMediaObservation) {
 	if obs.Liveness != ManifestLivenessUnknown {
 		s.manifestLiveness.Store(uint32(obs.Liveness))
 	}
-	if !s.nativeMediaObserved.CompareAndSwap(false, true) {
-		return
-	}
+	var (
+		fn        func(NativeMediaObservation)
+		delivered NativeMediaObservation
+	)
 	s.mu.Lock()
-	stopped := s.stopped
-	fn := s.nativeMediaObserver
+	if !s.hasNativeMediaObs {
+		s.nativeMediaObs = obs
+		s.hasNativeMediaObs = true
+		s.nativeMediaObserved.Store(true)
+	}
+	if !s.stopped && s.nativeMediaObserver != nil && !s.nativeMediaDelivered {
+		s.nativeMediaDelivered = true
+		fn = s.nativeMediaObserver
+		delivered = s.nativeMediaObs
+	}
 	s.mu.Unlock()
-	if !stopped && fn != nil {
-		fn(obs)
+	if fn != nil {
+		fn(delivered)
 	}
 }
 

@@ -375,8 +375,8 @@ type persistedSettingsDTO struct {
 	SidebarCollapsed          bool     `json:"sidebarCollapsed"`
 }
 
-func sanitizeFloat64(v, fallback, minVal, maxVal float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
+func sanitizeFloat[T ~float32 | ~float64](v, fallback, minVal, maxVal T) T {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 		return fallback
 	}
 	if minVal != maxVal {
@@ -390,19 +390,12 @@ func sanitizeFloat64(v, fallback, minVal, maxVal float64) float64 {
 	return v
 }
 
+func sanitizeFloat64(v, fallback, minVal, maxVal float64) float64 {
+	return sanitizeFloat(v, fallback, minVal, maxVal)
+}
+
 func sanitizeFloat32(v, fallback, minVal, maxVal float32) float32 {
-	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-		return fallback
-	}
-	if minVal != maxVal {
-		if v < minVal {
-			return minVal
-		}
-		if v > maxVal {
-			return maxVal
-		}
-	}
-	return v
+	return sanitizeFloat(v, fallback, minVal, maxVal)
 }
 
 func sanitizeSettingsHexColor(raw, fallback string) string {
@@ -455,6 +448,15 @@ var settingsDTOLanguageValues = []string{
 	"en", "ja", "de", "es", "pt", "ru", "ar", "th", "tr", "vi",
 }
 
+var settingLanguageAliases = map[string]string{
+	"zh-Hans": "简体中文", "zh-CN": "简体中文",
+	"zh-Hant": "繁體中文", "zh-TW": "繁體中文",
+	"zh-HK": "繁體中文（香港）",
+	"en":    "English", "ja": "日本語", "de": "Deutsch", "es": "Español",
+	"pt": "Português", "ru": "Русский", "ar": "العربية", "th": "ไทย",
+	"tr": "Türkçe", "vi": "Tiếng Việt",
+}
+
 // canonicalizeSettingLanguage sanitizes a persisted language value and maps
 // legacy/BCP-47 tags (e.g. "en", "ar", "zh-CN") to the picker's canonical
 // setting name so the Language picker always shows the active checkmark,
@@ -464,36 +466,10 @@ func canonicalizeSettingLanguage(raw, fallback string) string {
 	if lang == i18n.FollowSystem {
 		return lang
 	}
-	switch lang {
-	case "zh-Hans", "zh-CN":
-		return "简体中文"
-	case "zh-Hant", "zh-TW":
-		return "繁體中文"
-	case "zh-HK":
-		return "繁體中文（香港）"
-	case "en":
-		return "English"
-	case "ja":
-		return "日本語"
-	case "de":
-		return "Deutsch"
-	case "es":
-		return "Español"
-	case "pt":
-		return "Português"
-	case "ru":
-		return "Русский"
-	case "ar":
-		return "العربية"
-	case "th":
-		return "ไทย"
-	case "tr":
-		return "Türkçe"
-	case "vi":
-		return "Tiếng Việt"
-	default:
-		return lang
+	if canonical, ok := settingLanguageAliases[lang]; ok {
+		return canonical
 	}
+	return lang
 }
 
 // canonicalizePreferredDPI sanitizes a persisted quality preference and
@@ -578,8 +554,51 @@ func getSettingsFieldPairs() []settingsFieldPair {
 	return settingsFieldPairs
 }
 
+// sanitizeSharedFields normalizes the numeric, color, enum, and trimmed string
+// fields shared identically between toDTO() and toSettings().
+func (s *uiSettings) sanitizeSharedFields(def uiSettings, zeroDefaultSubPos bool) {
+	posFloat := sanitizeFloat64
+	if zeroDefaultSubPos {
+		posFloat = sanitizeFloat64ZeroDefault
+	}
+	s.playTimeout = sanitizeFloat64(s.playTimeout, def.playTimeout, 1, 99)
+	s.miniBufferTime = sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30)
+	s.recentlyMax = sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50)
+	s.refreshInterval = sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440)
+	s.previewConcurrency = sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency)
+	s.previewTimeout = sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99)
+	s.subMainFontSize = sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150)
+	s.subOrigFontSize = sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150)
+	s.subOutlineWidth = sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5)
+	s.subTextColor = sanitizeSettingsHexColor(s.subTextColor, def.subTextColor)
+	s.subBgOpacity = sanitizeFloat64(s.subBgOpacity, def.subBgOpacity, 0, 1)
+	s.subLLMMaxCtx = sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20)
+	s.launchPlaySource = sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...)
+	s.splitLayoutMode = sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9")
+	s.subDisplayMode = sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式")
+	s.subMainFontSizeFullscreen = posFloat(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150)
+	s.subOrigFontSizeFullscreen = posFloat(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150)
+	s.subFloatCenterX = posFloat(s.subFloatCenterX, def.subFloatCenterX, 0.1, 0.9)
+	s.subFloatCenterY = posFloat(s.subFloatCenterY, def.subFloatCenterY, 0.1, 0.95)
+	s.subFloatFullCenterX = posFloat(s.subFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9)
+	s.subFloatFullCenterY = posFloat(s.subFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95)
+	s.subBgMode = sanitizeEnum(s.subBgMode, def.subBgMode, "transparent", "color", "blur")
+	s.subBgColor = sanitizeSettingsHexColor(s.subBgColor, def.subBgColor)
+	s.subOutlineColor = sanitizeSettingsHexColor(s.subOutlineColor, def.subOutlineColor)
+	s.subOrigTextColor = sanitizeSettingsHexColor(s.subOrigTextColor, def.subOrigTextColor)
+	s.subOrigBgColor = sanitizeSettingsHexColor(s.subOrigBgColor, def.subOrigBgColor)
+	s.subOrigBgOpacity = sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
+	s.subOrigOutlineWidth = sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
+	s.subOrigOutlineColor = sanitizeSettingsHexColor(s.subOrigOutlineColor, def.subOrigOutlineColor)
+	s.playbackVolume = clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
+	s.mouseWheelMode = sanitizeEnum(s.mouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled")
+	s.loopMode = sanitizeEnum(s.loopMode, def.loopMode, "off", "single", "list")
+	s.selectProxyID = strings.TrimSpace(s.selectProxyID)
+	s.themeColor = strings.TrimSpace(s.themeColor)
+}
+
 func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
-	def := defaultUISettings()
+	s.sanitizeSharedFields(defaultUISettings(), false)
 	var d persistedSettingsDTO
 	dv := reflect.ValueOf(&d).Elem()
 	sv := reflect.ValueOf(&s).Elem()
@@ -595,40 +614,6 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 			df.Set(sfVal)
 		}
 	}
-	d.PlayTimeout = sanitizeFloat64(s.playTimeout, def.playTimeout, 1, 99)
-	d.MiniBufferTime = sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30)
-	d.RecentlyMax = sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50)
-	d.RefreshInterval = sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440)
-	d.PreviewConcurrency = sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency)
-	d.PreviewTimeout = sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99)
-	d.SubMainFontSize = sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150)
-	d.SubOrigFontSize = sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150)
-	d.SubOutlineWidth = sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5)
-	d.SubTextColor = sanitizeSettingsHexColor(s.subTextColor, def.subTextColor)
-	*d.SubBgOpacity = sanitizeFloat64(s.subBgOpacity, def.subBgOpacity, 0, 1)
-	d.SubLLMMaxCtx = sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20)
-	d.LaunchPlaySource = sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...)
-	d.SplitLayoutMode = sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9")
-	d.SubDisplayMode = sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式")
-	d.SubMainFontSizeFullscreen = sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150)
-	d.SubOrigFontSizeFullscreen = sanitizeFloat64(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150)
-	d.SubFloatCenterX = sanitizeFloat64(s.subFloatCenterX, def.subFloatCenterX, 0.1, 0.9)
-	d.SubFloatCenterY = sanitizeFloat64(s.subFloatCenterY, def.subFloatCenterY, 0.1, 0.95)
-	d.SubFloatFullCenterX = sanitizeFloat64(s.subFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9)
-	d.SubFloatFullCenterY = sanitizeFloat64(s.subFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95)
-	d.SubBgMode = sanitizeEnum(s.subBgMode, def.subBgMode, "transparent", "color", "blur")
-	d.SubBgColor = sanitizeSettingsHexColor(s.subBgColor, def.subBgColor)
-	d.SubOutlineColor = sanitizeSettingsHexColor(s.subOutlineColor, def.subOutlineColor)
-	d.SubOrigTextColor = sanitizeSettingsHexColor(s.subOrigTextColor, def.subOrigTextColor)
-	d.SubOrigBgColor = sanitizeSettingsHexColor(s.subOrigBgColor, def.subOrigBgColor)
-	*d.SubOrigBgOpacity = sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
-	*d.SubOrigOutlineWidth = sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
-	d.SubOrigOutlineColor = sanitizeSettingsHexColor(s.subOrigOutlineColor, def.subOrigOutlineColor)
-	*d.PlaybackVolume = clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
-	d.MouseWheelMode = sanitizeEnum(s.mouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled")
-	d.LoopMode = sanitizeEnum(s.loopMode, def.loopMode, "off", "single", "list")
-	d.SelectProxyID = strings.TrimSpace(s.selectProxyID)
-	d.ThemeColor = strings.TrimSpace(s.themeColor)
 	d.SidebarWidth = sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth)
 	d.SidebarCollapsed = collapsed
 	return d
@@ -665,58 +650,13 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 	s.preferredDPI = canonicalizePreferredDPI(d.PreferredDPI, def.preferredDPI)
 	s.defaultAspect = sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3")
 	s.subtitleSelection = sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭")
-	s.playTimeout = sanitizeFloat64(d.PlayTimeout, def.playTimeout, 1, 99)
-	s.miniBufferTime = sanitizeFloat64(d.MiniBufferTime, def.miniBufferTime, 0, 30)
 	s.listStyle = sanitizeEnum(d.ListStyle, def.listStyle, "宫格", "单列表", "列表", "简洁")
-	s.recentlyMax = sanitizeFloat64(d.RecentlyMax, def.recentlyMax, 1, 50)
-	s.refreshInterval = sanitizeFloat64(d.RefreshInterval, def.refreshInterval, 30, 1440)
-	s.previewConcurrency = sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency)
-	s.previewTimeout = sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99)
 	s.customProxyType = sanitizeEnum(strings.ToUpper(strings.TrimSpace(d.CustomProxyType)), def.customProxyType, "HTTP", "HTTPS", "SOCKS5", "SOCKS5H")
 	s.asrModelName = sanitizeEnum(d.ASRModelName, def.asrModelName, "", "未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语")
 	s.subTargetLang = sanitizeEnum(d.SubTargetLang, def.subTargetLang, allowedSubTargetLangs...)
 	s.subTranslationMode = sanitizeEnum(d.SubTranslationMode, def.subTranslationMode, "双语", "仅译文")
 	s.subProvider = sanitizeEnum(d.SubProvider, def.subProvider, "免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM")
-	s.subMainFontSize = sanitizeFloat64(d.SubMainFontSize, def.subMainFontSize, 10, 150)
-	s.subOrigFontSize = sanitizeFloat64(d.SubOrigFontSize, def.subOrigFontSize, 10, 150)
-	s.subOutlineWidth = sanitizeFloat64(d.SubOutlineWidth, def.subOutlineWidth, 0, 5)
-	s.subTextColor = sanitizeSettingsHexColor(d.SubTextColor, def.subTextColor)
-	if d.SubBgOpacity != nil {
-		s.subBgOpacity = sanitizeFloat64(*d.SubBgOpacity, def.subBgOpacity, 0, 1)
-	}
-	s.subLLMMaxCtx = sanitizeFloat64(d.SubLLMMaxCtx, def.subLLMMaxCtx, 1, 20)
-	s.launchPlaySource = sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...)
-	s.splitLayoutMode = sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9")
-	s.subDisplayMode = sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式")
-	s.subMainFontSizeFullscreen = sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150)
-	s.subOrigFontSizeFullscreen = sanitizeFloat64ZeroDefault(d.SubOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150)
-	s.subFloatCenterX = sanitizeFloat64ZeroDefault(d.SubFloatCenterX, def.subFloatCenterX, 0.1, 0.9)
-	s.subFloatCenterY = sanitizeFloat64ZeroDefault(d.SubFloatCenterY, def.subFloatCenterY, 0.1, 0.95)
-	s.subFloatFullCenterX = sanitizeFloat64ZeroDefault(d.SubFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9)
-	s.subFloatFullCenterY = sanitizeFloat64ZeroDefault(d.SubFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95)
-	s.subBgMode = sanitizeEnum(d.SubBgMode, def.subBgMode, "transparent", "color", "blur")
-	s.subBgColor = sanitizeSettingsHexColor(d.SubBgColor, def.subBgColor)
-	s.subOutlineColor = sanitizeSettingsHexColor(d.SubOutlineColor, def.subOutlineColor)
-	s.subOrigTextColor = sanitizeSettingsHexColor(d.SubOrigTextColor, def.subOrigTextColor)
-	s.subOrigBgColor = sanitizeSettingsHexColor(d.SubOrigBgColor, def.subOrigBgColor)
-	if d.SubOrigBgOpacity != nil {
-		s.subOrigBgOpacity = sanitizeFloat64(*d.SubOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
-	}
-	if d.SubOrigOutlineWidth != nil {
-		s.subOrigOutlineWidth = sanitizeFloat64(*d.SubOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
-	}
-	s.subOrigOutlineColor = sanitizeSettingsHexColor(d.SubOrigOutlineColor, def.subOrigOutlineColor)
-	if d.PlaybackVolume != nil {
-		maxVol := 1.0
-		if d.AllowVolumeBoost {
-			maxVol = playerVolumeBoostMax
-		}
-		s.playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, maxVol)
-	}
-	s.mouseWheelMode = sanitizeEnum(d.MouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled")
-	s.loopMode = sanitizeEnum(d.LoopMode, def.loopMode, "off", "single", "list")
-	s.selectProxyID = strings.TrimSpace(d.SelectProxyID)
-	s.themeColor = strings.TrimSpace(d.ThemeColor)
+	s.sanitizeSharedFields(def, true)
 	s.minimizeToTray = s.showTrayIcon && d.MinimizeToTray
 	if s.webdavRemotePath == "" {
 		s.webdavRemotePath = store.DefaultWebDAVRemotePath
@@ -758,82 +698,57 @@ func migrateLegacyDefaultEPGURLs(s *uiSettings) bool {
 
 func defaultUISettings() uiSettings {
 	return uiSettings{
-		appearance:             "跟随系统",
-		defaultTab:             "频道",
-		showChannelTab:         true,
-		showFavoriteTab:        true,
-		showConfigTab:          true,
-		showSearchTab:          true,
-		language:               "跟随系统",
-		defaultPlayer:          "自动 1",
-		preferredDPI:           "默认",
-		defaultAspect:          "自动",
-		autoFitPlayerWindow:    false,
-		subtitleSelection:      "自动",
-		videoEnhanceEnabled:    true,
-		videoEnhanceKeep:       false,
-		playTimeout:            5,
-		miniBufferTime:         3,
-		secondOpen:             true,
-		clearVideoOnSwitch:     false,
-		autoPlayNext:           false,
-		showChannelInfo:        true,
-		recordPlaybackProgress: true,
-		listStyle:              "宫格",
-		showGroup:              true,
-		showIPv6Icon:           true,
-		showDelay:              true,
-		showResolution:         false,
-		showPreview:            true,
-		useBuiltinLogo:         true,
-		showRecently:           false,
-		recentlyMax:            10,
-		switchReversal:         false,
-		enableEPG:              true,
-		epgDefaultURL:          defaultEPGPrimaryURL,
-		epgBackupURL1:          defaultEPGBackup1URL,
-		epgBackupURL2:          defaultEPGBackup2URL,
-		epgBackupURL3:          "",
-		refreshInterval:        480,
-		hardwareDecode:         true,
-		autoDeinterlace:        false,
-		deinterlaceDoubleRate:  false,
-		customUserAgent:        defaultPlatformUserAgent(),
-		customHTTPHeaders:      "",
-		previewConcurrency:     2,
-		previewTimeout:         5,
-		useSystemHTTPProxy:     true,
-		useCustomProxy:         false,
-		customProxyType:        "SOCKS5",
-		customProxyAddr:        "",
-		hlsVariantPreselect:    false,
-		rtspRedirect:           false,
-		rtspOverTCP:            false,
-		optimizeMulticast:      false,
-		asrModelName:           "未选择",
-		autoRealtimeSubtitle:   false,
-		enableSubTranslation:   false,
-		validateTranslation:    true,
-		subTargetLang:          "简体中文",
-		subTranslationMode:     "双语",
-		subProvider:            "免费翻译（Edge 通道）",
-		subMainFontSize:        24,
-		subOrigFontSize:        18,
-		subOutlineWidth:        1,
-		subTextColor:           "#FFFFFF",
-		subBgOpacity:           1.0,
-		subLLMDisableThink:     true,
-		enhancedSystemPlayer:   false,
-		castUserAgent:          defaultCastUserAgent,
-		subMSRegion:            "global",
-		subTencentRegion:       "ap-guangzhou",
-		subLLMEnableCtx:        false,
-		subLLMMaxCtx:           5,
-
-		// APTV Ch. 13.1 启动 / 分屏 / 字幕显示 factory defaults.
-		playOnLaunch:              false,
+		appearance:                "跟随系统",
+		defaultTab:                "频道",
+		showChannelTab:            true,
+		showFavoriteTab:           true,
+		showConfigTab:             true,
+		showSearchTab:             true,
+		language:                  "跟随系统",
+		defaultPlayer:             "自动 1",
+		preferredDPI:              "默认",
+		defaultAspect:             "自动",
+		subtitleSelection:         "自动",
+		videoEnhanceEnabled:       true,
+		playTimeout:               5,
+		miniBufferTime:            3,
+		secondOpen:                true,
+		showChannelInfo:           true,
+		recordPlaybackProgress:    true,
+		listStyle:                 "宫格",
+		showGroup:                 true,
+		showIPv6Icon:              true,
+		showDelay:                 true,
+		showPreview:               true,
+		useBuiltinLogo:            true,
+		recentlyMax:               10,
+		enableEPG:                 true,
+		epgDefaultURL:             defaultEPGPrimaryURL,
+		epgBackupURL1:             defaultEPGBackup1URL,
+		epgBackupURL2:             defaultEPGBackup2URL,
+		refreshInterval:           480,
+		hardwareDecode:            true,
+		customUserAgent:           defaultPlatformUserAgent(),
+		previewConcurrency:        2,
+		previewTimeout:            5,
+		useSystemHTTPProxy:        true,
+		customProxyType:           "SOCKS5",
+		asrModelName:              "未选择",
+		validateTranslation:       true,
+		subTargetLang:             "简体中文",
+		subTranslationMode:        "双语",
+		subProvider:               "免费翻译（Edge 通道）",
+		subMainFontSize:           24,
+		subOrigFontSize:           18,
+		subOutlineWidth:           1,
+		subTextColor:              "#FFFFFF",
+		subBgOpacity:              1.0,
+		subLLMDisableThink:        true,
+		castUserAgent:             defaultCastUserAgent,
+		subMSRegion:               "global",
+		subTencentRegion:          "ap-guangzhou",
+		subLLMMaxCtx:              5,
 		launchPlaySource:          "recently",
-		checkUpdatesOnLaunch:      false,
 		splitLayoutMode:           "mainSub",
 		subDisplayMode:            "平滑模式",
 		subMainFontSizeFullscreen: 40,
@@ -843,43 +758,16 @@ func defaultUISettings() uiSettings {
 		subFloatFullCenterX:       0.5,
 		subFloatFullCenterY:       0.88,
 		enableSubPunctuation:      true,
-
-		// APTV Ch. 13.1 L2529-2543 & Ch. 8.5.2 dual-track subtitle style defaults.
-		subMainBold:         true,
-		subBgMode:           "color",
-		subBgColor:          "",
-		subOutlineColor:     "",
-		subOrigTextColor:    "",
-		subOrigBold:         false,
-		subOrigBgColor:      "",
-		subOrigBgOpacity:    1.0,
-		subOrigOutlineWidth: 0.5,
-		subOrigOutlineColor: "",
-
-		// APTV Ch. 13.1 L2442-2445 & Ch. 1.5 desktop playback & enhancement defaults.
-		playbackVolume:          1.0,
-		videoQualityEnhancement: false,
-		videoFrameInterpolation: false,
-		forceAVSync:             false,
-		allowVolumeBoost:        false,
-		mouseWheelMode:          "volume",
-		loopMode:                "off",
-
-		// APTV Ch. 13.1 proxy, translation & UX flag defaults.
-		selectProxyID:             "",
-		subDeepLCustom:            false,
-		subMTranCustom:            false,
+		subMainBold:               true,
+		subBgMode:                 "color",
+		subOrigBgOpacity:          1.0,
+		subOrigOutlineWidth:       0.5,
+		playbackVolume:            1.0,
+		mouseWheelMode:            "volume",
+		loopMode:                  "off",
 		showBlankConfigTip:        true,
-		addConfigAdvancedExpanded: false,
-		themeColor:                "",
 		showTrayIcon:              defaultShowTrayIcon(),
-		minimizeToTray:            false,
-
-		// WebDAV 云同步 defaults.
-		webdavEndpointURL: "",
-		webdavUsername:    "",
-		webdavPassword:    "",
-		webdavRemotePath:  store.DefaultWebDAVRemotePath,
+		webdavRemotePath:          store.DefaultWebDAVRemotePath,
 	}
 }
 
@@ -1360,11 +1248,11 @@ type app struct {
 	settingsOpsCancel context.CancelFunc
 	// Selective backup/restore scope. backupScopeSel zero value is treated as
 	// "all sections" until the user opens the scope sheet.
-	backupScopeOpen        bool
-	backupScopeAction      string // "export" or "restore"
-	backupScopeSel         store.BackupSelection
-	backupScopeCounts      store.BackupRestoreSummary
-	backupScopeHasCounts   bool
+	backupScopeOpen          bool
+	backupScopeAction        string // "export" or "restore"
+	backupScopeSel           store.BackupSelection
+	backupScopeCounts        store.BackupRestoreSummary
+	backupScopeHasCounts     bool
 	backupScopePendingPath   string
 	backupScopePendingMode   store.BackupRestoreMode
 	backupScopePendingSHA256 [32]byte
@@ -1459,18 +1347,24 @@ type app struct {
 	// favoriteLookup memoizes isChannelFavorited by (cfgID, cfgRev, favoritesRev,
 	// entryID) so a 60fps grid never re-marshals SubChannels per tile (Perf #3).
 	favoriteLookup map[favoriteLookupCacheKey]bool
+	// mergeSourceCtxKey/Val caches the precomputed per-config MergeSourceContext
+	// across large channel scans (e.g. isChannelFavorited) keyed by config identity
+	// and revision so 20k-channel scans never rebuild header templates per channel.
+	mergeSourceCtxKey mergeSourceCtxCacheKey
+	mergeSourceCtxVal *source.MergeSourceContext
+	mergeSourceCtxOK  bool
 	// Channel-scoped ASR model and audio track preferences (APTV Ch. 13.1),
 	// persisted in kv_settings and keyed by the channel's stable key.
 	channelASRModelMap     map[string]string
 	channelASRModelOrder   []string
 	channelAudioTrackMap   map[string]int
 	channelAudioTrackOrder []string
-	sidebarWidth         float32
-	defaultSidebarWidth  float32
-	sidebarSized         bool
-	sidebarWidthLoaded   bool
-	collapsed            bool
-	onCollapsedChange    func(bool)
+	sidebarWidth           float32
+	defaultSidebarWidth    float32
+	sidebarSized           bool
+	sidebarWidthLoaded     bool
+	collapsed              bool
+	onCollapsedChange      func(bool)
 	// UI settings persistence is debounced so a mouse drag does not write SQLite
 	// on every frame; the timer stores a UI-thread snapshot, never live state.
 	// uiPersistMu guards only short-lived in-memory state (never held across
@@ -2075,65 +1969,45 @@ func (a *app) dlnaDirectHTTPClient() *http.Client {
 }
 
 var subtitleTargetLanguageOptions = []string{
-	"简体中文",
-	"繁體中文（台灣）",
-	"繁體中文（香港）",
-	"English",
-	"日本語",
-	"한국어",
-	"Français",
-	"Deutsch",
-	"Español",
-	"Русский",
-	"العربية",
+	"简体中文", "繁體中文（台灣）", "繁體中文（香港）",
+	"English", "日本語", "한국어", "Français", "Deutsch", "Español", "Русский", "العربية",
+}
+
+var subtitleTargetLangCodes = map[string]string{
+	"简体中文":     "zh-Hans",
+	"繁體中文（台灣）": "zh-Hant-TW",
+	"繁體中文（香港）": "zh-Hant-HK",
+	"繁體中文":     "zh-Hant",
+	"English":  "en",
+	"日本語":      "ja",
+	"한국어":      "ko",
+	"Français": "fr",
+	"Deutsch":  "de",
+	"Español":  "es",
+	"Русский":  "ru",
+	"العربية":  "ar",
 }
 
 func mapSubtitleTargetLanguage(label string) string {
-	switch strings.TrimSpace(label) {
-	case "简体中文":
-		return "zh-Hans"
-	case "繁體中文（台灣）":
-		return "zh-Hant-TW"
-	case "繁體中文（香港）":
-		return "zh-Hant-HK"
-	case "繁體中文":
-		return "zh-Hant"
-	case "English":
-		return "en"
-	case "日本語":
-		return "ja"
-	case "한국어":
-		return "ko"
-	case "Français":
-		return "fr"
-	case "Deutsch":
-		return "de"
-	case "Español":
-		return "es"
-	case "Русский":
-		return "ru"
-	case "العربية":
-		return "ar"
-	default:
-		return "zh-Hans"
+	if code, ok := subtitleTargetLangCodes[strings.TrimSpace(label)]; ok {
+		return code
 	}
+	return "zh-Hans"
+}
+
+var subtitleProviderByName = map[string]subtitle.Provider{
+	"微软":          subtitle.ProviderMicrosoft,
+	"谷歌":          subtitle.ProviderGoogle,
+	"DeepL":       subtitle.ProviderDeepL,
+	"腾讯":          subtitle.ProviderTencent,
+	"MTranServer": subtitle.ProviderMTranServer,
+	"LLM":         subtitle.ProviderLLM,
 }
 
 func (a *app) buildTranslatorConfig() subtitle.TranslatorConfig {
-	prov := subtitle.ProviderSystem
-	switch a.settings.subProvider {
-	case "微软":
-		prov = subtitle.ProviderMicrosoft
-	case "谷歌":
-		prov = subtitle.ProviderGoogle
-	case "DeepL":
-		prov = subtitle.ProviderDeepL
-	case "腾讯":
-		prov = subtitle.ProviderTencent
-	case "MTranServer":
-		prov = subtitle.ProviderMTranServer
-	case "LLM":
-		prov = subtitle.ProviderLLM
+	prov, ok := subtitleProviderByName[a.settings.subProvider]
+	if !ok {
+		prov = subtitle.ProviderSystem
 	}
 	target := mapSubtitleTargetLanguage(a.settings.subTargetLang)
 	maxCtx := int(a.settings.subLLMMaxCtx)
@@ -2264,6 +2138,7 @@ func (a *app) releaseCastSleepLock() {
 func (a *app) refreshNetworkStatusAsync() {
 	a.netStatus = netx.StatusChecking
 	a.netStatusRequest++
+	a.invalidateSystemProxyCache()
 	req := a.netStatusRequest
 	go func() {
 		st := netx.DetectNetworkStatus()
@@ -2427,13 +2302,10 @@ func (a *app) endStoreWrite() {
 // Tests override it via a.shutdownStoreWriteTimeout.
 const shutdownStoreWriteWait = 5 * time.Second
 
-func (a *app) waitStoreWrites(timeout time.Duration) bool {
-	a.storeWriteMu.Lock()
-	a.storeWriteClosed = true
-	a.storeWriteMu.Unlock()
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
-		a.storeWriteWG.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	if timeout <= 0 {
@@ -2448,6 +2320,13 @@ func (a *app) waitStoreWrites(timeout time.Duration) bool {
 	case <-timer.C:
 		return false
 	}
+}
+
+func (a *app) waitStoreWrites(timeout time.Duration) bool {
+	a.storeWriteMu.Lock()
+	a.storeWriteClosed = true
+	a.storeWriteMu.Unlock()
+	return waitGroupWithTimeout(&a.storeWriteWG, timeout)
 }
 
 const (
@@ -2487,17 +2366,8 @@ func (a *app) beginShutdownWorker() func() {
 	}
 }
 
-// trackDLNAReceiverWorker tracks an async DLNA receiver start/stop worker from
-// launch through recv.Stop() and uploaded-media cleanup.
-func (a *app) trackDLNAReceiverWorker() func() {
-	return a.beginShutdownWorker()
-}
-
-// trackSubprocessWorker tracks an ASR or scan worker goroutine from launch
-// through full subprocess reaping and temp-directory cleanup.
-func (a *app) trackSubprocessWorker() func() {
-	return a.beginShutdownWorker()
-}
+func (a *app) trackDLNAReceiverWorker() func() { return a.beginShutdownWorker() }
+func (a *app) trackSubprocessWorker() func()   { return a.beginShutdownWorker() }
 
 // trackLANUploadServerClose closes a detached LAN upload server off the UI
 // thread while tracking it on shutdownTaskWG so app.shutdown() joins it even
@@ -2548,23 +2418,7 @@ func (a *app) waitShutdownTasks(timeout time.Duration) bool {
 	a.shutdownTaskMu.Lock()
 	a.shutdownTasksSealed = true
 	a.shutdownTaskMu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		a.shutdownTaskWG.Wait()
-		close(done)
-	}()
-	if timeout <= 0 {
-		<-done
-		return true
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		return false
-	}
+	return waitGroupWithTimeout(&a.shutdownTaskWG, timeout)
 }
 
 func waitPlayerNativeSurfaceClose(ctx context.Context) {
@@ -2832,17 +2686,14 @@ func (a *app) handleMemoryPressure() {
 	a.publishUI(changeCatalog | changeCatalogCards)
 }
 
-func newApp() *app {
+func newBaseApp(st *store.Store, favCap int) *app {
 	defaultSide := initialSidebarWidth(fallbackWindowWidth)
-	configs, favs := defaultDemoConfigs()
 	settings := defaultUISettings()
-	a := &app{
+	return &app{
+		store:               st,
 		activeTab:           "home",
-		activeConfigID:      "cfg-3",
-		selectedFilter:      "",
 		configRevs:          make(map[string]uint64),
-		favorites:           favs,
-		favoriteKeys:        make(map[string]bool, len(favs)),
+		favoriteKeys:        make(map[string]bool, favCap),
 		sidebarWidth:        defaultSide,
 		defaultSidebarWidth: defaultSide,
 		settings:            settings,
@@ -2852,6 +2703,13 @@ func newApp() *app {
 		configsEditSelected: make(map[string]bool),
 		player:              defaultPlayerState(settings),
 	}
+}
+
+func newApp() *app {
+	configs, favs := defaultDemoConfigs()
+	a := newBaseApp(nil, len(favs))
+	a.activeConfigID = "cfg-3"
+	a.favorites = favs
 	a.setConfigs(configs)
 	a.initEngines(false)
 	a.syncManagedHTTPClient()
@@ -2860,23 +2718,7 @@ func newApp() *app {
 }
 
 func newAppWithStore(st *store.Store) *app {
-	defaultSide := initialSidebarWidth(fallbackWindowWidth)
-	settings := defaultUISettings()
-	a := &app{
-		store:               st,
-		activeTab:           "home",
-		selectedFilter:      "",
-		configRevs:          make(map[string]uint64),
-		favoriteKeys:        make(map[string]bool),
-		sidebarWidth:        defaultSide,
-		defaultSidebarWidth: defaultSide,
-		settings:            settings,
-		settingsCategoryID:  "general",
-		scanConcurrency:     8,
-		scanTimeout:         5,
-		configsEditSelected: make(map[string]bool),
-		player:              defaultPlayerState(settings),
-	}
+	a := newBaseApp(st, 0)
 	a.loadPersistedStateFromStore()
 	a.initEngines(st != nil && !st.IsInMemory())
 	a.syncManagedHTTPClient()
@@ -2929,41 +2771,12 @@ func (f failClosedRoundTripper) RoundTrip(*http.Request) (*http.Response, error)
 // without overwriting a custom httpClient injected by tests or callers. When proxy settings are
 // invalid, netimage is switched to a fail-closed client so logos never fall back to the old route.
 func (a *app) syncManagedHTTPClient() {
-	if a.httpClient != nil && a.httpClient != a.managedHTTPClient {
-		return
-	}
 	if a.detachedSnapshot {
 		// A background export snapshot must not repoint process-global image
 		// fetching at its stale proxy view or close the live app's pools.
 		return
 	}
-	cfg := a.currentProxyConfig()
-	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
-		return
-	}
-	prev := a.managedHTTPClient
-	if prev != nil {
-		// Proxy settings changed: drop pooled per-proxy sockets on the old routes.
-		a.closePooledProxyClients(false)
-	}
-	c, err := source.NewHTTPClient(0, cfg)
-	if err != nil {
-		failClient := &http.Client{Transport: failClosedRoundTripper{err: err}}
-		a.managedHTTPClient = nil
-		a.httpClient = nil
-		if prev != nil {
-			prev.CloseIdleConnections()
-		}
-		netimage.SetClient(failClient)
-		return
-	}
-	a.managedHTTPClient = c
-	a.managedProxyCfg = cfg
-	a.httpClient = c
-	if prev != nil && prev != c {
-		prev.CloseIdleConnections()
-	}
-	netimage.SetClient(c)
+	_, _ = a.effectiveHTTPClient()
 }
 
 // effectiveHTTPClient returns the HTTP client to use for live-source network requests.
@@ -2992,6 +2805,7 @@ func (a *app) effectiveHTTPClient() (*http.Client, error) {
 	}
 	prev := a.managedHTTPClient
 	if prev != nil {
+		// Proxy settings changed: drop pooled per-proxy sockets on the old routes.
 		a.closePooledProxyClients(false)
 	}
 	c, err := source.NewHTTPClient(0, cfg)
@@ -3165,47 +2979,7 @@ func (a *app) httpClientForChannel(cfg *model.Config, ch model.Channel) (*http.C
 	return a.effectiveHTTPClient()
 }
 
-func (a *app) firstVisibleTab() string {
-	switch {
-	case a.settings.showChannelTab:
-		return "home"
-	case a.settings.showFavoriteTab:
-		return "favorites"
-	case a.settings.showConfigTab:
-		return "configs"
-	case a.settings.showSearchTab:
-		return "search"
-	default:
-		return "home"
-	}
-}
-
-func (a *app) resolveStartupTab() string {
-	switch a.settings.defaultTab {
-	case "频道":
-		if a.settings.showChannelTab {
-			return "home"
-		}
-	case "收藏":
-		if a.settings.showFavoriteTab {
-			return "favorites"
-		}
-	case "配置":
-		if a.settings.showConfigTab {
-			return "configs"
-		}
-	case "搜索":
-		if a.settings.showSearchTab {
-			return "search"
-		}
-	}
-	return a.firstVisibleTab()
-}
-
-// switchPrimaryTab selects the index-th visible primary tab, matching the
-// APTV ⌘1–⌘4 desktop shortcuts. Hidden tabs are skipped, so the numbering
-// always follows what the sidebar actually shows.
-func (a *app) switchPrimaryTab(index int) bool {
+func (a *app) visiblePrimaryTabs() []string {
 	tabs := make([]string, 0, 4)
 	if a.settings.showChannelTab {
 		tabs = append(tabs, "home")
@@ -3219,6 +2993,37 @@ func (a *app) switchPrimaryTab(index int) bool {
 	if a.settings.showSearchTab {
 		tabs = append(tabs, "search")
 	}
+	return tabs
+}
+
+func (a *app) firstVisibleTab() string {
+	if tabs := a.visiblePrimaryTabs(); len(tabs) > 0 {
+		return tabs[0]
+	}
+	return "home"
+}
+
+var defaultTabToID = map[string]string{
+	"频道": "home",
+	"收藏": "favorites",
+	"配置": "configs",
+	"搜索": "search",
+}
+
+func (a *app) resolveStartupTab() string {
+	if isDefaultTabVisible(a.settings.defaultTab, a.settings.showChannelTab, a.settings.showFavoriteTab, a.settings.showConfigTab, a.settings.showSearchTab) {
+		if id := defaultTabToID[a.settings.defaultTab]; id != "" {
+			return id
+		}
+	}
+	return a.firstVisibleTab()
+}
+
+// switchPrimaryTab selects the index-th visible primary tab, matching the
+// APTV ⌘1–⌘4 desktop shortcuts. Hidden tabs are skipped, so the numbering
+// always follows what the sidebar actually shows.
+func (a *app) switchPrimaryTab(index int) bool {
+	tabs := a.visiblePrimaryTabs()
 	if index < 0 || index >= len(tabs) {
 		return false
 	}
@@ -3505,28 +3310,29 @@ func normalizeChannelPreferenceMap[V any](m map[string]V, normalize func(V) (V, 
 	return out, order
 }
 
+func (a *app) loadJSONSetting(key string, dst any) bool {
+	if a.store == nil {
+		return false
+	}
+	raw, ok, err := a.store.GetSetting(key)
+	return err == nil && ok && strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), dst) == nil
+}
+
 // loadChannelPreferenceMaps restores the per-channel ASR model and audio track
 // choices persisted in kv_settings (APTV Ch. 13.1).
 func (a *app) loadChannelPreferenceMaps() {
-	if a.store == nil {
-		return
+	var asr map[string]string
+	if a.loadJSONSetting(kvKeyChannelASRModels, &asr) {
+		a.channelASRModelMap, a.channelASRModelOrder = normalizeChannelPreferenceMap(asr, func(v string) (string, bool) {
+			v = strings.TrimSpace(v)
+			return v, v != ""
+		})
 	}
-	if raw, ok, err := a.store.GetSetting(kvKeyChannelASRModels); err == nil && ok && strings.TrimSpace(raw) != "" {
-		var m map[string]string
-		if err := json.Unmarshal([]byte(raw), &m); err == nil {
-			a.channelASRModelMap, a.channelASRModelOrder = normalizeChannelPreferenceMap(m, func(v string) (string, bool) {
-				v = strings.TrimSpace(v)
-				return v, v != ""
-			})
-		}
-	}
-	if raw, ok, err := a.store.GetSetting(kvKeyChannelAudioTrks); err == nil && ok && strings.TrimSpace(raw) != "" {
-		var m map[string]int
-		if err := json.Unmarshal([]byte(raw), &m); err == nil {
-			a.channelAudioTrackMap, a.channelAudioTrackOrder = normalizeChannelPreferenceMap(m, func(v int) (int, bool) {
-				return v, v >= 0
-			})
-		}
+	var trk map[string]int
+	if a.loadJSONSetting(kvKeyChannelAudioTrks, &trk) {
+		a.channelAudioTrackMap, a.channelAudioTrackOrder = normalizeChannelPreferenceMap(trk, func(v int) (int, bool) {
+			return v, v >= 0
+		})
 	}
 }
 
@@ -3537,9 +3343,10 @@ func channelPreferenceEntryKey(cfgID string, ch model.Channel) string {
 	return ch.Key()
 }
 
-func (a *app) playbackASRPreferenceKey(chKey string) string {
-	ch := a.player.channel
-	if ch != nil && ch.Key() == chKey {
+// playbackChannelPreferenceKey returns the stable entry preference key for
+// the channel being played, falling back to the channel's own key.
+func (a *app) playbackChannelPreferenceKey(chKey string) string {
+	if ch := a.player.channel; ch != nil && ch.Key() == chKey {
 		return channelPreferenceEntryKey(a.player.configID, ch)
 	}
 	return chKey
@@ -3551,7 +3358,7 @@ func (a *app) persistedChannelASRModel(chKey string) string {
 	if chKey == "" {
 		return ""
 	}
-	if modelID := a.channelASRModelMap[a.playbackASRPreferenceKey(chKey)]; modelID != "" {
+	if modelID := a.channelASRModelMap[a.playbackChannelPreferenceKey(chKey)]; modelID != "" {
 		return modelID
 	}
 	return a.channelASRModelMap[chKey]
@@ -3565,7 +3372,7 @@ func (a *app) setPersistedChannelASRModel(chKey, modelID string) {
 		return
 	}
 	modelID = strings.TrimSpace(modelID)
-	preferenceKey := a.playbackASRPreferenceKey(chKey)
+	preferenceKey := a.playbackChannelPreferenceKey(chKey)
 	changed := a.updateChannelASRPreference(preferenceKey, modelID)
 	if modelID == "" && preferenceKey != chKey {
 		changed = a.updateChannelASRPreference(chKey, "") || changed
@@ -3592,16 +3399,6 @@ func (a *app) updateChannelASRPreference(key, modelID string) bool {
 	return true
 }
 
-// playbackAudioTrackPreferenceKey returns the stable entry preference key for
-// the channel being played, falling back to the channel's own key.
-func (a *app) playbackAudioTrackPreferenceKey(chKey string) string {
-	ch := a.player.channel
-	if ch != nil && ch.Key() == chKey {
-		return channelPreferenceEntryKey(a.player.configID, ch)
-	}
-	return chKey
-}
-
 // persistedChannelAudioTrack returns the persisted per-channel audio track
 // index, preferring the stable entry key over a legacy name-based value.
 func (a *app) persistedChannelAudioTrack(chKey string) (int, bool) {
@@ -3609,7 +3406,7 @@ func (a *app) persistedChannelAudioTrack(chKey string) (int, bool) {
 	if chKey == "" {
 		return 0, false
 	}
-	if idx, ok := a.channelAudioTrackMap[a.playbackAudioTrackPreferenceKey(chKey)]; ok {
+	if idx, ok := a.channelAudioTrackMap[a.playbackChannelPreferenceKey(chKey)]; ok {
 		return idx, true
 	}
 	idx, ok := a.channelAudioTrackMap[chKey]
@@ -3623,7 +3420,7 @@ func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
 	if chKey == "" || idx < 0 {
 		return
 	}
-	preferenceKey := a.playbackAudioTrackPreferenceKey(chKey)
+	preferenceKey := a.playbackChannelPreferenceKey(chKey)
 	if existing, ok := a.channelAudioTrackMap[preferenceKey]; ok && existing == idx {
 		return
 	}
@@ -4372,26 +4169,23 @@ func (a *app) flushUIStatePersist(closed bool) error {
 	return err
 }
 
-func (a *app) persistQuickPlayHistory() error {
+func (a *app) persistJSONSetting(key string, value any) error {
 	if a.store == nil {
 		return nil
 	}
-	data, err := json.Marshal(a.quickPlayHistory)
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return a.store.SetSetting(kvKeyQuickPlayHist, string(data))
+	return a.store.SetSetting(key, string(data))
+}
+
+func (a *app) persistQuickPlayHistory() error {
+	return a.persistJSONSetting(kvKeyQuickPlayHist, a.quickPlayHistory)
 }
 
 func (a *app) persistLocalVideoHistory() error {
-	if a.store == nil {
-		return nil
-	}
-	data, err := json.Marshal(a.localVideoHistory)
-	if err != nil {
-		return err
-	}
-	return a.store.SetSetting(kvKeyLocalVideoHist, string(data))
+	return a.persistJSONSetting(kvKeyLocalVideoHist, a.localVideoHistory)
 }
 
 type windowHooks struct {
@@ -4464,21 +4258,55 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.dispatchMu.Unlock()
 }
 
-func (a *app) hasDispatcher() bool {
+func (a *app) hasHook(check func() bool) bool {
 	a.dispatchMu.RLock()
-	has := a.dispatchFn != nil
+	ok := check()
 	a.dispatchMu.RUnlock()
-	return has
+	return ok
 }
 
-func (a *app) isLiveUI() bool {
-	if a.enableAutoProbes {
-		return true
-	}
+func (a *app) callHook(slot *func()) {
 	a.dispatchMu.RLock()
-	live := a.mainWinFn != nil
+	fn := *slot
 	a.dispatchMu.RUnlock()
-	return live
+	if fn != nil {
+		fn()
+	}
+}
+
+func (a *app) callStringHook(slot *func(string), arg string) {
+	a.dispatchMu.RLock()
+	fn := *slot
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		fn(arg)
+	}
+}
+
+func (a *app) callWindowHook(slot *func() *mygo.Window) *mygo.Window {
+	a.dispatchMu.RLock()
+	fn := *slot
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
+
+func (a *app) callGenHook(slot *func() uint64) uint64 {
+	a.dispatchMu.RLock()
+	fn := *slot
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return 0
+}
+
+func (a *app) hasDispatcher() bool { return a.hasHook(func() bool { return a.dispatchFn != nil }) }
+
+func (a *app) isLiveUI() bool {
+	return a.enableAutoProbes || a.hasHook(func() bool { return a.mainWinFn != nil })
 }
 
 func (a *app) dispatch(fn func()) {
@@ -4505,77 +4333,18 @@ func (a *app) dispatchSync(fn func()) bool {
 	return runDispatchCallback(fn)
 }
 
-func (a *app) mainWindow() *mygo.Window {
-	a.dispatchMu.RLock()
-	fn := a.mainWinFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return nil
-}
-
-// currentPlayerWindow returns the live player window when the window manager
-// has bound the hook, so the AirPlay route picker can anchor to it. It stays
-// nil in headless tests, where callers fall back to the DLNA path.
-func (a *app) currentPlayerWindow() *mygo.Window {
-	a.dispatchMu.RLock()
-	fn := a.playerWinFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return nil
-}
-
-func (a *app) quickWindow() *mygo.Window {
-	a.dispatchMu.RLock()
-	fn := a.quickWinFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return nil
-}
-
-func (a *app) currentMainWinGen() uint64 {
-	a.dispatchMu.RLock()
-	fn := a.mainWinGenFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return 0
-}
-
-func (a *app) currentQuickWinGen() uint64 {
-	a.dispatchMu.RLock()
-	fn := a.quickWinGenFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		return fn()
-	}
-	return 0
-}
-
-func (a *app) focusMainWindow() {
-	a.dispatchMu.RLock()
-	fn := a.focusMainFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
+func (a *app) mainWindow() *mygo.Window          { return a.callWindowHook(&a.mainWinFn) }
+func (a *app) currentPlayerWindow() *mygo.Window { return a.callWindowHook(&a.playerWinFn) }
+func (a *app) quickWindow() *mygo.Window         { return a.callWindowHook(&a.quickWinFn) }
+func (a *app) currentMainWinGen() uint64         { return a.callGenHook(&a.mainWinGenFn) }
+func (a *app) currentQuickWinGen() uint64        { return a.callGenHook(&a.quickWinGenFn) }
+func (a *app) focusMainWindow()                  { a.callHook(&a.focusMainFn) }
 
 // chromeHiddenDedup remembers the last chrome-hidden state a native surface
 // forwarded, so the player window can call SetChromeHidden on every painted
 // frame without paying a main-thread Swift FFI hop per frame for a state that
 // did not change (BUG-084). The zero value means "nothing forwarded yet", so
 // the first call of either polarity always passes through.
-//
-// It lives here rather than beside a single platform's surface because every
-// native surface that can hide window chrome carries one, and the dedup rule is
-// the same on all of them.
 type chromeHiddenDedup struct {
 	last atomic.Int32 // 0 = unset, 1 = shown, 2 = hidden
 }
@@ -4596,116 +4365,29 @@ func (d *chromeHiddenDedup) SwapState(hidden bool) bool {
 }
 
 // State returns the recorded state for tests: 0 unset, 1 shown, 2 hidden.
-func (d *chromeHiddenDedup) State() int32 {
-	return d.last.Load()
-}
+func (d *chromeHiddenDedup) State() int32 { return d.last.Load() }
 
 // settingsWindow returns the live Settings window when the window manager has
 // bound the hook, falling back to the main window so title/dialog parents keep
 // working on builds that predate the dedicated hook.
 func (a *app) settingsWindow() *mygo.Window {
-	a.dispatchMu.RLock()
-	fn := a.settingsWinFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		if w := fn(); w != nil {
-			return w
-		}
+	if w := a.callWindowHook(&a.settingsWinFn); w != nil {
+		return w
 	}
 	return a.mainWindow()
 }
 
-// setPlayerWindowTitle retitles the native player window when the hook is bound;
-// otherwise it is a safe no-op.
-func (a *app) setPlayerWindowTitle(title string) {
-	a.dispatchMu.RLock()
-	fn := a.setPlayerTitleFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn(title)
-	}
-}
-
-func (a *app) openQuickPlayWindow() {
-	a.quickPlayError = ""
-	a.dispatchMu.RLock()
-	fn := a.openQuickFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) closeQuickPlayWindow() {
-	a.dispatchMu.RLock()
-	fn := a.closeQuickFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) openSettingsWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openSettingsFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) hasScanWindow() bool {
-	a.dispatchMu.RLock()
-	has := a.openScanFn != nil
-	a.dispatchMu.RUnlock()
-	return has
-}
-
-func (a *app) openScanWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openScanFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) closeScanWindow() {
-	a.dispatchMu.RLock()
-	fn := a.closeScanFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-// openBrowserWindow opens the built-in sniffer browser when browser_window.go
-// has wired its hook; otherwise it is a safe no-op.
-func (a *app) openBrowserWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openBrowserFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-// openSplitWindow opens the multi-view split-screen window when split_window.go
-// has wired its hook; otherwise it is a safe no-op.
-func (a *app) openSplitWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openSplitFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
+func (a *app) setPlayerWindowTitle(title string) { a.callStringHook(&a.setPlayerTitleFn, title) }
+func (a *app) openQuickPlayWindow()              { a.quickPlayError = ""; a.callHook(&a.openQuickFn) }
+func (a *app) closeQuickPlayWindow()             { a.callHook(&a.closeQuickFn) }
+func (a *app) openSettingsWindow()               { a.callHook(&a.openSettingsFn) }
+func (a *app) hasScanWindow() bool               { return a.hasHook(func() bool { return a.openScanFn != nil }) }
+func (a *app) openScanWindow()                   { a.callHook(&a.openScanFn) }
+func (a *app) closeScanWindow()                  { a.callHook(&a.closeScanFn) }
+func (a *app) openBrowserWindow()                { a.callHook(&a.openBrowserFn) }
+func (a *app) openSplitWindow()                  { a.callHook(&a.openSplitFn) }
 func (a *app) hasConfigFormWindow() bool {
-	a.dispatchMu.RLock()
-	has := a.openConfigFormFn != nil
-	a.dispatchMu.RUnlock()
-	return has
+	return a.hasHook(func() bool { return a.openConfigFormFn != nil })
 }
 
 func (a *app) currentConfigFormWindow() *mygo.Window {
@@ -4719,57 +4401,14 @@ func (a *app) currentConfigFormWindow() *mygo.Window {
 	return m.configFormWin
 }
 
-func (a *app) openConfigFormWindow(title string) {
-	a.dispatchMu.RLock()
-	fn := a.openConfigFormFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn(title)
-	}
-}
-
-func (a *app) closeConfigFormWindow() {
-	a.dispatchMu.RLock()
-	fn := a.closeConfigFormFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
+func (a *app) openConfigFormWindow(title string) { a.callStringHook(&a.openConfigFormFn, title) }
+func (a *app) closeConfigFormWindow()            { a.callHook(&a.closeConfigFormFn) }
 func (a *app) hasPlayerCompanionWindows() bool {
-	a.dispatchMu.RLock()
-	has := a.openPlayerInfoFn != nil
-	a.dispatchMu.RUnlock()
-	return has
+	return a.hasHook(func() bool { return a.openPlayerInfoFn != nil })
 }
-
-func (a *app) openPlayerInfoWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openPlayerInfoFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) openPlayerEPGWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openPlayerEPGFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (a *app) openPlayerCastWindow() {
-	a.dispatchMu.RLock()
-	fn := a.openPlayerCastFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
+func (a *app) openPlayerInfoWindow() { a.callHook(&a.openPlayerInfoFn) }
+func (a *app) openPlayerEPGWindow()  { a.callHook(&a.openPlayerEPGFn) }
+func (a *app) openPlayerCastWindow() { a.callHook(&a.openPlayerCastFn) }
 
 func (a *app) openChannelInPlayer(ch model.Channel, playlist []model.Channel, idx int) {
 	// An explicit user playback request outranks any deferred startup auto-play.
@@ -5792,10 +5431,6 @@ func (a *app) deleteConfirmedConfigs(ids []string, targets []configDeleteTarget)
 	a.deleteListedConfigsWithTargets(ids, targets)
 }
 
-func (a *app) deleteListedConfigs(ids []string) {
-	a.deleteListedConfigsWithTargets(ids, nil)
-}
-
 func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDeleteTarget) {
 	if len(ids) == 0 {
 		return
@@ -6099,27 +5734,72 @@ func sortFavorites(favs []model.Favorite) {
 	})
 }
 
+func isCanonicalChannelKeyHex(k string) bool {
+	if len(k) != 16 {
+		return false
+	}
+	for i := 0; i < 16; i++ {
+		c := k[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) mergeSourceCtxFor(cfg *model.Config) *source.MergeSourceContext {
+	if cfg == nil {
+		return nil
+	}
+	key := mergeSourceCtxCacheKey{
+		cfg:       cfg,
+		cfgID:     cfg.ID,
+		cfgRev:    cfg.Rev,
+		memRev:    a.configRevs[cfg.ID],
+		cfgType:   cfg.Type,
+		hdrLen:    len(cfg.Headers),
+		remoteURL: cfg.RemoteURL,
+		username:  cfg.Username,
+		password:  cfg.Password,
+	}
+	if a.mergeSourceCtxOK && a.mergeSourceCtxKey == key {
+		return a.mergeSourceCtxVal
+	}
+	sctx := source.NewMergeSourceContext(cfg)
+	a.mergeSourceCtxKey = key
+	a.mergeSourceCtxVal = sctx
+	a.mergeSourceCtxOK = true
+	return sctx
+}
+
 func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 	if len(a.favoriteKeys) == 0 {
 		// Fast path: with no favorites at all, nothing can be favorited and the
 		// expensive source snapshot/re-key is never needed (Perf #3).
 		return false
 	}
-	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
+	// DLNA destination-guard loopback URLs always contain "/p/"; skip four
+	// sync.Map lookups on ordinary stream URLs.
+	if rawURL := ch[model.KeyURL]; strings.Contains(rawURL, "/p/") {
+		ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
+	}
 	chKey := ch.Key()
 	if cfg == nil {
 		return a.favoriteKeys[chKey]
 	}
 	// Plain-M3U fast path: when cfg carries no source-level header/portal/account
-	// overrides and ch has no pre-stored KeyChannelKey that could diverge from
-	// RecomputeKey(), ch.Key() already computed the exact snapshot key.
-	if cfg.Type != model.ConfigTypeStalker && cfg.Type != model.ConfigTypeXtream &&
-		len(cfg.Headers) == 0 && ch[model.KeyChannelKey] == "" {
-		return a.favoriteKeys[chKey]
+	// overrides and ch is not a detached snapshot, an empty or canonical normalized
+	// KeyChannelKey matches SnapshotChannelKeyWithContext directly in O(1).
+	if cfg.Type != model.ConfigTypeStalker && cfg.Type != model.ConfigTypeXtream && len(cfg.Headers) == 0 {
+		if stored := ch[model.KeyChannelKey]; (stored == "" || isCanonicalChannelKeyHex(stored)) &&
+			!source.IsDetachedSourceSnapshot(cfg, ch) {
+			return a.favoriteKeys[chKey]
+		}
 	}
 	key := favoriteLookupCacheKey{
 		cfgID:        cfg.ID,
 		cfgRev:       a.configRevs[cfg.ID],
+		cfgStoreRev:  cfg.Rev,
 		favoritesRev: a.favoritesRev,
 		entryID:      ch.EntryID(),
 		chKey:        chKey,
@@ -6127,10 +5807,12 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 	if v, ok := a.favoriteLookup[key]; ok {
 		return v
 	}
-	favorited := a.favoriteKeys[source.SnapshotChannelKeyWithSource(ch, cfg)]
+	sctx := a.mergeSourceCtxFor(cfg)
+	favorited := a.favoriteKeys[source.SnapshotChannelKeyWithContext(ch, cfg, sctx)]
+	capLimit := max(maxFavoriteLookupCache, len(cfg.Channels)+256)
 	if a.favoriteLookup == nil {
-		a.favoriteLookup = make(map[favoriteLookupCacheKey]bool, 256)
-	} else if len(a.favoriteLookup) >= maxFavoriteLookupCache {
+		a.favoriteLookup = make(map[favoriteLookupCacheKey]bool, min(capLimit, max(256, len(cfg.Channels))))
+	} else if len(a.favoriteLookup) >= capLimit {
 		clear(a.favoriteLookup)
 	}
 	a.favoriteLookup[key] = favorited
@@ -6328,9 +6010,22 @@ type toolbarFilterStats struct {
 type favoriteLookupCacheKey struct {
 	cfgID        string
 	cfgRev       uint64
+	cfgStoreRev  int64
 	favoritesRev uint64
 	entryID      string
 	chKey        string
+}
+
+type mergeSourceCtxCacheKey struct {
+	cfg       *model.Config
+	cfgID     string
+	cfgRev    int64
+	memRev    uint64
+	cfgType   model.ConfigType
+	hdrLen    int
+	remoteURL string
+	username  string
+	password  string
 }
 
 // filterOptionsForConfig builds the 全部频道 ▾ entries for cfg, honoring its
@@ -6659,44 +6354,25 @@ func (a *app) showToast(toast ui.Toast) {
 	})
 }
 
+var lobeToastTypes = map[string]feedback.ToastType{
+	"info":    feedback.ToastInfo,
+	"success": feedback.ToastSuccess,
+	"warning": feedback.ToastWarning,
+	"error":   feedback.ToastError,
+	"loading": feedback.ToastLoading,
+}
+
 func lobeToastType(typ string) feedback.ToastType {
-	switch typ {
-	case "info":
-		return feedback.ToastInfo
-	case "success":
-		return feedback.ToastSuccess
-	case "warning":
-		return feedback.ToastWarning
-	case "error":
-		return feedback.ToastError
-	case "loading":
-		return feedback.ToastLoading
-	default:
-		return feedback.ToastDefault
+	if t, ok := lobeToastTypes[typ]; ok {
+		return t
 	}
+	return feedback.ToastDefault
 }
 
 func cloneConfig(cfg *model.Config) *model.Config {
-	if cfg == nil {
+	cp := shallowCloneConfig(cfg)
+	if cp == nil {
 		return nil
-	}
-	cp := *cfg
-	cp.URLTvgs = slices.Clone(cfg.URLTvgs)
-	cp.CategoryList = slices.Clone(cfg.CategoryList)
-	cp.CategoryMap = maps.Clone(cfg.CategoryMap)
-	cp.BanCategoryList = slices.Clone(cfg.BanCategoryList)
-	cp.MergeSourceIDs = slices.Clone(cfg.MergeSourceIDs)
-	if cfg.Headers != nil {
-		cp.Headers = make(map[string]string, len(cfg.Headers))
-		for k, v := range cfg.Headers {
-			cp.Headers[k] = v
-		}
-	}
-	if cfg.MetaData != nil {
-		cp.MetaData = make(map[string]string, len(cfg.MetaData))
-		for k, v := range cfg.MetaData {
-			cp.MetaData[k] = v
-		}
 	}
 	if len(cfg.Channels) > 0 {
 		cp.Channels = make([]model.Channel, len(cfg.Channels))
@@ -6704,7 +6380,7 @@ func cloneConfig(cfg *model.Config) *model.Config {
 			cp.Channels[i] = ch.Clone()
 		}
 	}
-	return &cp
+	return cp
 }
 
 // shallowCloneConfig clones Config metadata and shares the channel slice header read-only
@@ -6720,18 +6396,8 @@ func shallowCloneConfig(cfg *model.Config) *model.Config {
 	cp.CategoryMap = maps.Clone(cfg.CategoryMap)
 	cp.BanCategoryList = slices.Clone(cfg.BanCategoryList)
 	cp.MergeSourceIDs = slices.Clone(cfg.MergeSourceIDs)
-	if cfg.Headers != nil {
-		cp.Headers = make(map[string]string, len(cfg.Headers))
-		for k, v := range cfg.Headers {
-			cp.Headers[k] = v
-		}
-	}
-	if cfg.MetaData != nil {
-		cp.MetaData = make(map[string]string, len(cfg.MetaData))
-		for k, v := range cfg.MetaData {
-			cp.MetaData[k] = v
-		}
-	}
+	cp.Headers = maps.Clone(cfg.Headers)
+	cp.MetaData = maps.Clone(cfg.MetaData)
 	cp.Channels = cfg.Channels[:len(cfg.Channels):len(cfg.Channels)]
 	return &cp
 }
@@ -6743,41 +6409,29 @@ type depRevState struct {
 	dbRev   int64
 }
 
+func (a *app) depRevStateFor(depID string) depRevState {
+	cur := a.findConfigByID(depID)
+	var dbRev int64
+	if cur != nil {
+		dbRev = cur.Rev
+	}
+	return depRevState{exists: cur != nil, archive: cur != nil && cur.Archive, rev: a.configRevs[depID], dbRev: dbRev}
+}
+
 func (a *app) captureMergeDepState(cfg *model.Config) map[string]depRevState {
 	if cfg == nil || cfg.Type != model.ConfigTypeMerge || len(cfg.MergeSourceIDs) == 0 {
 		return nil
 	}
 	snap := make(map[string]depRevState, len(cfg.MergeSourceIDs))
 	for _, depID := range cfg.MergeSourceIDs {
-		cur := a.findConfigByID(depID)
-		var dbRev int64
-		if cur != nil {
-			dbRev = cur.Rev
-		}
-		snap[depID] = depRevState{
-			exists:  cur != nil,
-			archive: cur != nil && cur.Archive,
-			rev:     a.configRevs[depID],
-			dbRev:   dbRev,
-		}
+		snap[depID] = a.depRevStateFor(depID)
 	}
 	return snap
 }
 
 func (a *app) mergeDepsUnchanged(depSnap map[string]depRevState) bool {
 	for depID, want := range depSnap {
-		cur := a.findConfigByID(depID)
-		var dbRev int64
-		if cur != nil {
-			dbRev = cur.Rev
-		}
-		got := depRevState{
-			exists:  cur != nil,
-			archive: cur != nil && cur.Archive,
-			rev:     a.configRevs[depID],
-			dbRev:   dbRev,
-		}
-		if got != want {
+		if a.depRevStateFor(depID) != want {
 			return false
 		}
 	}
@@ -6893,16 +6547,29 @@ func reconcileRefreshedChannelEPG(previous, refreshed []model.Channel) {
 	}
 }
 
+// applyRefreshedProviderFields replaces provider-owned fields on dst from
+// refreshed while preserving user-owned Title, EPGURL, Selected, Archive, Seq,
+// Headers, RefreshInterval, etc.
+func applyRefreshedProviderFields(dst, base, refreshed *model.Config, nextChannels []model.Channel) {
+	reconcileRefreshedChannelEPG(base.Channels, nextChannels)
+	dst.Channels = nextChannels
+	dst.CategoryList = model.ApplyCategoryOrder(refreshed.CategoryList, base.CategoryMap)
+	dst.URLTvgs = slices.Clone(refreshed.URLTvgs)
+	dst.Catchup = refreshed.Catchup
+	dst.CatchupSource = refreshed.CatchupSource
+	dst.ExpDate = refreshed.ExpDate
+	dst.ExtraInfo = refreshed.ExtraInfo
+	dst.MetaData = model.PreserveUserMetaData(refreshed.MetaData, base.MetaData)
+	dst.Invalid = false
+	dst.UpdatedAt = refreshed.UpdatedAt
+	dst.NormalizeDefaults()
+}
+
 // applyRefreshResult merges ONLY provider-owned refresh fields onto the live config if it still exists,
 // has not been modified since the refresh began, and (for merge configs) none of its upstream deps changed.
 func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[string]depRevState, refreshed *model.Config, refreshErr error) (applied bool, err error) {
 	cur := a.findConfigByID(targetID)
-	if cur == nil || a.configRevs[targetID] != startRev {
-		// Config was deleted or edited while refresh was in flight; discard stale result.
-		return false, nil
-	}
-	if len(depSnap) > 0 && !a.mergeDepsUnchanged(depSnap) {
-		// An upstream merge dependency changed while merge refresh was in flight; discard stale result.
+	if cur == nil || a.configRevs[targetID] != startRev || (len(depSnap) > 0 && !a.mergeDepsUnchanged(depSnap)) {
 		return false, nil
 	}
 	// Lazy summaries carry no channels; hydrate before reconciling EntryIDs so
@@ -6915,68 +6582,34 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 	expectedDeps := toExpectedStoreDeps(depSnap)
 	if refreshErr != nil {
 		updated.Invalid = true
-		// Belt-and-suspenders: never persist a summary-shaped payload over a row that
-		// still has channels. Re-read the authoritative channels or abort.
 		if a.store != nil && updated.ID != "" && len(updated.Channels) == 0 && updated.ChannelCount > 0 {
 			fresh, getErr := a.store.GetConfig(updated.ID)
 			if getErr != nil {
 				return false, fmt.Errorf("读取配置失败：%w", getErr)
 			}
 			fresh.NormalizeDefaults()
-			updated.Channels = fresh.Channels
-			updated.CategoryList = fresh.CategoryList
-			updated.ChannelCount = fresh.ChannelCount
+			updated.Channels, updated.CategoryList, updated.ChannelCount = fresh.Channels, fresh.CategoryList, fresh.ChannelCount
 		}
-		if a.store != nil {
-			prep, prepErr := store.PrepareConfigSave(updated)
-			if prepErr != nil {
-				return false, prepErr
-			}
-			newRev, saveErr := a.store.SavePreparedConfigCASWithDeps(prep, cur.Rev, expectedDeps)
-			if errors.Is(saveErr, store.ErrConfigConflict) {
-				return false, nil
-			}
-			if saveErr != nil {
-				return false, saveErr
-			}
-			updated.Rev = newRev
+	} else {
+		nextChannels := make([]model.Channel, len(refreshed.Channels))
+		for i, ch := range refreshed.Channels {
+			nextChannels[i] = ch.Clone()
 		}
-		*cur = *updated
-		a.markConfigChannelsLoaded(targetID)
-		a.bumpConfigRev(targetID)
-		return true, nil
+		applyRefreshedProviderFields(updated, cur, refreshed, nextChannels)
 	}
-
-	// Reconcile channel EntryIDs against previous channels before normalizing so unambiguous entries
-	// preserve identity and ambiguous duplicates never collide with prior order-swapped IDs.
-	nextChannels := make([]model.Channel, len(refreshed.Channels))
-	for i, ch := range refreshed.Channels {
-		nextChannels[i] = ch.Clone()
-	}
-	reconcileRefreshedChannelEPG(cur.Channels, nextChannels)
-
-	// Replace the FULL set of provider-owned fields (including cleared/empty values),
-	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
-	updated.Channels = nextChannels
-	updated.CategoryList = model.ApplyCategoryOrder(refreshed.CategoryList, cur.CategoryMap)
-	updated.URLTvgs = slices.Clone(refreshed.URLTvgs)
-	updated.Catchup = refreshed.Catchup
-	updated.CatchupSource = refreshed.CatchupSource
-	updated.ExpDate = refreshed.ExpDate
-	updated.ExtraInfo = refreshed.ExtraInfo
-	updated.MetaData = model.PreserveUserMetaData(refreshed.MetaData, cur.MetaData)
-	updated.Invalid = false
-	updated.UpdatedAt = refreshed.UpdatedAt
-	updated.NormalizeDefaults()
-
 	if a.store != nil {
-		prep, prepErr := store.PrepareConfigSaveNormalized(updated)
+		var prep *store.PreparedConfigSave
+		var prepErr error
+		if refreshErr != nil {
+			prep, prepErr = store.PrepareConfigSave(updated)
+		} else {
+			prep, prepErr = store.PrepareConfigSaveNormalized(updated)
+		}
 		if prepErr != nil {
 			return false, prepErr
 		}
 		newRev, saveErr := a.store.SavePreparedConfigCASWithDeps(prep, cur.Rev, expectedDeps)
 		if errors.Is(saveErr, store.ErrConfigConflict) {
-			// Target or an upstream merge dependency already advanced in SQLite; discard stale refresh.
 			return false, nil
 		}
 		if saveErr != nil {
@@ -6991,10 +6624,7 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 }
 
 // prepareRefreshedConfig builds the merged, ID-reconciled, normalized, and pre-marshaled Config
-// payload off the UI thread so large refreshes never block UI rendering. When the provider
-// refresh failed and a store is supplied, a summary-shaped base (empty Channels with a positive
-// ChannelCount) is re-read from SQLite first: a failed refresh must never serialize an empty
-// channel list over the saved one.
+// payload off the UI thread so large refreshes never block UI rendering.
 func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refreshed *model.Config, refreshErr error) (*store.PreparedConfigSave, error) {
 	updated := shallowCloneConfig(base)
 	if refreshErr != nil {
@@ -7005,29 +6635,11 @@ func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refres
 				return nil, fmt.Errorf("读取配置失败：%w", err)
 			}
 			fresh.NormalizeDefaults()
-			updated.Channels = fresh.Channels
-			updated.CategoryList = fresh.CategoryList
-			updated.ChannelCount = fresh.ChannelCount
+			updated.Channels, updated.CategoryList, updated.ChannelCount = fresh.Channels, fresh.CategoryList, fresh.ChannelCount
 		}
 		return store.PrepareConfigSaveNormalized(updated)
 	}
-
-	nextChannels := refreshed.Channels
-	reconcileRefreshedChannelEPG(base.Channels, nextChannels)
-
-	// Replace the FULL set of provider-owned fields (including cleared/empty values),
-	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
-	updated.Channels = nextChannels
-	updated.CategoryList = model.ApplyCategoryOrder(refreshed.CategoryList, base.CategoryMap)
-	updated.URLTvgs = slices.Clone(refreshed.URLTvgs)
-	updated.Catchup = refreshed.Catchup
-	updated.CatchupSource = refreshed.CatchupSource
-	updated.ExpDate = refreshed.ExpDate
-	updated.ExtraInfo = refreshed.ExtraInfo
-	updated.MetaData = model.PreserveUserMetaData(refreshed.MetaData, base.MetaData)
-	updated.Invalid = false
-	updated.UpdatedAt = refreshed.UpdatedAt
-	updated.NormalizeDefaults()
+	applyRefreshedProviderFields(updated, base, refreshed, refreshed.Channels)
 	return store.PrepareConfigSaveNormalized(updated)
 }
 
@@ -7419,22 +7031,16 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 			if reqCtx.Err() != nil || errors.Is(merr, context.Canceled) {
 				break
 			}
+			var refreshedSnap *model.Config
 			if merr != nil {
 				out.failed = true
-				// Mirror a single-config refresh failure: keep the member's saved
-				// channels and persist Invalid=true, so the merge build consumes the
-				// same channel list the store holds and the member shows as failed.
-				out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, nil, merr)
-				if out.saveErr == nil && st != nil && out.prepared != nil {
-					out.newRev, out.saveErr = a.savePreparedRefreshForEpoch(st, epoch, out.prepared, mj.expectedDBRev, nil)
-					out.persisted = out.saveErr == nil
-				}
 			} else {
-				out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, mj.snapshot, nil)
-				if out.saveErr == nil && st != nil && out.prepared != nil {
-					out.newRev, out.saveErr = a.savePreparedRefreshForEpoch(st, epoch, out.prepared, mj.expectedDBRev, nil)
-					out.persisted = out.saveErr == nil
-				}
+				refreshedSnap = mj.snapshot
+			}
+			out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, refreshedSnap, merr)
+			if out.saveErr == nil && st != nil && out.prepared != nil {
+				out.newRev, out.saveErr = a.savePreparedRefreshForEpoch(st, epoch, out.prepared, mj.expectedDBRev, nil)
+				out.persisted = out.saveErr == nil
 			}
 			memberIdx[mj.id] = len(memberOutcomes)
 			memberOutcomes = append(memberOutcomes, out)
@@ -8071,20 +7677,27 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				})
 			}
 		}
+		emitMainNotice := func(msg string, isErr bool) {
+			if isAuto {
+				a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+			} else {
+				a.setNoticeFor(winScopeMain, msg, isErr)
+			}
+		}
+		emitSummaryNotice := func(succeeded, failed, skipped int, failedIDs []string) {
+			if !isAuto || (failed > 0 && a.shouldEmitAutoRefreshError(failedIDs)) {
+				if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+					emitMainNotice(msg, isErr)
+				}
+			}
+		}
 		totalJobs := len(primaryJobs) + len(mergeIDs)
 		if totalJobs == 0 {
 			if claimedGen != 0 {
 				a.clearRefreshBusy(claimedGen)
 			}
-			if firstPreErr != nil {
-				if !isAuto || a.shouldEmitAutoRefreshError(preFailedIDs) {
-					if isAuto {
-						// Background failures coalesce while the Main queue is undrained.
-						a.setBackgroundNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
-					} else {
-						a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
-					}
-				}
+			if firstPreErr != nil && (!isAuto || a.shouldEmitAutoRefreshError(preFailedIDs)) {
+				emitMainNotice(i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
 			}
 			return
 		}
@@ -8093,8 +7706,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		if isAuto {
 			message = fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs)
 		}
-		gen := claimedGen
-		refreshCtx := curCtx
+		gen, refreshCtx := claimedGen, curCtx
 		if gen == 0 {
 			gen, refreshCtx = a.beginRefreshBusy(curCtx, message)
 		} else if a.refreshBusyGen == gen && a.busyMessage != message {
@@ -8108,6 +7720,72 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			return
 		}
 		st := a.store
+
+		type batchOutcome struct {
+			job       batchRefreshJob
+			err       error
+			prepared  *store.PreparedConfigSave
+			newRev    int64
+			persisted bool
+			saveErr   error
+		}
+		runBatchWorkers := func(jobs []batchRefreshJob, allConfigs []*model.Config, useDeps bool, onDone func([]batchOutcome)) {
+			if !a.beginStoreWrite() {
+				a.clearRefreshBusy(gen)
+				return
+			}
+			go func() {
+				var writeDone sync.Once
+				finishWrite := func() { writeDone.Do(a.endStoreWrite) }
+				defer finishWrite()
+				results := make([]batchOutcome, 0, len(jobs))
+				for _, job := range jobs {
+					if refreshCtx.Err() != nil {
+						break
+					}
+					c := job.client
+					if allConfigs != nil {
+						c = client
+					}
+					err := source.RefreshConfig(refreshCtx, c, job.snapshot, allConfigs)
+					if refreshCtx.Err() != nil || errors.Is(err, context.Canceled) {
+						break
+					}
+					prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
+					var newRev int64
+					persisted := false
+					if saveErr == nil && st != nil {
+						var deps map[string]store.ExpectedDepState
+						if useDeps {
+							deps = job.expectedDeps
+						}
+						newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, deps)
+						persisted = saveErr == nil
+					}
+					results = append(results, batchOutcome{job: job, err: err, prepared: prepared, newRev: newRev, persisted: persisted, saveErr: saveErr})
+				}
+				finishWrite()
+				a.dispatchUI(changeCatalog, func() { onDone(results) })
+			}()
+		}
+		tallyOutcomes := func(results []batchOutcome, useDeps bool, succeeded, failed, skipped *int, failedIDs *[]string) {
+			for _, r := range results {
+				var deps map[string]depRevState
+				if useDeps {
+					deps = r.job.depSnap
+				}
+				applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, deps, r.prepared, r.newRev, r.persisted, r.saveErr)
+				switch {
+				case commitErr != nil || (applied && r.err != nil):
+					*failed++
+					*failedIDs = append(*failedIDs, r.job.id)
+				case !applied:
+					*skipped++
+				default:
+					*succeeded++
+				}
+			}
+		}
 
 		// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
 		runMergeStage := func(succeeded, failed, skipped int, failedIDs []string) {
@@ -8124,10 +7802,6 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 						skipped++
 						continue
 					}
-					// Merge builds read member channels: hydrate them before capturing the
-					// committed copy the stage-2 worker consumes. A member that cannot be
-					// hydrated aborts this merge as failed; rebuilding from the remaining
-					// members would persist a partial playlist (P0 #1b).
 					if asyncMembers {
 						memberFailed := false
 						for _, member := range a.mergeConfigMembers(mCfg) {
@@ -8152,112 +7826,32 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 					}
 					depSnap := a.captureMergeDepState(mCfg)
 					mergeJobs = append(mergeJobs, batchRefreshJob{
-						id:            mCfg.ID,
-						title:         mCfg.DisplayTitle(),
-						startRev:      a.configRevs[mCfg.ID],
-						expectedDBRev: mCfg.Rev,
-						depSnap:       depSnap,
-						expectedDeps:  toExpectedStoreDeps(depSnap),
-						baseSnap:      shallowCloneConfig(mCfg),
-						snapshot:      shallowCloneConfig(mCfg),
+						id: mCfg.ID, title: mCfg.DisplayTitle(), startRev: a.configRevs[mCfg.ID],
+						expectedDBRev: mCfg.Rev, depSnap: depSnap, expectedDeps: toExpectedStoreDeps(depSnap),
+						baseSnap: shallowCloneConfig(mCfg), snapshot: shallowCloneConfig(mCfg),
 					})
 				}
 				if len(mergeJobs) == 0 {
 					a.clearRefreshBusy(gen)
-					if !isAuto || (failed > 0 && a.shouldEmitAutoRefreshError(failedIDs)) {
-						if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
-							if isAuto {
-								a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
-							} else {
-								a.setNoticeFor(winScopeMain, msg, isErr)
-							}
-						}
-					}
+					emitSummaryNotice(succeeded, failed, skipped, failedIDs)
 					return
 				}
 				committedCopy := make([]*model.Config, len(a.configs))
 				for i, c := range a.configs {
 					committedCopy[i] = shallowCloneConfig(c)
 				}
-				if !a.beginStoreWrite() {
+				runBatchWorkers(mergeJobs, committedCopy, true, func(results []batchOutcome) {
+					// The pending-check must precede clearRefreshBusy: releasing the
+					// latch cancels refreshCtx, which would otherwise mark this refresh stale.
+					stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() ||
+						refreshCtx.Err() != nil || a.refreshBusyGen != gen
 					a.clearRefreshBusy(gen)
-					return
-				}
-				go func() {
-					writeDone := false
-					finishWrite := func() {
-						if !writeDone {
-							writeDone = true
-							a.endStoreWrite()
-						}
+					if stale {
+						return
 					}
-					defer finishWrite()
-					type outcome struct {
-						job       batchRefreshJob
-						err       error
-						prepared  *store.PreparedConfigSave
-						newRev    int64
-						persisted bool
-						saveErr   error
-					}
-					results := make([]outcome, 0, len(mergeJobs))
-					for _, job := range mergeJobs {
-						if refreshCtx.Err() != nil {
-							break
-						}
-						err := source.RefreshConfig(refreshCtx, client, job.snapshot, committedCopy)
-						if refreshCtx.Err() != nil || errors.Is(err, context.Canceled) {
-							break
-						}
-						prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
-						var newRev int64
-						persisted := false
-						if saveErr == nil && st != nil {
-							newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, job.expectedDeps)
-							persisted = saveErr == nil
-						}
-						results = append(results, outcome{
-							job:       job,
-							err:       err,
-							prepared:  prepared,
-							newRev:    newRev,
-							persisted: persisted,
-							saveErr:   saveErr,
-						})
-					}
-					finishWrite()
-					a.dispatchUI(changeCatalog, func() {
-						// The pending-check must precede clearRefreshBusy: releasing the
-						// latch cancels refreshCtx, which would otherwise mark this refresh stale.
-						stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() ||
-							refreshCtx.Err() != nil || a.refreshBusyGen != gen
-						a.clearRefreshBusy(gen)
-						if stale {
-							return
-						}
-						for _, r := range results {
-							applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, r.job.depSnap, r.prepared, r.newRev, r.persisted, r.saveErr)
-							switch {
-							case commitErr != nil || (applied && r.err != nil):
-								failed++
-								failedIDs = append(failedIDs, r.job.id)
-							case !applied:
-								skipped++
-							default:
-								succeeded++
-							}
-						}
-						if !isAuto || (failed > 0 && a.shouldEmitAutoRefreshError(failedIDs)) {
-							if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
-								if isAuto {
-									a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
-								} else {
-									a.setNoticeFor(winScopeMain, msg, isErr)
-								}
-							}
-						}
-					})
-				}()
+					tallyOutcomes(results, true, &succeeded, &failed, &skipped, &failedIDs)
+					emitSummaryNotice(succeeded, failed, skipped, failedIDs)
+				})
 			}
 
 			if a.hasDispatcher() && st != nil {
@@ -8289,75 +7883,16 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		}
 
 		// Stage 1 refreshes and commits all primary (non-merge) configs off the UI thread first.
-		if !a.beginStoreWrite() {
-			a.clearRefreshBusy(gen)
-			return
-		}
-		go func() {
-			writeDone := false
-			finishWrite := func() {
-				if !writeDone {
-					writeDone = true
-					a.endStoreWrite()
-				}
+		runBatchWorkers(primaryJobs, nil, false, func(results []batchOutcome) {
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || refreshCtx.Err() != nil || a.refreshBusyGen != gen {
+				a.clearRefreshBusy(gen)
+				return
 			}
-			defer finishWrite()
-			type outcome struct {
-				job       batchRefreshJob
-				err       error
-				prepared  *store.PreparedConfigSave
-				newRev    int64
-				persisted bool
-				saveErr   error
-			}
-			results := make([]outcome, 0, len(primaryJobs))
-			for _, job := range primaryJobs {
-				if refreshCtx.Err() != nil {
-					break
-				}
-				err := source.RefreshConfig(refreshCtx, job.client, job.snapshot, nil)
-				if refreshCtx.Err() != nil || errors.Is(err, context.Canceled) {
-					break
-				}
-				prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
-				var newRev int64
-				persisted := false
-				if saveErr == nil && st != nil {
-					newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, nil)
-					persisted = saveErr == nil
-				}
-				results = append(results, outcome{
-					job:       job,
-					err:       err,
-					prepared:  prepared,
-					newRev:    newRev,
-					persisted: persisted,
-					saveErr:   saveErr,
-				})
-			}
-			finishWrite()
-			a.dispatchUI(changeCatalog, func() {
-				if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || refreshCtx.Err() != nil || a.refreshBusyGen != gen {
-					a.clearRefreshBusy(gen)
-					return
-				}
-				succeeded, failed, skipped := 0, 0, 0
-				failedIDs := slices.Clone(preFailedIDs)
-				for _, r := range results {
-					applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, nil, r.prepared, r.newRev, r.persisted, r.saveErr)
-					switch {
-					case commitErr != nil || (applied && r.err != nil):
-						failed++
-						failedIDs = append(failedIDs, r.job.id)
-					case !applied:
-						skipped++
-					default:
-						succeeded++
-					}
-				}
-				runMergeStage(succeeded, failed+preFailed, skipped, failedIDs)
-			})
-		}()
+			succeeded, failed, skipped := 0, 0, 0
+			failedIDs := slices.Clone(preFailedIDs)
+			tallyOutcomes(results, false, &succeeded, &failed, &skipped, &failedIDs)
+			runMergeStage(succeeded, failed+preFailed, skipped, failedIDs)
+		})
 	}
 
 	if a.hasDispatcher() && a.store != nil {
@@ -8574,29 +8109,27 @@ func (a *app) applyLocalFileImportResult(fromAddModal bool, modalGen, winGen uin
 			return
 		}
 		a.addModalBusy = false
-		if importErr != nil {
-			a.formError = a.locText("导入本地文件失败：") + importErr.Error()
-			return
-		}
-		if err := a.saveAndActivateConfig(cfg, false); err != nil {
-			a.formError = a.locText("保存失败：") + err.Error()
-			return
-		}
-		a.closeAddConfigModal()
-		a.guideModalOpen = false
-		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), cfg.DisplayTitle(), cfg.ChannelCount), false)
+	} else if a.currentMainWinGen() != winGen {
 		return
 	}
-	if a.currentMainWinGen() != winGen {
-		return
+	reportErr := func(prefix string, err error) {
+		msg := a.locText(prefix) + err.Error()
+		if fromAddModal {
+			a.formError = msg
+		} else {
+			a.setNotice(msg, true)
+		}
 	}
 	if importErr != nil {
-		a.setNotice(i18n.T(a.settings.language, "导入本地文件失败：")+importErr.Error(), true)
+		reportErr("导入本地文件失败：", importErr)
 		return
 	}
 	if err := a.saveAndActivateConfig(cfg, false); err != nil {
-		a.setNotice(i18n.T(a.settings.language, "保存失败：")+err.Error(), true)
+		reportErr("保存失败：", err)
 		return
+	}
+	if fromAddModal {
+		a.closeAddConfigModal()
 	}
 	a.guideModalOpen = false
 	a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), cfg.DisplayTitle(), cfg.ChannelCount), false)
@@ -8845,6 +8378,259 @@ func exportSafeEPGURLs(urls []string) []string {
 	return safe
 }
 
+type exportHeaderKV struct {
+	key, lower, val string
+}
+
+type exportOriginPair struct {
+	origin, implicit string
+}
+
+type exportOwnerTemplate struct {
+	hasHeaders, clearUserAgent, isXtream, isMerge, isStalker  bool
+	userAgent, referer, formattedCustom, formattedWithClearUA string
+	xtreamOrigin, xtreamImplicitOrigin                        string
+	safeCustom                                                []exportHeaderKV // sorted by exact key
+}
+
+type exportHeaderMergeKey struct {
+	tmpl                          *exportOwnerTemplate
+	applyOwner, hadNoUA, hadNoRef bool
+	rawChHdr                      string
+}
+
+type exportHeaderMergeResult struct {
+	setUA, setRef, newHeader string
+	hdrAction                uint8 // 0=keep, 1=delete, 2=set
+}
+
+func formatExportHeaderEntries(entries []exportHeaderKV) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	slices.SortFunc(entries, func(a, b exportHeaderKV) int { return strings.Compare(a.key, b.key) })
+	size := len(entries) - 1
+	for _, e := range entries {
+		size += len(e.key) + 1
+		if e.val != "" {
+			size += 1 + len(e.val)
+		}
+	}
+	var b strings.Builder
+	b.Grow(size)
+	for i, e := range entries {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(e.key)
+		if e.val == "" {
+			b.WriteByte(':')
+		} else {
+			b.WriteString(": ")
+			b.WriteString(e.val)
+		}
+	}
+	return b.String()
+}
+
+func implicitDefaultPortOrigin(canonicalOrigin string) string {
+	if base, ok := strings.CutSuffix(canonicalOrigin, ":80"); ok && strings.HasPrefix(base, "http://") {
+		return base
+	}
+	if base, ok := strings.CutSuffix(canonicalOrigin, ":443"); ok && strings.HasPrefix(base, "https://") {
+		return base
+	}
+	return ""
+}
+
+func matchesOriginFastPrefix(targetURL, prefix string) bool {
+	if prefix == "" || !strings.HasPrefix(targetURL, prefix) {
+		return false
+	}
+	rest := targetURL[len(prefix):]
+	if rest != "" && rest[0] != '/' && rest[0] != '?' && rest[0] != '#' {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if c := rest[i]; c <= 0x20 || c >= 0x7f || c == '%' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// allExportTargetsMatchOrigin reports whether route has at least one active
+// playback target and every deduplicated target matches portalOrigin.
+func allExportTargetsMatchOrigin(route model.Channel, portalOrigin, implicitOrigin string) bool {
+	if route == nil || portalOrigin == "" {
+		return false
+	}
+	var targets [3]string
+	n := 0
+	for _, raw := range [3]string{route[model.KeyFusionVideo], route.URL(), route[model.KeyFusionAudio]} {
+		if raw = strings.TrimSpace(raw); raw == "" || slices.Contains(targets[:n], raw) {
+			continue
+		}
+		targets[n] = raw
+		n++
+	}
+	if n == 0 {
+		return false
+	}
+	for _, u := range targets[:n] {
+		if !matchesOriginFastPrefix(u, portalOrigin) && !matchesOriginFastPrefix(u, implicitOrigin) {
+			if orig := source.CanonicalOrigin(u); orig == "" || orig != portalOrigin {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildExportOwnerTemplate(owner *model.Config) *exportOwnerTemplate {
+	if owner == nil {
+		return nil
+	}
+	tmpl := &exportOwnerTemplate{
+		isXtream:  owner.Type == model.ConfigTypeXtream,
+		isMerge:   owner.Type == model.ConfigTypeMerge,
+		isStalker: owner.Type == model.ConfigTypeStalker,
+	}
+	if tmpl.isXtream {
+		if srv := strings.TrimSpace(owner.RemoteURL); srv != "" {
+			tmpl.xtreamOrigin = source.CanonicalOrigin(srv)
+			tmpl.xtreamImplicitOrigin = implicitDefaultPortOrigin(tmpl.xtreamOrigin)
+		}
+	}
+	if tmpl.isStalker || len(owner.Headers) == 0 {
+		return tmpl
+	}
+	tmpl.hasHeaders = true
+	ownerKeys := make([]string, 0, len(owner.Headers))
+	for k := range owner.Headers {
+		ownerKeys = append(ownerKeys, k)
+	}
+	slices.Sort(ownerKeys)
+	custom := make([]exportHeaderKV, 0, len(ownerKeys))
+	for _, rawKey := range ownerKeys {
+		k, v := strings.TrimSpace(rawKey), strings.TrimSpace(owner.Headers[rawKey])
+		if k == "" {
+			continue
+		}
+		switch lower := strings.ToLower(k); lower {
+		case "user-agent":
+			if tmpl.userAgent == "" {
+				if v != "" {
+					tmpl.userAgent = v
+				} else {
+					tmpl.clearUserAgent = true
+				}
+			}
+		case "referer":
+			if v != "" && tmpl.referer == "" {
+				tmpl.referer = v
+			}
+		default:
+			if v != "" && !source.IsCredentialHeader(k) {
+				if idx := slices.IndexFunc(custom, func(e exportHeaderKV) bool { return e.lower == lower }); idx >= 0 {
+					custom[idx] = exportHeaderKV{key: k, lower: lower, val: v}
+				} else {
+					custom = append(custom, exportHeaderKV{key: k, lower: lower, val: v})
+				}
+			}
+		}
+	}
+	tmpl.formattedCustom = formatExportHeaderEntries(custom)
+	tmpl.safeCustom = custom
+	if tmpl.clearUserAgent {
+		withClear := append(slices.Clone(custom), exportHeaderKV{key: "User-Agent", lower: "user-agent"})
+		tmpl.formattedWithClearUA = formatExportHeaderEntries(withClear)
+	}
+	return tmpl
+}
+
+func formatFilteredExportHeaders(src map[string]string, trimVal bool) (uint8, string) {
+	entries := make([]exportHeaderKV, 0, len(src))
+	for k, v := range src {
+		if source.IsCredentialHeader(k) {
+			continue
+		}
+		if trimVal {
+			v = strings.TrimSpace(v)
+		}
+		entries = append(entries, exportHeaderKV{key: k, val: v})
+	}
+	if len(entries) == 0 {
+		return 1, ""
+	}
+	return 2, formatExportHeaderEntries(entries)
+}
+
+func computeExportHeaderMerge(in exportHeaderMergeKey) exportHeaderMergeResult {
+	var res exportHeaderMergeResult
+	chHdrs := source.ParseCustomHeaders(in.rawChHdr)
+	chHasUA, chHasRef := false, false
+	for k := range chHdrs {
+		switch tk := strings.TrimSpace(k); {
+		case strings.EqualFold(tk, "User-Agent"):
+			chHasUA = true
+		case strings.EqualFold(tk, "Referer"):
+			chHasRef = true
+		}
+	}
+	if in.applyOwner && in.tmpl != nil {
+		tmpl := in.tmpl
+		if in.hadNoUA && !chHasUA && tmpl.userAgent != "" {
+			res.setUA = tmpl.userAgent
+		}
+		if in.hadNoRef && !chHasRef && tmpl.referer != "" {
+			res.setRef = tmpl.referer
+		}
+		needOwnerClearUA := in.hadNoUA && !chHasUA && tmpl.clearUserAgent
+		if needOwnerClearUA || len(tmpl.safeCustom) > 0 {
+			merged := make(map[string]string, len(tmpl.safeCustom)+len(chHdrs)+1)
+			for _, e := range tmpl.safeCustom {
+				merged[e.key] = e.val
+			}
+			if needOwnerClearUA {
+				merged["User-Agent"] = ""
+			}
+			effectiveNoUA := in.hadNoUA && res.setUA == ""
+			chKeys := make([]string, 0, len(chHdrs))
+			for k := range chHdrs {
+				chKeys = append(chKeys, k)
+			}
+			slices.Sort(chKeys)
+			for _, rawK := range chKeys {
+				k, v := strings.TrimSpace(rawK), strings.TrimSpace(chHdrs[rawK])
+				if k == "" {
+					continue
+				}
+				for existing := range merged {
+					if strings.EqualFold(existing, k) {
+						delete(merged, existing)
+						break
+					}
+				}
+				if v != "" || (strings.EqualFold(k, "User-Agent") && effectiveNoUA) {
+					merged[k] = v
+				}
+			}
+			if len(merged) > 0 {
+				res.hdrAction, res.newHeader = formatFilteredExportHeaders(merged, false)
+				return res
+			}
+		}
+	}
+	for k := range chHdrs {
+		if source.IsCredentialHeader(k) {
+			res.hdrAction, res.newHeader = formatFilteredExportHeaders(chHdrs, true)
+			break
+		}
+	}
+	return res
+}
+
 func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []model.Channel, chCfgIDs []string, meta *model.PlaylistResult) (content string, exported int, skipped int, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -8853,7 +8639,7 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		portal, mac, endpoint, proxy, token, headers string
 		direct                                       bool
 	}
-	sessions := make(map[sessionKey]*source.StalkerClient)
+	var sessions map[sessionKey]*source.StalkerClient
 	resolve := func(ch model.Channel, cfg *model.Config) {
 		cmd, portal, mac, endpoint, token := a.stalkerParamsForChannel(cfg, ch)
 		if cmd == "" {
@@ -8884,6 +8670,9 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		key := sessionKey{
 			portal: portal, mac: strings.ToLower(mac), endpoint: endpoint, proxy: proxyURL,
 			token: token, headers: strings.Join(pairs, "\n"), direct: direct,
+		}
+		if sessions == nil {
+			sessions = make(map[sessionKey]*source.StalkerClient)
 		}
 		client := sessions[key]
 		if client == nil {
@@ -8925,195 +8714,234 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 	perRouteCatchup := cfg != nil && (result.Catchup != "" || result.CatchupSource != "") &&
 		slices.ContainsFunc(channels, func(ch model.Channel) bool {
 			return source.IsDetachedSourceSnapshot(cfg, ch) ||
-				slices.ContainsFunc(ch.SubChannels(), func(sub model.Channel) bool {
+				(ch[model.KeySubChannels] != "" && slices.ContainsFunc(ch.SubChannels(), func(sub model.Channel) bool {
 					return source.IsDetachedSourceSnapshot(cfg, sub)
-				})
+				}))
 		})
 	if perRouteCatchup {
 		result.Catchup, result.CatchupSource = "", ""
 	}
-	prepareRoute := func(route model.Channel, owner *model.Config) {
-		if cfg != nil && (cfg.Catchup != "" || cfg.CatchupSource != "") && (meta == nil || perRouteCatchup) {
-			source.ApplySourceCatchupDefaults(route, cfg)
+	applyCatchup := cfg != nil && (cfg.Catchup != "" || cfg.CatchupSource != "") && (meta == nil || perRouteCatchup)
+
+	ownerTemplates := make(map[*model.Config]*exportOwnerTemplate, 4)
+	ownerTemplate := func(owner *model.Config) *exportOwnerTemplate {
+		if owner == nil {
+			return nil
 		}
-		if owner != nil && owner.Type != model.ConfigTypeStalker && !source.IsDetachedSourceSnapshot(owner, route) && len(owner.Headers) > 0 {
-			chHdrs := source.ParseCustomHeaders(route[model.KeyHTTPHeader])
-			hasChHeader := func(name string) bool {
-				for k := range chHdrs {
-					if strings.EqualFold(strings.TrimSpace(k), name) {
-						// Presence counts even with an empty value: that is an
-						// explicit clear and must suppress the owner's value.
-						return true
-					}
-				}
-				return false
-			}
-			merged := make(map[string]string, len(owner.Headers)+len(chHdrs))
-			setCI := func(k, v string, preserveEmpty bool) {
-				k = strings.TrimSpace(k)
-				v = strings.TrimSpace(v)
-				if k == "" {
-					return
-				}
-				for existing := range merged {
-					if strings.EqualFold(existing, k) {
-						delete(merged, existing)
-						break
-					}
-				}
-				if v == "" && !preserveEmpty {
-					// Explicit clear of a non-UA header: drop the inherited field
-					// rather than exporting an empty header.
-					return
-				}
-				merged[k] = v
-			}
-			addedCustom := false
-			ownerKeys := make([]string, 0, len(owner.Headers))
-			for k := range owner.Headers {
-				ownerKeys = append(ownerKeys, k)
-			}
-			slices.Sort(ownerKeys)
-			for _, rawKey := range ownerKeys {
-				k := strings.TrimSpace(rawKey)
-				v := strings.TrimSpace(owner.Headers[rawKey])
-				if k == "" {
-					continue
-				}
-				switch strings.ToLower(k) {
-				case "user-agent":
-					if strings.TrimSpace(route[model.KeyHTTPUserAgent]) == "" && !hasChHeader("User-Agent") {
-						if v != "" {
-							route[model.KeyHTTPUserAgent] = v
-						} else {
-							// Preserve an owner-level explicit User-Agent clear so
-							// re-importing does not re-apply the app default UA.
-							setCI("User-Agent", "", true)
-							addedCustom = true
-						}
-					}
-				case "referer":
-					if v != "" && strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" && !hasChHeader("Referer") {
-						route[model.KeyHTTPReferrer] = v
-					}
-				default:
-					// Never export origin-scoped/secret headers (Authorization, Cookie, X-API-Key, etc.)
-					// into plain-text M3U files.
-					if v != "" && !source.IsCredentialHeader(k) {
-						setCI(k, v, false)
-						addedCustom = true
-					}
-				}
-			}
-			if addedCustom {
-				chKeys := make([]string, 0, len(chHdrs))
-				for k := range chHdrs {
-					chKeys = append(chKeys, k)
-				}
-				slices.Sort(chKeys)
-				for _, k := range chKeys {
-					// Preserve explicit User-Agent: clears when no explicit
-					// http-user-agent attribute overrides it, so rebuilding
-					// http-header with safe owner headers never drops the clear.
-					preserveEmpty := strings.EqualFold(strings.TrimSpace(k), "User-Agent") &&
-						strings.TrimSpace(route[model.KeyHTTPUserAgent]) == ""
-					setCI(k, chHdrs[k], preserveEmpty)
-				}
-				if len(merged) > 0 {
-					keys := make([]string, 0, len(merged))
-					for k := range merged {
-						keys = append(keys, k)
-					}
-					slices.Sort(keys)
-					lines := make([]string, len(keys))
-					for i, k := range keys {
-						if merged[k] == "" {
-							lines[i] = k + ":"
-						} else {
-							lines[i] = k + ": " + merged[k]
-						}
-					}
-					route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
-				}
-			}
+		if tmpl, ok := ownerTemplates[owner]; ok {
+			return tmpl
 		}
-		resolveRoute(route, owner)
-		// Apply playback's exact origin-scoping policy (including dedicated Referer)
-		// plus the shared plain-text M3U credential-header filter after Stalker
-		// resolution so portal link resolution still receives its headers while
-		// neither cross-origin Xtream Referers nor Authorization/Cookie/API keys
-		// leak into exported playlists. For Fusion routes, playback prefers an
-		// explicit fusion-video over the primary URL and M3U serializes fusion-video
-		// and fusion-audio alongside http-referrer, so every active playback target
-		// must be allowed to receive the portal Referer; if any target is cross-origin
-		// (or non-HTTP), strip the portal Referer and scoped headers.
-		rawHdrs := strings.TrimSpace(route[model.KeyHTTPHeader])
-		var parsed map[string]string
-		if rawHdrs != "" {
-			parsed = source.ParseCustomHeaders(rawHdrs)
-		}
-		origHdrCount := len(parsed)
-		scopedRef := strings.TrimSpace(route[model.KeyHTTPReferrer])
-		scopedHdrs := parsed
-		targets := exportRoutePlaybackTargets(route)
-		if len(targets) == 0 {
-			if _, isXtream := a.xtreamPortalContextForChannel(owner, route); isXtream {
-				scopedRef = ""
-				scopedHdrs = source.StripCredentialHeaders(scopedHdrs)
-			}
-		} else {
-			for _, targetURL := range targets {
-				scopedRef, scopedHdrs = a.scopePlaybackHeadersForTarget(owner, route, targetURL, scopedRef, scopedHdrs)
-			}
-		}
-		if scopedRef == "" {
-			delete(route, model.KeyHTTPReferrer)
-		} else {
-			route[model.KeyHTTPReferrer] = scopedRef
-		}
-		if rawHdrs != "" {
-			for k := range scopedHdrs {
-				if source.IsCredentialHeader(k) {
-					delete(scopedHdrs, k)
-				}
-			}
-			if len(scopedHdrs) != origHdrCount {
-				if len(scopedHdrs) == 0 {
-					delete(route, model.KeyHTTPHeader)
-				} else {
-					keys := make([]string, 0, len(scopedHdrs))
-					for k := range scopedHdrs {
-						keys = append(keys, k)
-					}
-					slices.Sort(keys)
-					lines := make([]string, len(keys))
-					for i, k := range keys {
-						if v := strings.TrimSpace(scopedHdrs[k]); v == "" {
-							lines[i] = k + ":"
-						} else {
-							lines[i] = k + ": " + v
-						}
-					}
-					route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
-				}
-			}
-		}
+		tmpl := buildExportOwnerTemplate(owner)
+		ownerTemplates[owner] = tmpl
+		return tmpl
 	}
+	var rawOriginCache map[string]exportOriginPair
+	xtreamPortalOrigin := func(owner *model.Config, tmpl *exportOwnerTemplate, route model.Channel) (origin, implicit string, isXtream bool) {
+		if srv := strings.TrimSpace(route[model.KeyXtreamServer]); srv != "" {
+			if cached, ok := rawOriginCache[srv]; ok {
+				return cached.origin, cached.implicit, true
+			}
+			orig := source.CanonicalOrigin(srv)
+			imp := implicitDefaultPortOrigin(orig)
+			if rawOriginCache == nil {
+				rawOriginCache = make(map[string]exportOriginPair, 4)
+			}
+			if len(rawOriginCache) < 256 {
+				rawOriginCache[srv] = exportOriginPair{origin: orig, implicit: imp}
+			}
+			return orig, imp, true
+		}
+		if tmpl != nil {
+			if tmpl.isXtream {
+				return tmpl.xtreamOrigin, tmpl.xtreamImplicitOrigin, true
+			}
+			if tmpl.isMerge {
+				if mergeSrcID := strings.TrimSpace(route[model.KeyMergeSourceID]); mergeSrcID != "" {
+					if src := a.findConfigByID(mergeSrcID); src != nil && src.Type == model.ConfigTypeXtream {
+						srcTmpl := ownerTemplate(src)
+						return srcTmpl.xtreamOrigin, srcTmpl.xtreamImplicitOrigin, true
+					}
+				}
+			}
+		}
+		return "", "", false
+	}
+
+	var mergeCache map[exportHeaderMergeKey]exportHeaderMergeResult
+	mergeHeaders := func(in exportHeaderMergeKey) exportHeaderMergeResult {
+		if res, ok := mergeCache[in]; ok {
+			return res
+		}
+		res := computeExportHeaderMerge(in)
+		if mergeCache == nil {
+			mergeCache = make(map[exportHeaderMergeKey]exportHeaderMergeResult, 16)
+		}
+		if len(mergeCache) < 512 {
+			mergeCache[in] = res
+		}
+		return res
+	}
+
+	prepareRoute := func(route model.Channel, owner *model.Config, tmpl *exportOwnerTemplate, cloneOnWrite bool) (model.Channel, bool) {
+		changed := false
+		mut := func() {
+			if !changed {
+				if cloneOnWrite {
+					route = route.Clone()
+				}
+				changed = true
+			}
+		}
+		if applyCatchup {
+			// Check whether catchup defaults would actually mutate route before cloning.
+			if !source.IsDetachedSourceSnapshot(cfg, route) &&
+				((cfg.Catchup != "" && strings.TrimSpace(route[model.KeyCatchup]) == "") ||
+					(cfg.CatchupSource != "" && strings.TrimSpace(route[model.KeyCatchupSource]) == "")) {
+				mut()
+				source.ApplySourceCatchupDefaults(route, cfg)
+			}
+		}
+
+		// Stalker routes resolve via portal RPC and strip their portal headers in resolve().
+		if strings.TrimSpace(route[model.KeyStalkerCmd]) != "" {
+			mut()
+			resolveRoute(route, owner)
+			if _, ok := route[model.KeyHTTPReferrer]; ok {
+				delete(route, model.KeyHTTPReferrer)
+			}
+			if _, ok := route[model.KeyHTTPHeader]; ok {
+				delete(route, model.KeyHTTPHeader)
+			}
+			return route, changed
+		}
+
+		// Single-pass owner + channel header merge + plain-text M3U credential stripping.
+		applyOwner := tmpl != nil && tmpl.hasHeaders && !source.IsDetachedSourceSnapshot(owner, route)
+		rawChHdr := route[model.KeyHTTPHeader]
+		if strings.TrimSpace(rawChHdr) == "" {
+			if applyOwner {
+				hadNoUA := strings.TrimSpace(route[model.KeyHTTPUserAgent]) == ""
+				if hadNoUA && tmpl.userAgent != "" {
+					mut()
+					route[model.KeyHTTPUserAgent] = tmpl.userAgent
+				}
+				if tmpl.referer != "" && strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" {
+					mut()
+					route[model.KeyHTTPReferrer] = tmpl.referer
+				}
+				if hadNoUA && tmpl.clearUserAgent {
+					if rawChHdr != tmpl.formattedWithClearUA {
+						mut()
+						route[model.KeyHTTPHeader] = tmpl.formattedWithClearUA
+					}
+				} else if tmpl.formattedCustom != "" && rawChHdr != tmpl.formattedCustom {
+					mut()
+					route[model.KeyHTTPHeader] = tmpl.formattedCustom
+				}
+			}
+		} else {
+			res := mergeHeaders(exportHeaderMergeKey{
+				tmpl:       tmpl,
+				applyOwner: applyOwner,
+				rawChHdr:   rawChHdr,
+				hadNoUA:    strings.TrimSpace(route[model.KeyHTTPUserAgent]) == "",
+				hadNoRef:   strings.TrimSpace(route[model.KeyHTTPReferrer]) == "",
+			})
+			if res.setUA != "" && route[model.KeyHTTPUserAgent] != res.setUA {
+				mut()
+				route[model.KeyHTTPUserAgent] = res.setUA
+			}
+			if res.setRef != "" && route[model.KeyHTTPReferrer] != res.setRef {
+				mut()
+				route[model.KeyHTTPReferrer] = res.setRef
+			}
+			switch res.hdrAction {
+			case 1:
+				if _, ok := route[model.KeyHTTPHeader]; ok {
+					mut()
+					delete(route, model.KeyHTTPHeader)
+				}
+			case 2:
+				if route[model.KeyHTTPHeader] != res.newHeader {
+					mut()
+					route[model.KeyHTTPHeader] = res.newHeader
+				}
+			}
+		}
+
+		// Apply playback's exact origin-scoping policy to Referer: for Xtream routes
+		// (including Fusion multi-target routes), strip portal Referer unless every
+		// active exported target matches the portal's canonical origin.
+		if origRef, hasRefKey := route[model.KeyHTTPReferrer]; hasRefKey {
+			scopedRef := strings.TrimSpace(origRef)
+			if scopedRef != "" {
+				if portalOrigin, implicitOrigin, isXtream := xtreamPortalOrigin(owner, tmpl, route); isXtream {
+					if !allExportTargetsMatchOrigin(route, portalOrigin, implicitOrigin) {
+						scopedRef = ""
+					}
+				}
+			}
+			if scopedRef == "" {
+				mut()
+				delete(route, model.KeyHTTPReferrer)
+			} else if origRef != scopedRef {
+				mut()
+				route[model.KeyHTTPReferrer] = scopedRef
+			}
+		}
+		return route, changed
+	}
+
 	result.Channels = make([]model.Channel, len(channels))
+	defaultTmpl := ownerTemplate(cfg)
+	var lastOwnerID string
+	var lastOwnerCfg *model.Config
+	var lastOwnerTmpl *exportOwnerTemplate
 	for i, ch := range channels {
 		owner := cfg
+		tmpl := defaultTmpl
 		if i < len(chCfgIDs) && chCfgIDs[i] != "" {
-			if sourceCfg := a.findConfigByID(chCfgIDs[i]); sourceCfg != nil {
-				owner = sourceCfg
+			id := chCfgIDs[i]
+			if id == lastOwnerID {
+				if lastOwnerCfg != nil {
+					owner = lastOwnerCfg
+					tmpl = lastOwnerTmpl
+				}
+			} else {
+				lastOwnerID = id
+				lastOwnerCfg = a.findConfigByID(id)
+				lastOwnerTmpl = ownerTemplate(lastOwnerCfg)
+				if lastOwnerCfg != nil {
+					owner = lastOwnerCfg
+					tmpl = lastOwnerTmpl
+				}
 			}
 		}
-		cp := ch.Clone()
-		prepareRoute(cp, owner)
-		if subs := cp.SubChannels(); len(subs) > 0 {
-			for _, sub := range subs {
-				prepareRoute(sub, owner)
+		cp, cpCloned := prepareRoute(ch, owner, tmpl, true)
+		if rawSubs := cp[model.KeySubChannels]; rawSubs != "" {
+			mayChangeSubs := applyCatchup || (tmpl != nil && tmpl.hasHeaders) ||
+				strings.Contains(rawSubs, model.KeyStalkerCmd) ||
+				strings.Contains(rawSubs, model.KeyHTTPHeader) ||
+				strings.Contains(rawSubs, model.KeyHTTPReferrer) ||
+				strings.Contains(rawSubs, `\u`)
+			if mayChangeSubs {
+				if subs := cp.SubChannels(); len(subs) > 0 {
+					subsChanged := false
+					for j, sub := range subs {
+						updated, subMod := prepareRoute(sub, owner, tmpl, false)
+						if subMod {
+							subs[j] = updated
+							subsChanged = true
+						}
+					}
+					if subsChanged {
+						if !cpCloned {
+							cp = cp.Clone()
+						}
+						cp.SetSubChannels(subs)
+					}
+				}
 			}
-			cp.SetSubChannels(subs)
 		}
 		result.Channels[i] = cp
 	}
@@ -9122,29 +8950,6 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		return "", 0, skipped, fmt.Errorf("没有可导出的有效播放地址（已跳过 %d 个无法解析的频道）", skipped)
 	}
 	return content, exported, skipped, nil
-}
-
-// exportRoutePlaybackTargets returns every deduplicated non-empty stream target
-// serialized for route, preferring explicit fusion-video first (matching
-// player_window.go:3190) and also including primary URL and fusion-audio so
-// origin-scoped portal headers/Referer are retained only when every exported
-// target is allowed to receive them.
-func exportRoutePlaybackTargets(route model.Channel) []string {
-	if route == nil {
-		return nil
-	}
-	var targets []string
-	add := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || slices.Contains(targets, raw) {
-			return
-		}
-		targets = append(targets, raw)
-	}
-	add(route[model.KeyFusionVideo])
-	add(route.URL())
-	add(route[model.KeyFusionAudio])
-	return targets
 }
 
 // exportRequestSnapshot captures the request settings on the UI thread.
@@ -9439,16 +9244,7 @@ func (a *app) exportFavoritesM3UAsync() {
 }
 
 func clampSidebarWidth(w float32) float32 {
-	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) {
-		return minSidebarWidth
-	}
-	if w < minSidebarWidth {
-		return minSidebarWidth
-	}
-	if w > maxSidebarWidth {
-		return maxSidebarWidth
-	}
-	return w
+	return sanitizeFloat32(w, minSidebarWidth, minSidebarWidth, maxSidebarWidth)
 }
 
 // mainShell holds the element refs and mount-local controls of one main window
@@ -9481,31 +9277,33 @@ type mainShellKey struct {
 	language string
 }
 
-// homeGroupPopoverState is the main window's channel-group popover. The plain
-// fields mirror the signals so command guards read the latest committed state
-// without following a signal.
-type homeGroupPopoverState struct {
+// groupPopoverState holds a main-window filter popover's open/query signals
+// alongside plain mirrors so command guards read committed state without
+// subscribing to a signal.
+type groupPopoverState struct {
 	open   bool
 	query  string
 	openS  *ui.Signal[bool]
 	queryS *ui.Signal[string]
 }
 
-func (p *homeGroupPopoverState) isOpen() bool { return p != nil && p.open }
+func (p *groupPopoverState) isOpen() bool { return p != nil && p.open }
 
-// favGroupPopoverState is the main window's favorites-group popover.
-type favGroupPopoverState struct {
-	open   bool
-	query  string
-	openS  *ui.Signal[bool]
-	queryS *ui.Signal[string]
+func newGroupPopoverState() *groupPopoverState {
+	p := &groupPopoverState{openS: ui.NewSignal(false), queryS: ui.NewSignal("")}
+	ui.Watch(p.openS.Get, func(v, _ bool) {
+		p.open = v
+		if !v {
+			p.queryS.Set("")
+		}
+	})
+	ui.Watch(p.queryS.Get, func(v, _ string) { p.query = v })
+	return p
 }
-
-func (p *favGroupPopoverState) isOpen() bool { return p != nil && p.open }
 
 type mainPopoverPair struct {
-	home *homeGroupPopoverState
-	fav  *favGroupPopoverState
+	home *groupPopoverState
+	fav  *groupPopoverState
 }
 
 var mainPopoverPairs sync.Map // map[ui.Element]*mainPopoverPair
@@ -9518,31 +9316,14 @@ func mainPopovers() *mainPopoverPair {
 	if v, ok := mainPopoverPairs.Load(root); ok {
 		return v.(*mainPopoverPair)
 	}
-	pair := &mainPopoverPair{
-		home: &homeGroupPopoverState{openS: ui.NewSignal(false), queryS: ui.NewSignal("")},
-		fav:  &favGroupPopoverState{openS: ui.NewSignal(false), queryS: ui.NewSignal("")},
-	}
+	pair := &mainPopoverPair{home: newGroupPopoverState(), fav: newGroupPopoverState()}
 	mainPopoverPairs.Store(root, pair)
 	ui.OnCleanup(func() { mainPopoverPairs.Delete(root) })
-	ui.Watch(pair.home.openS.Get, func(v, _ bool) {
-		pair.home.open = v
-		if !v {
-			pair.home.queryS.Set("")
-		}
-	})
-	ui.Watch(pair.home.queryS.Get, func(v, _ string) { pair.home.query = v })
-	ui.Watch(pair.fav.openS.Get, func(v, _ bool) {
-		pair.fav.open = v
-		if !v {
-			pair.fav.queryS.Set("")
-		}
-	})
-	ui.Watch(pair.fav.queryS.Get, func(v, _ string) { pair.fav.query = v })
 	return pair
 }
 
-func homeGroupPopover() *homeGroupPopoverState { return mainPopovers().home }
-func favGroupPopover() *favGroupPopoverState   { return mainPopovers().fav }
+func homeGroupPopover() *groupPopoverState { return mainPopovers().home }
+func favGroupPopover() *groupPopoverState  { return mainPopovers().fav }
 
 func (a *app) notifyCollapsedChange() {
 	if a.onCollapsedChange != nil {
@@ -10690,14 +10471,7 @@ func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(stri
 			a.renderHomeSortFilterMenu(w, shell, tr)
 		}
 
-		moreBtn := lobeStyledActionIcon(lucide.Ellipsis(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			BlockSize: 28,
-			GlyphSize: 15,
-			Title:     tr("更多操作"),
-		}, nil)
-		moreBtn.Key("home-more-menu").Label(tr("更多操作"))
-		moreBtn.Menu(func(m *ui.Menu) {
+		a.renderToolbarMenuButton(lucide.Ellipsis(), "home-more-menu", tr("更多操作"), nil, func(m *ui.Menu) {
 			m.Item(tr("快速播放")).OnClick(a.openQuickPlayWindow)
 			m.Item(tr("嗅探浏览器")).OnClick(a.openBrowserWindow)
 			m.Item(tr("多屏分屏")).OnClick(a.openSplitWindow)
@@ -10766,20 +10540,24 @@ func (a *app) setBatchSelectMode(w *windowSignals, on bool) {
 	a.publishUI(changeCatalog)
 }
 
+func (a *app) renderToolbarMenuButton(svg *ui.SVG, key, label string, active func() bool, build func(*ui.Menu)) {
+	btn := lobeStyledActionIcon(svg, action.ActionIconProps{
+		Variant:    action.ActionIconBorderless,
+		BlockSize:  28,
+		GlyphSize:  15,
+		ActiveWhen: active,
+		Title:      label,
+	}, nil)
+	btn.Key(key).Label(label)
+	btn.Menu(build)
+}
+
 func (a *app) renderHomeSortFilterMenu(w *windowSignals, shell *mainShell, tr func(string) string) {
 	extra := a.pagesExtra()
-	btn := lobeStyledActionIcon(lucide.SlidersHorizontal(), action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 28,
-		GlyphSize: 15,
-		ActiveWhen: func() bool {
-			_ = shell.epoch.Get()
-			return extra.hasHomeSortOrFilter()
-		},
-		Title: tr("排序与筛选"),
-	}, nil)
-	btn.Key("home-sort-filter-menu").Label(tr("排序与筛选"))
-	btn.Menu(func(m *ui.Menu) {
+	a.renderToolbarMenuButton(lucide.SlidersHorizontal(), "home-sort-filter-menu", tr("排序与筛选"), func() bool {
+		_ = shell.epoch.Get()
+		return extra.hasHomeSortOrFilter()
+	}, func(m *ui.Menu) {
 		commit := func() {
 			shell.dirty()
 			a.publishUI(changeCatalog | changeCatalogCards)
@@ -10800,38 +10578,48 @@ func (a *app) renderHomeSortFilterMenu(w *windowSignals, shell *mainShell, tr fu
 	})
 }
 
-func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *model.Config, tr func(string) string) {
-	pop := homeGroupPopover()
-	// The catch-all entry carries the model's Chinese sentinel, not a group
-	// name: display it in the app language on the trigger, the rows and their
-	// accessibility labels, and match the search against what is shown so
-	// typing "all" finds it in English (BUG-106).
-	allLabel := tr(model.FilterAllChannels)
-	// The trigger label follows the catalog: a config edit, refresh, or group
-	// change re-reads the (cached) filter stats without remounting the button.
-	curFilterLabel := func() string {
-		sel := w.catalog.selectedFilter.Get()
-		_ = w.catalog.activeConfigRev.Get()
-		_ = w.catalog.homeMediaMode.Get()
-		_ = w.catalog.homeMediaBusy.Get()
-		_ = w.catalog.configs.Get()
-		stats := a.effectiveHomeToolbarFilterStats(cfg)
-		if label, ok := stats.groupLabels[sel]; ok {
-			return label
-		}
-		return allLabel
-	}
+type groupPopoverRow struct {
+	value    string
+	rowLabel string
+	rowKey   string
+	count    string
+	active   bool
+}
+
+type groupFilterPopoverSpec struct {
+	pop             *groupPopoverState
+	triggerKey      string
+	triggerLabel    string
+	triggerTooltip  string
+	curLabel        func() string
+	panelWidth      float32
+	panelKey        string
+	panelAutoFocus  bool
+	showSearch      func() bool // nil means always show search bar
+	searchKey       string
+	searchLabel     string
+	listKey         string
+	rowLabelPrefix  string
+	emptyText       string
+	submitAnyFirst  bool
+	buildRows       func(query string) []groupPopoverRow
+	onSelect        func(value string)
+	renderExtraHead func()
+}
+
+func (a *app) renderGroupFilterPopover(w *windowSignals, spec groupFilterPopoverSpec) {
+	pop := spec.pop
 	btn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
 		Variant: action.Filled,
 		Size:    theme.Small,
 	})
-	btn.Key("home-group-menu").Style(s.PaddingX(9), s.Gap(5), s.MaxWidth(136), s.NoShrink(true), s.Cursor(s.CursorPointer))
-	btn.Label(tr("频道分类筛选")).Tooltip(tr("切换频道分组或编辑分类"))
+	btn.Key(spec.triggerKey).Style(s.PaddingX(9), s.Gap(5), s.MaxWidth(136), s.NoShrink(true), s.Cursor(s.CursorPointer))
+	btn.Label(spec.triggerLabel).Tooltip(spec.triggerTooltip)
 	btn.Children(func() {
 		ui.Icon(lucide.Filter()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.NoShrink(true)).Hidden(func() bool {
 			return !a.isNarrowContentBar(w)
 		})
-		ui.Text(curFilterLabel).Style(s.FontWeight(500), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true), s.MinWidth(0), s.Shrink(1)).
+		ui.Text(spec.curLabel).Style(s.FontWeight(500), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true), s.MinWidth(0), s.Shrink(1)).
 			Hidden(func() bool { return a.isNarrowContentBar(w) })
 		ui.Icon(lucide.ChevronDown()).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }), s.NoShrink(true)).Hidden(func() bool {
 			return a.isNarrowContentBar(w)
@@ -10844,67 +10632,23 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 		}
 	})
 
-	type homeGroupPopoverRow struct {
-		value    string
-		rowLabel string
-		rowKey   string
-		count    string
-		active   bool
-	}
-
 	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
-		panel.Style(s.Width(276), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8),
+		panel.Style(s.Width(spec.panelWidth), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.Radius(tk.BorderRadiusLG), s.Background(tk.BgElevated))
 			}))
 		theme.Elevate(panel, theme.BoxShadowSecondary)
-		buildRows := func(stats toolbarFilterStats, query, selected string) []homeGroupPopoverRow {
-			q := strings.ToLower(strings.TrimSpace(query))
-			out := make([]homeGroupPopoverRow, 0, len(stats.opts))
-			for _, opt := range stats.opts {
-				label := opt.label
-				rowKey := "home-grp-val:" + opt.value
-				cnt := stats.groupCounts[opt.value]
-				if opt.value == "" {
-					label = allLabel
-					rowKey = "home-grp-all"
-					cnt = stats.totalVisible
-				}
-				if q != "" && !strings.Contains(strings.ToLower(label), q) {
-					continue
-				}
-				out = append(out, homeGroupPopoverRow{
-					value:    opt.value,
-					rowLabel: label,
-					rowKey:   rowKey,
-					count:    cnt,
-					active:   selected == opt.value,
-				})
-			}
-			return out
-		}
-		selectFilter := func(value string) {
-			a.selectedFilter = value
-			a.homeSelectedID = ""
+		selectRow := func(value string) {
 			pop.openS.Set(false)
 			pop.queryS.Set("")
-			a.publishUI(changeCatalog | changeCatalogCards)
+			spec.onSelect(value)
 		}
 		highlightKey := ui.NewSignal("")
-		ui.Watch(pop.queryS.Get, func(string, string) {
-			highlightKey.Set("")
-		})
-		rowsMemo := ui.NewMemoFunc(func() []homeGroupPopoverRow {
-			q := pop.queryS.Get()
-			sel := w.catalog.selectedFilter.Get()
-			_ = w.catalog.activeConfigRev.Get()
-			_ = w.catalog.homeMediaMode.Get()
-			_ = w.catalog.homeMediaBusy.Get()
-			_ = w.catalog.configs.Get()
-			stats := a.effectiveHomeToolbarFilterStats(cfg)
-			return buildRows(stats, q, sel)
+		ui.Watch(pop.queryS.Get, func(string, string) { highlightKey.Set("") })
+		rowsMemo := ui.NewMemoFunc(func() []groupPopoverRow {
+			return spec.buildRows(pop.queryS.Get())
 		}, slices.Equal)
-		var listEl *ui.ListElement[homeGroupPopoverRow, string]
+		var listEl *ui.ListElement[groupPopoverRow, string]
 		stepHighlight := func(delta int) {
 			rows := rowsMemo.Peek()
 			if len(rows) == 0 {
@@ -10912,7 +10656,7 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 				return
 			}
 			curKey := highlightKey.Peek()
-			idx := slices.IndexFunc(rows, func(r homeGroupPopoverRow) bool { return r.rowKey == curKey })
+			idx := slices.IndexFunc(rows, func(r groupPopoverRow) bool { return r.rowKey == curKey })
 			var next int
 			if idx < 0 {
 				if delta > 0 {
@@ -10928,59 +10672,87 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 				listEl.ScrollTo(next, 0)
 			}
 		}
-		panel.Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-					label := tr("搜索分类")
-					search := field.SearchBar(pop.queryS, field.SearchBarProps{
-						Placeholder: label,
-						Variant:     field.InputFilled,
-						Size:        theme.Small,
-					})
-					search.Key("home-group-search").Label(label).AutoFocus()
-					search.OnKey(func(ev ui.KeyEvent) bool {
-						if ev.Mods != 0 {
-							return false
-						}
-						switch ev.Key {
-						case ui.KeyDown:
-							stepHighlight(1)
-							return true
-						case ui.KeyUp:
-							stepHighlight(-1)
-							return true
-						default:
-							return false
-						}
-					})
-					search.OnSubmit(func() {
-						rows := rowsMemo.Peek()
-						if curKey := highlightKey.Peek(); curKey != "" {
-							if idx := slices.IndexFunc(rows, func(r homeGroupPopoverRow) bool { return r.rowKey == curKey }); idx >= 0 {
-								selectFilter(rows[idx].value)
-								return
-							}
-						}
-						if len(rows) > 0 {
-							selectFilter(rows[0].value)
-						}
-					})
-				})
-				if !a.isVODOrSeriesMode(cfg) {
-					edit := action.Button(tr("编辑分类"), action.ButtonProps{
-						Variant: action.Filled,
-						Size:    theme.Small,
-					})
-					edit.Style(s.NoShrink(true)).OnClick(func() {
-						pop.openS.Set(false)
-						pop.queryS.Set("")
-						a.openCategoryManageModal(cfg)
-					})
+		submitSelection := func() bool {
+			rows := rowsMemo.Peek()
+			if curKey := highlightKey.Peek(); curKey != "" {
+				if idx := slices.IndexFunc(rows, func(r groupPopoverRow) bool { return r.rowKey == curKey }); idx >= 0 {
+					selectRow(rows[idx].value)
+					return true
 				}
+			}
+			if (spec.submitAnyFirst && len(rows) > 0) || (!spec.submitAnyFirst && len(rows) == 1) {
+				selectRow(rows[0].value)
+				return true
+			}
+			return false
+		}
+		arrowNavKey := func(ev ui.KeyEvent) bool {
+			if ev.Mods != 0 {
+				return false
+			}
+			switch ev.Key {
+			case ui.KeyDown:
+				stepHighlight(1)
+				return true
+			case ui.KeyUp:
+				stepHighlight(-1)
+				return true
+			default:
+				return false
+			}
+		}
+		mountSearchBar := func() {
+			search := field.SearchBar(pop.queryS, field.SearchBarProps{
+				Placeholder: spec.searchLabel,
+				Variant:     field.InputFilled,
+				Size:        theme.Small,
 			})
-			layout.Divider(layout.DividerProps{})
-			listEl = ui.List(rowsMemo, func(item homeGroupPopoverRow) string { return item.rowKey }, func(item homeGroupPopoverRow, row ui.ListRow) {
-				row.Element().OnClick(func() { selectFilter(item.value) })
+			search.Key(spec.searchKey).Label(spec.searchLabel).AutoFocus()
+			search.OnKey(arrowNavKey)
+			search.OnSubmit(func() { submitSelection() })
+		}
+		if spec.panelKey != "" {
+			panel.Key(spec.panelKey).TabStop(false)
+			if spec.panelAutoFocus {
+				panel.AutoFocus()
+			}
+			if spec.showSearch != nil {
+				ui.Watch(spec.showSearch, func(cur, prev bool) {
+					if prev && !cur && panel.Valid() {
+						panel.Focus()
+					}
+				})
+			}
+			panel.OnKey(func(ev ui.KeyEvent) bool {
+				if arrowNavKey(ev) {
+					return true
+				}
+				if ev.Mods == 0 && ev.Key == ui.KeyEnter {
+					if ev.Repeat {
+						return true
+					}
+					return submitSelection()
+				}
+				return false
+			})
+		}
+		panel.Children(func() {
+			if spec.showSearch == nil {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(mountSearchBar)
+					if spec.renderExtraHead != nil {
+						spec.renderExtraHead()
+					}
+				})
+				layout.Divider(layout.DividerProps{})
+			} else {
+				ui.Show(spec.showSearch, func() {
+					mountSearchBar()
+					layout.Divider(layout.DividerProps{})
+				})
+			}
+			listEl = ui.List(rowsMemo, func(item groupPopoverRow) string { return item.rowKey }, func(item groupPopoverRow, row ui.ListRow) {
+				row.Element().OnClick(func() { selectRow(item.value) })
 				cell := ui.Row().Style(
 					s.Width(s.Fill), s.Height(32), s.Padding(0, 10),
 					s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
@@ -11025,17 +10797,92 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 					)
 				})
 			}).RowHeight(32).
-				RowLabel(func(item homeGroupPopoverRow) string { return tr("分类：") + item.rowLabel })
+				RowLabel(func(item groupPopoverRow) string { return spec.rowLabelPrefix + item.rowLabel })
 			listEl.Element.KeepFocus()
-			listEl.Key("home-group-list").Label(tr("频道分类筛选")).
+			listEl.Key(spec.listKey).Label(spec.triggerLabel).
 				Style(s.Width(s.Fill), s.MaxHeight(300), s.Gap(2)).
 				Hidden(func() bool { return len(rowsMemo.Get()) == 0 })
 			ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text(tr("无匹配分类")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
+					ui.Text(spec.emptyText).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
 				})
 			})
 		})
+	})
+}
+
+func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *model.Config, tr func(string) string) {
+	pop := homeGroupPopover()
+	// The catch-all entry carries the model's Chinese sentinel, not a group
+	// name: display it in the app language on the trigger, the rows and their
+	// accessibility labels, and match the search against what is shown so
+	// typing "all" finds it in English (BUG-106).
+	allLabel := tr(model.FilterAllChannels)
+	readHomeStats := func() (toolbarFilterStats, string) {
+		sel := w.catalog.selectedFilter.Get()
+		_ = w.catalog.activeConfigRev.Get()
+		_ = w.catalog.homeMediaMode.Get()
+		_ = w.catalog.homeMediaBusy.Get()
+		_ = w.catalog.configs.Get()
+		return a.effectiveHomeToolbarFilterStats(cfg), sel
+	}
+	var renderExtra func()
+	if !a.isVODOrSeriesMode(cfg) {
+		renderExtra = func() {
+			edit := action.Button(tr("编辑分类"), action.ButtonProps{
+				Variant: action.Filled,
+				Size:    theme.Small,
+			})
+			edit.Style(s.NoShrink(true)).OnClick(func() {
+				pop.openS.Set(false)
+				pop.queryS.Set("")
+				a.openCategoryManageModal(cfg)
+			})
+		}
+	}
+	a.renderGroupFilterPopover(w, groupFilterPopoverSpec{
+		pop:            pop,
+		triggerKey:     "home-group-menu",
+		triggerLabel:   tr("频道分类筛选"),
+		triggerTooltip: tr("切换频道分组或编辑分类"),
+		curLabel: func() string {
+			stats, sel := readHomeStats()
+			if label, ok := stats.groupLabels[sel]; ok {
+				return label
+			}
+			return allLabel
+		},
+		panelWidth:     276,
+		searchKey:      "home-group-search",
+		searchLabel:    tr("搜索分类"),
+		listKey:        "home-group-list",
+		rowLabelPrefix: tr("分类："),
+		emptyText:      tr("无匹配分类"),
+		submitAnyFirst: true,
+		buildRows: func(query string) []groupPopoverRow {
+			stats, sel := readHomeStats()
+			q := strings.ToLower(strings.TrimSpace(query))
+			out := make([]groupPopoverRow, 0, len(stats.opts))
+			for _, opt := range stats.opts {
+				label, rowKey, cnt := opt.label, "home-grp-val:"+opt.value, stats.groupCounts[opt.value]
+				if opt.value == "" {
+					label, rowKey, cnt = allLabel, "home-grp-all", stats.totalVisible
+				}
+				if q != "" && !strings.Contains(strings.ToLower(label), q) {
+					continue
+				}
+				out = append(out, groupPopoverRow{
+					value: opt.value, rowLabel: label, rowKey: rowKey, count: cnt, active: sel == opt.value,
+				})
+			}
+			return out
+		},
+		onSelect: func(value string) {
+			a.selectedFilter = value
+			a.homeSelectedID = ""
+			a.publishUI(changeCatalog | changeCatalogCards)
+		},
+		renderExtraHead: renderExtra,
 	})
 }
 
@@ -11162,71 +11009,38 @@ func filterFavoriteGroupRows(opts []favGroupOption, query, allLabel, ungroupedLa
 }
 
 func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr func(string) string) {
-	pop := favGroupPopover()
-	allLabel := tr("全部分组")
-	ungroupedLabel := tr("未分组")
-	// The trigger label follows the favorites projection, so adding, removing,
-	// or regrouping a favorite updates the button in place.
-	curLabel := func() string {
-		_ = w.catalog.favorites.Get()
-		switch f := w.catalog.favGroupFilter.Get(); f {
-		case "":
-			return allLabel
-		case favGroupUngroupedFilter:
-			return ungroupedLabel
-		default:
-			return f
-		}
-	}
-
-	btn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
-		Variant: action.Filled,
-		Size:    theme.Small,
-	})
-	btn.Key("fav-group-menu").Style(s.PaddingX(9), s.Gap(5), s.MaxWidth(136), s.NoShrink(true), s.Cursor(s.CursorPointer))
-	btn.Label(tr("收藏分组筛选")).Tooltip(tr("切换收藏分组"))
-	btn.Children(func() {
-		ui.Icon(lucide.Filter()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.NoShrink(true)).Hidden(func() bool {
-			return !a.isNarrowContentBar(w)
-		})
-		ui.Text(curLabel).Style(s.FontWeight(500), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true), s.MinWidth(0), s.Shrink(1)).
-			Hidden(func() bool { return a.isNarrowContentBar(w) })
-		ui.Icon(lucide.ChevronDown()).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }), s.NoShrink(true)).Hidden(func() bool {
-			return a.isNarrowContentBar(w)
-		})
-	})
-	btn.OnClick(func() {
-		pop.openS.Set(!pop.openS.Peek())
-		if pop.openS.Peek() {
-			pop.queryS.Set("")
-		}
-	})
-
-	type favGroupListRow struct {
-		favGroupPopoverRow
-		countText string
-		active    bool
-	}
-
-	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
-		panel.Style(s.Width(256), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8),
-			theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Of(s.Radius(tk.BorderRadiusLG), s.Background(tk.BgElevated))
-			}))
-		theme.Elevate(panel, theme.BoxShadowSecondary)
-		selectGroup := func(value string) {
-			a.favGroupFilter = value
-			a.favSelectedID = ""
-			pop.openS.Set(false)
-			pop.queryS.Set("")
-			a.publishUI(changeCatalog | changeCatalogCards)
-		}
-		highlightKey := ui.NewSignal("")
-		ui.Watch(pop.queryS.Get, func(string, string) {
-			highlightKey.Set("")
-		})
-		rowsMemo := ui.NewMemoFunc(func() []favGroupListRow {
-			q := pop.queryS.Get()
+	allLabel, ungroupedLabel := tr("全部分组"), tr("未分组")
+	initOpts, _ := a.favoriteGroupOptions()
+	a.renderGroupFilterPopover(w, groupFilterPopoverSpec{
+		pop:            favGroupPopover(),
+		triggerKey:     "fav-group-menu",
+		triggerLabel:   tr("收藏分组筛选"),
+		triggerTooltip: tr("切换收藏分组"),
+		curLabel: func() string {
+			_ = w.catalog.favorites.Get()
+			switch f := w.catalog.favGroupFilter.Get(); f {
+			case "":
+				return allLabel
+			case favGroupUngroupedFilter:
+				return ungroupedLabel
+			default:
+				return f
+			}
+		},
+		panelWidth:     256,
+		panelKey:       "fav-group-panel",
+		panelAutoFocus: len(initOpts) <= 6,
+		showSearch: func() bool {
+			_ = w.catalog.favorites.Get()
+			opts, _ := a.favoriteGroupOptions()
+			return len(opts) > 6
+		},
+		searchKey:      "fav-group-search",
+		searchLabel:    tr("搜索分组"),
+		listKey:        "fav-group-list",
+		rowLabelPrefix: tr("分组："),
+		emptyText:      tr("无匹配分组"),
+		buildRows: func(query string) []groupPopoverRow {
 			curFilter := w.catalog.favGroupFilter.Get()
 			_ = w.catalog.favorites.Get()
 			opts, activeValid := a.favoriteGroupOptions()
@@ -11234,175 +11048,21 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 				a.favGroupFilter = ""
 				curFilter = ""
 			}
-			matches := filterFavoriteGroupRows(opts, q, allLabel, ungroupedLabel)
-			rows := make([]favGroupListRow, len(matches))
+			matches := filterFavoriteGroupRows(opts, query, allLabel, ungroupedLabel)
+			rows := make([]groupPopoverRow, len(matches))
 			for i, m := range matches {
-				rows[i] = favGroupListRow{
-					favGroupPopoverRow: m,
-					countText:          strconv.Itoa(m.opt.count),
-					active:             curFilter == m.opt.value,
+				rows[i] = groupPopoverRow{
+					value: m.opt.value, rowLabel: m.rowLabel, rowKey: m.rowKey,
+					count: strconv.Itoa(m.opt.count), active: curFilter == m.opt.value,
 				}
 			}
 			return rows
-		}, slices.Equal)
-		var listEl *ui.ListElement[favGroupListRow, string]
-		stepHighlight := func(delta int) {
-			rows := rowsMemo.Peek()
-			if len(rows) == 0 {
-				highlightKey.Set("")
-				return
-			}
-			curKey := highlightKey.Peek()
-			idx := slices.IndexFunc(rows, func(r favGroupListRow) bool { return r.rowKey == curKey })
-			var next int
-			if idx < 0 {
-				if delta > 0 {
-					next = 0
-				} else {
-					next = len(rows) - 1
-				}
-			} else {
-				next = (idx + delta + len(rows)) % len(rows)
-			}
-			highlightKey.Set(rows[next].rowKey)
-			if listEl != nil && listEl.Valid() {
-				listEl.ScrollTo(next, 0)
-			}
-		}
-		submitSelection := func() bool {
-			rows := rowsMemo.Peek()
-			if curKey := highlightKey.Peek(); curKey != "" {
-				if idx := slices.IndexFunc(rows, func(r favGroupListRow) bool { return r.rowKey == curKey }); idx >= 0 {
-					selectGroup(rows[idx].opt.value)
-					return true
-				}
-			}
-			if len(rows) == 1 {
-				selectGroup(rows[0].opt.value)
-				return true
-			}
-			return false
-		}
-		showSearch := func() bool {
-			_ = w.catalog.favorites.Get()
-			opts, _ := a.favoriteGroupOptions()
-			return len(opts) > 6
-		}
-		panel.Key("fav-group-panel").TabStop(false)
-		if initOpts, _ := a.favoriteGroupOptions(); len(initOpts) <= 6 {
-			panel.AutoFocus()
-		}
-		ui.Watch(showSearch, func(cur, prev bool) {
-			if prev && !cur && panel.Valid() {
-				panel.Focus()
-			}
-		})
-		panel.OnKey(func(ev ui.KeyEvent) bool {
-			if ev.Mods != 0 {
-				return false
-			}
-			switch ev.Key {
-			case ui.KeyDown:
-				stepHighlight(1)
-				return true
-			case ui.KeyUp:
-				stepHighlight(-1)
-				return true
-			case ui.KeyEnter:
-				if ev.Repeat {
-					return true
-				}
-				return submitSelection()
-			default:
-				return false
-			}
-		})
-		panel.Children(func() {
-			ui.Show(showSearch, func() {
-				label := tr("搜索分组")
-				search := field.SearchBar(pop.queryS, field.SearchBarProps{
-					Placeholder: label,
-					Variant:     field.InputFilled,
-					Size:        theme.Small,
-				})
-				search.Key("fav-group-search").Label(label).AutoFocus()
-				search.OnKey(func(ev ui.KeyEvent) bool {
-					if ev.Mods != 0 {
-						return false
-					}
-					switch ev.Key {
-					case ui.KeyDown:
-						stepHighlight(1)
-						return true
-					case ui.KeyUp:
-						stepHighlight(-1)
-						return true
-					default:
-						return false
-					}
-				})
-				search.OnSubmit(func() {
-					submitSelection()
-				})
-				layout.Divider(layout.DividerProps{})
-			})
-			listEl = ui.List(rowsMemo, func(item favGroupListRow) string { return item.rowKey }, func(item favGroupListRow, row ui.ListRow) {
-				row.Element().OnClick(func() { selectGroup(item.opt.value) })
-				cell := ui.Row().Style(
-					s.Width(s.Fill), s.Height(32), s.Padding(0, 10),
-					s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						highlighted := highlightKey.Get() == item.rowKey
-						attrs := []s.Attr{s.Radius(tk.BorderRadius)}
-						switch {
-						case highlighted && item.active:
-							attrs = append(attrs, s.Background(tk.Fill))
-						case highlighted:
-							attrs = append(attrs, s.Background(tk.FillTertiary))
-						case item.active:
-							attrs = append(attrs, s.Background(tk.FillSecondary))
-						default:
-							attrs = append(attrs,
-								s.Hover(s.Background(tk.FillQuaternary)),
-								s.Pressed(s.Background(tk.Fill)),
-							)
-						}
-						return s.Of(attrs...)
-					}),
-				)
-				cell.Children(func() {
-					ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-						if item.active {
-							ui.Icon(lucide.Check()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Primary }))
-						}
-					})
-					weight := s.Weight(400)
-					if item.active {
-						weight = 500
-					}
-					ui.Text(item.rowLabel).Style(
-						s.FontSize(13), s.FontWeight(weight),
-						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Text }),
-						s.Grow(1), s.MinWidth(0), s.SingleLine(true),
-					)
-					ui.Text(item.countText).Style(
-						s.FontSize(11), s.Font("monospace"),
-						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }),
-						s.NoShrink(true), s.SingleLine(true),
-					)
-				})
-			}).RowHeight(32).
-				RowLabel(func(item favGroupListRow) string { return tr("分组：") + item.rowLabel })
-			listEl.Element.KeepFocus()
-			listEl.Key("fav-group-list").Label(tr("收藏分组筛选")).
-				Style(s.Width(s.Fill), s.MaxHeight(300), s.Gap(2)).
-				Hidden(func() bool { return len(rowsMemo.Get()) == 0 })
-			ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text(tr("无匹配分组")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
-				})
-			})
-		})
+		},
+		onSelect: func(value string) {
+			a.favGroupFilter = value
+			a.favSelectedID = ""
+			a.publishUI(changeCatalog | changeCatalogCards)
+		},
 	})
 }
 
@@ -11433,24 +11093,10 @@ func (a *app) renderFavoritesToolbar(w *windowSignals, shell *mainShell, tr func
 					}
 				}
 			})
-		styleBtn := lobeStyledActionIcon(lucide.LayoutGrid(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			BlockSize: 28,
-			GlyphSize: 15,
-			Title:     tr("列表样式"),
-		}, nil)
-		styleBtn.Key("fav-style-menu").Label(tr("列表样式"))
-		styleBtn.Menu(func(m *ui.Menu) {
+		a.renderToolbarMenuButton(lucide.LayoutGrid(), "fav-style-menu", tr("列表样式"), nil, func(m *ui.Menu) {
 			a.appendListStyleMenuItems(m, tr)
 		})
-		moreBtn := lobeStyledActionIcon(lucide.Ellipsis(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			BlockSize: 28,
-			GlyphSize: 15,
-			Title:     tr("更多操作"),
-		}, nil)
-		moreBtn.Key("fav-more-menu").Label(tr("更多操作"))
-		moreBtn.Menu(func(m *ui.Menu) {
+		a.renderToolbarMenuButton(lucide.Ellipsis(), "fav-more-menu", tr("更多操作"), nil, func(m *ui.Menu) {
 			a.renderPreviewRefreshMenuItems(w, shell, tr, m)
 		})
 	}).Label(tr("收藏操作")).Style(s.Shrink(1))
@@ -12089,92 +11735,71 @@ func (a *app) handleDesktopLaunchArgsForIntentWithOS(goos string, args []string,
 	// over the player and suppress the all-rejected Main fallback.
 	videoOpened := false
 
+	runRegularProbe := func(probeCtx context.Context, paths []string, onReady func([]string)) {
+		work := func() {
+			var accepted []string
+			for _, path := range paths {
+				if probeCtx.Err() != nil {
+					return
+				}
+				if info, err := statFn(path); err == nil && info.Mode().IsRegular() {
+					accepted = append(accepted, path)
+				}
+			}
+			if probeCtx.Err() != nil {
+				return
+			}
+			a.dispatch(func() { onReady(accepted) })
+		}
+		if a.hasDispatcher() {
+			runFileMetadata(probeCtx, work)
+		} else {
+			work() // Headless callers have no UI event loop.
+		}
+	}
+
 	// Probe playlist files independently of playbackIntentGen and launchFileCancel
 	// so importing a playlist never cancels an in-flight video probe and survives
 	// if a video request in the same batch is superseded.
 	if len(playlistPaths) > 0 {
 		playlistCtx := a.baseContext()
-		playlistWork := func() {
-			var accepted []string
-			for _, path := range playlistPaths {
-				if playlistCtx.Err() != nil {
-					return
-				}
-				if info, err := statFn(path); err == nil && info.Mode().IsRegular() {
-					accepted = append(accepted, path)
-				}
-			}
-			if playlistCtx.Err() != nil {
+		runRegularProbe(playlistCtx, playlistPaths, func(accepted []string) {
+			if playlistCtx.Err() != nil || a.isShuttingDown() {
 				return
 			}
-			a.dispatch(func() {
-				if playlistCtx.Err() != nil || a.isShuttingDown() {
-					return
-				}
-				superseded := hasMedia && a.playbackIntentGen.Load() != intentGen
-				if !superseded {
-					finishFileProbe(len(accepted))
-				}
-				playlistMainWindow := openMainWindow
-				if videoOpened || playLinkStarted || superseded {
-					playlistMainWindow = nil
-				}
-				for _, path := range accepted {
-					a.openDesktopFile(path, playlistMainWindow)
-				}
-			})
-		}
-		if a.hasDispatcher() {
-			runFileMetadata(playlistCtx, playlistWork)
-		} else {
-			playlistWork() // Headless callers have no UI event loop.
-		}
+			superseded := hasMedia && a.playbackIntentGen.Load() != intentGen
+			if !superseded {
+				finishFileProbe(len(accepted))
+			}
+			playlistMainWindow := openMainWindow
+			if videoOpened || playLinkStarted || superseded {
+				playlistMainWindow = nil
+			}
+			for _, path := range accepted {
+				a.openDesktopFile(path, playlistMainWindow)
+			}
+		})
 	}
 
 	if len(videoPaths) > 0 {
 		if hasMedia {
-			// A play deep link in this batch bumped the intent while the loop above
-			// called handleDeepLink. This runs synchronously on the UI thread, so only
-			// this batch's own link can have moved it: adopt the current generation so
-			// the batch's video probe is not dropped as superseded by its own URL.
 			intentGen = a.playbackIntentGen.Load()
 		}
 		ctx, cancel := context.WithCancel(a.baseContext())
 		a.setLaunchFileCancel(intentGen, cancel)
-		videoWork := func() {
-			var accepted []string
-			for _, path := range videoPaths {
-				if ctx.Err() != nil {
-					return
-				}
-				if info, err := statFn(path); err == nil && info.Mode().IsRegular() {
-					accepted = append(accepted, path)
-				}
-			}
-			if ctx.Err() != nil {
+		runRegularProbe(ctx, videoPaths, func(accepted []string) {
+			if ctx.Err() != nil || a.isShuttingDown() || a.playbackIntentGen.Load() != intentGen {
+				a.clearLaunchFileCancel(intentGen, cancel)
 				return
 			}
-			a.dispatch(func() {
-				// A newer launch or user playback action cancels this generation,
-				// even if the worker had already queued its result.
-				if ctx.Err() != nil || a.isShuttingDown() || a.playbackIntentGen.Load() != intentGen {
-					a.clearLaunchFileCancel(intentGen, cancel)
-					return
-				}
-				a.clearLaunchFileCancel(intentGen, cancel)
-				finishFileProbe(len(accepted))
-				if len(accepted) == 0 {
-					return
-				}
-				videoOpened = true
-				a.routeDesktopLaunchFilesForIntent(accepted, openMainWindow, intentGen)
-			})
-		}
-		if a.hasDispatcher() {
-			runFileMetadata(ctx, videoWork)
-		} else {
-			videoWork() // Headless callers have no UI event loop.
-		}
+			a.clearLaunchFileCancel(intentGen, cancel)
+			finishFileProbe(len(accepted))
+			if len(accepted) == 0 {
+				return
+			}
+			videoOpened = true
+			a.routeDesktopLaunchFilesForIntent(accepted, openMainWindow, intentGen)
+		})
 	}
 	return targets
 }

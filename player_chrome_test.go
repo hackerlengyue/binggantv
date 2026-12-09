@@ -2556,3 +2556,205 @@ func BenchmarkCurrentPlayerRoutes(b *testing.B) {
 		_ = a.currentPlayerRoutes()
 	}
 }
+
+func BenchmarkResolveFavoriteLocalConfigIDs_500Favs_20k(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	const totalChannels = 20_000
+	const favCount = 500
+	cfg := &model.Config{
+		ID:       "local-bench-20k",
+		Title:    "Local 20k",
+		Type:     model.ConfigTypeLocal,
+		Channels: make([]model.Channel, totalChannels),
+	}
+	for i := range totalChannels {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Local Channel %05d", i),
+			model.KeyURL:        fmt.Sprintf("/media/local/channel_%05d.ts", i),
+			model.KeyGroupTitle: fmt.Sprintf("Group %02d", i%20),
+		}
+		ch.EnsureEntryID(fmt.Sprintf("local-entry-%05d", i))
+		ch.EnsureKey()
+		cfg.Channels[i] = ch
+	}
+	a.configs = []*model.Config{cfg}
+	a.configsByID = nil
+
+	favs := make([]model.Channel, favCount)
+	for i := range favCount {
+		idx := (i * (totalChannels / favCount)) + 37
+		if idx >= totalChannels {
+			idx = totalChannels - 1
+		}
+		src := cfg.Channels[idx]
+		fav := src.Clone()
+		fav[model.KeySourceConfigID] = cfg.ID
+		if i%5 != 0 {
+			fav[model.KeySourceEntryID] = src.EntryID()
+		}
+		favs[i] = fav
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		out := a.resolveFavoriteLocalConfigIDs(favs)
+		if out[0] != cfg.ID || out[favCount-1] != cfg.ID {
+			b.Fatalf("unexpected resolved IDs: first=%q last=%q", out[0], out[favCount-1])
+		}
+	}
+}
+
+func makeBenchEPGProgrammes(n int) []epg.Programme {
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.Local)
+	progs := make([]epg.Programme, n)
+	titles := []string{"Morning News Live", "Prime Sports Arena", "World Cinema Special", "Nature Documentary", "Evening Talk Show", "Late Night Music"}
+	descs := []string{"Daily headlines and live weather updates", "Championship highlights and expert analysis", "Award-winning feature presentation in HD", "Wildlife exploration across remote continents", "Interviews with guests and cultural commentary", "Live studio concert performance"}
+	for i := range n {
+		st := base.Add(time.Duration(i) * time.Minute)
+		progs[i] = epg.Programme{
+			ChannelID: "bench-ch-1",
+			Start:     st,
+			Stop:      st.Add(time.Minute),
+			Title:     fmt.Sprintf("%s #%05d", titles[i%len(titles)], i),
+			Desc:      descs[i%len(descs)],
+		}
+	}
+	return progs
+}
+
+func BenchmarkCachedEPGDays_10k(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	res := &epg.LookupResult{Programs: makeBenchEPGProgrammes(10_000)}
+	a.player.epgResult = res
+	tr := i18n.Translator("简体中文")
+	ex := a.playerExtra()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ex.epgCacheResult = nil
+		days, _, _ := a.cachedEPGDays("2026-12-04", i18n.LangZhHans, tr)
+		if len(days) == 0 {
+			b.Fatal("expected non-empty EPG days")
+		}
+	}
+}
+
+func BenchmarkFilterEPGProgrammeIndices_10k(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	progs := makeBenchEPGProgrammes(10_000)
+	a.player.epgResult = &epg.LookupResult{Programs: progs}
+	tr := i18n.Translator("简体中文")
+	a.cachedEPGDays("2026-12-04", i18n.LangZhHans, tr)
+	ex := a.playerExtra()
+	queries := []string{"news", "sports", "cinema", "wildlife", "concert", "documentary", "headlines", "talk"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	qIdx := 0
+	for b.Loop() {
+		q := queries[qIdx%len(queries)]
+		qIdx++
+		got := ex.filteredEPGProgrammeIndices("", progs, nil, true, q)
+		if len(got) == 0 {
+			b.Fatalf("expected matches for %q", q)
+		}
+	}
+}
+
+func BenchmarkMergeEPGMembers_20k(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	makeMember := func(id string, base int) *model.Config {
+		chs := make([]model.Channel, 10_000)
+		for i := range chs {
+			ch := model.Channel{
+				model.KeyName:  fmt.Sprintf("Ch %05d", base+i),
+				model.KeyURL:   fmt.Sprintf("http://cdn.example.test/live/%05d.m3u8", base+i),
+				model.KeyTvgID: fmt.Sprintf("tvg-%05d", base+i),
+			}
+			ch.EnsureEntryID(fmt.Sprintf("%s-entry-%05d", id, i))
+			ch.EnsureKey()
+			chs[i] = ch
+		}
+		return &model.Config{ID: id, Title: id, Type: model.ConfigTypeRemote, Channels: chs}
+	}
+	m1 := makeMember("merge-src-1", 0)
+	m2 := makeMember("merge-src-2", 10_000)
+	mergeCfg := &model.Config{
+		ID:             "merge-cfg",
+		Title:          "Merged",
+		Type:           model.ConfigTypeMerge,
+		MergeSourceIDs: []string{m1.ID, m2.ID},
+	}
+	a.configs = []*model.Config{m1, m2, mergeCfg}
+	a.configsByID = nil
+	target := m2.Channels[9_950].Clone()
+	delete(target, model.KeyMergeSourceID)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		delete(target, model.KeyMergeSourceID)
+		members, _ := a.mergeEPGMembers(mergeCfg, target)
+		if len(members) != 2 || members[0].ID != m2.ID {
+			b.Fatalf("unexpected owner order: %v", members)
+		}
+	}
+}
+
+func BenchmarkFindLegacyXtreamOwner_20k(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	makeXtream := func(id, host string, base int) *model.Config {
+		chs := make([]model.Channel, 10_000)
+		for i := range chs {
+			ch := model.Channel{
+				model.KeyName:     fmt.Sprintf("Xt %05d", base+i),
+				model.KeyURL:      fmt.Sprintf("http://%s:8080/live/alice/secret/%d.ts", host, base+i),
+				model.KeyStreamID: fmt.Sprintf("%d", base+i),
+			}
+			ch.EnsureEntryID(fmt.Sprintf("%s-entry-%05d", id, i))
+			ch.EnsureKey()
+			chs[i] = ch
+		}
+		return &model.Config{
+			ID:        id,
+			Title:     id,
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: "http://" + host + ":8080",
+			Username:  "alice",
+			Password:  "secret",
+			Channels:  chs,
+		}
+	}
+	x1 := makeXtream("xt-1", "panel1.example.test", 0)
+	x2 := makeXtream("xt-2", "panel2.example.test", 10_000)
+	mergeCfg := &model.Config{
+		ID:             "merge-xt",
+		Title:          "Merged Xtream",
+		Type:           model.ConfigTypeMerge,
+		MergeSourceIDs: []string{x1.ID, x2.ID},
+	}
+	a.configs = []*model.Config{x1, x2, mergeCfg}
+	a.configsByID = nil
+	target := x2.Channels[9_950].Clone()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		owner := a.findLegacyXtreamOwner(mergeCfg, target)
+		if owner == nil || owner.ID != x2.ID {
+			b.Fatalf("unexpected xtream owner: %v", owner)
+		}
+	}
+}

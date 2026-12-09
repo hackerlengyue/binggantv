@@ -270,6 +270,34 @@ func validateWindowsDACL(sd *windows.SECURITY_DESCRIPTOR, opts windowsDACLCheckO
 	return nil
 }
 
+func verifyWindowsDirHandleSecurity(h windows.Handle, nonDirErrMsg string) (*windows.SECURITY_DESCRIPTOR, *windows.SID, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return nil, nil, err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return nil, nil, errors.New(nonDirErrMsg)
+	}
+	if err := verifyWindowsVolumeSupportsPersistentACLs(h); err != nil {
+		return nil, nil, err
+	}
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.IsValid() {
+		runtime.KeepAlive(sd)
+		return nil, nil, errors.New(nonDirErrMsg + ": owner SID unavailable")
+	}
+	return sd, owner, nil
+}
+
 func verifyTrustedTempBaseDir(baseRoot *os.Root, isAncestor bool) error {
 	if baseRoot == nil {
 		return errors.New("nil temp base root")
@@ -297,35 +325,14 @@ func verifyTrustedTempBaseDir(baseRoot *os.Root, isAncestor bool) error {
 		return err
 	}
 	defer baseFile.Close()
-	h := windows.Handle(baseFile.Fd())
 	defer runtime.KeepAlive(baseFile)
 
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return err
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
-		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return errors.New("temp base or ancestor is not a real directory")
-	}
-	if err := verifyWindowsVolumeSupportsPersistentACLs(h); err != nil {
-		return err
-	}
-
-	sd, err := windows.GetSecurityInfo(
-		h,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
+	sd, owner, err := verifyWindowsDirHandleSecurity(windows.Handle(baseFile.Fd()), "temp base or ancestor is not a real directory")
 	if err != nil {
 		return err
 	}
 	defer runtime.KeepAlive(sd)
 
-	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !owner.IsValid() {
-		return errors.New("temp base or ancestor owner SID unavailable")
-	}
 	ownerOK := owner.Equals(userSID) ||
 		owner.Equals(systemSID) ||
 		owner.Equals(adminsSID) ||
@@ -554,33 +561,15 @@ func verifyPrivateNamespaceDir(dirFile *os.File, info os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	h := windows.Handle(dirFile.Fd())
 	defer runtime.KeepAlive(dirFile)
 
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return err
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
-		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return errors.New("HLS namespace is not a real directory")
-	}
-	if err := verifyWindowsVolumeSupportsPersistentACLs(h); err != nil {
-		return err
-	}
-
-	sd, err := windows.GetSecurityInfo(
-		h,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
+	sd, owner, err := verifyWindowsDirHandleSecurity(windows.Handle(dirFile.Fd()), "HLS namespace is not a real directory")
 	if err != nil {
 		return err
 	}
 	defer runtime.KeepAlive(sd)
 
-	owner, _, err := sd.Owner()
-	if err != nil || !isWindowsOwnerSIDAccepted(owner, userSID) {
+	if !isWindowsOwnerSIDAccepted(owner, userSID) {
 		return errors.New("HLS namespace directory is not strictly owned by current user")
 	}
 	return validateWindowsDACL(sd, windowsDACLCheckOptions{
@@ -664,6 +653,43 @@ type pinnedSessionDir struct {
 	restarted        bool
 }
 
+func newPinnedSessionDirFromHandle(nsRoot *os.Root, name string, h windows.Handle, userSID *windows.SID, expectedInfo os.FileInfo) (*pinnedSessionDir, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, errInvalidSessionDirType
+	}
+	if !isWindowsHandleOwnedByCurrentUser(h, userSID) {
+		_ = windows.CloseHandle(h)
+		return nil, errInvalidSessionDirOwner
+	}
+	dirID, legacyDirID, hasPersistentGen := windowsDirIDFromHandle(h, &fi)
+	f := os.NewFile(uintptr(h), filepath.Join(nsRoot.Name(), name))
+	openInfo, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, statErr
+	}
+	if !openInfo.IsDir() || (expectedInfo != nil && !os.SameFile(expectedInfo, openInfo)) {
+		_ = f.Close()
+		return nil, errInvalidSessionDirType
+	}
+	return &pinnedSessionDir{
+		file:             f,
+		info:             openInfo,
+		dirID:            dirID,
+		legacyDirID:      legacyDirID,
+		hasPersistentGen: hasPersistentGen,
+		userSID:          userSID,
+		restarted:        true,
+	}, nil
+}
+
 // createPinnedStageDir atomically creates stageName with an owner-only
 // protected DACL and returns that EXACT created handle as a *pinnedSessionDir
 // without ever closing and reopening by pathname.
@@ -690,40 +716,7 @@ func createPinnedStageDir(_ context.Context, nsRoot *os.Root, stageName string) 
 	if err != nil {
 		return nil, err
 	}
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
-		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		_ = windows.CloseHandle(h)
-		return nil, errInvalidSessionDirType
-	}
-	if !isWindowsHandleOwnedByCurrentUser(h, userSID) {
-		_ = windows.CloseHandle(h)
-		return nil, errInvalidSessionDirOwner
-	}
-	dirID, legacyDirID, hasPersistentGen := windowsDirIDFromHandle(h, &fi)
-	f := os.NewFile(uintptr(h), filepath.Join(nsRoot.Name(), stageName))
-	openInfo, statErr := f.Stat()
-	if statErr != nil {
-		_ = f.Close()
-		return nil, statErr
-	}
-	if !openInfo.IsDir() {
-		_ = f.Close()
-		return nil, errInvalidSessionDirType
-	}
-	return &pinnedSessionDir{
-		file:             f,
-		info:             openInfo,
-		dirID:            dirID,
-		legacyDirID:      legacyDirID,
-		hasPersistentGen: hasPersistentGen,
-		userSID:          userSID,
-		restarted:        true,
-	}, nil
+	return newPinnedSessionDirFromHandle(nsRoot, stageName, h, userSID, nil)
 }
 
 func openPinnedSessionDir(nsRoot *os.Root, name string) (*pinnedSessionDir, error) {
@@ -752,40 +745,7 @@ func openPinnedSessionDir(nsRoot *os.Root, name string) (*pinnedSessionDir, erro
 	if err != nil {
 		return nil, err
 	}
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
-		fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		_ = windows.CloseHandle(h)
-		return nil, errInvalidSessionDirType
-	}
-	if !isWindowsHandleOwnedByCurrentUser(h, userSID) {
-		_ = windows.CloseHandle(h)
-		return nil, errInvalidSessionDirOwner
-	}
-	dirID, legacyDirID, hasPersistentGen := windowsDirIDFromHandle(h, &fi)
-	f := os.NewFile(uintptr(h), filepath.Join(nsRoot.Name(), name))
-	openInfo, statErr := f.Stat()
-	if statErr != nil {
-		_ = f.Close()
-		return nil, statErr
-	}
-	if !openInfo.IsDir() || !os.SameFile(lstatInfo, openInfo) {
-		_ = f.Close()
-		return nil, errInvalidSessionDirType
-	}
-	return &pinnedSessionDir{
-		file:             f,
-		info:             openInfo,
-		dirID:            dirID,
-		legacyDirID:      legacyDirID,
-		hasPersistentGen: hasPersistentGen,
-		userSID:          userSID,
-		restarted:        true,
-	}, nil
+	return newPinnedSessionDirFromHandle(nsRoot, name, h, userSID, lstatInfo)
 }
 
 func (d *pinnedSessionDir) Info() os.FileInfo {
@@ -990,6 +950,27 @@ func (d *pinnedSessionDir) VerifyChildRegularOwned(child string) (bool, bool) {
 	return isWindowsHandleOwnedByCurrentUser(fh, d.userSID), false
 }
 
+func openOwnedRegularFileForMutation(openFn func() (windows.Handle, error), userSID *windows.SID) (windows.Handle, error) {
+	fh, err := openFn()
+	if err != nil {
+		return 0, err
+	}
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(fh, &fi); err != nil {
+		_ = windows.CloseHandle(fh)
+		return 0, err
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		_ = windows.CloseHandle(fh)
+		return 0, errInvalidSessionDirType
+	}
+	if !isWindowsHandleOwnedByCurrentUser(fh, userSID) {
+		_ = windows.CloseHandle(fh)
+		return 0, errInvalidSessionDirOwner
+	}
+	return fh, nil
+}
+
 func (d *pinnedSessionDir) RemoveChildFile(_ context.Context, _ *os.Root, child string) error {
 	if d == nil || d.file == nil || !isSafeSinglePathComponent(child) {
 		return os.ErrInvalid
@@ -997,30 +978,22 @@ func (d *pinnedSessionDir) RemoveChildFile(_ context.Context, _ *os.Root, child 
 	if !isExpectedFlatHLSArtifact(child) {
 		return errInvalidSessionDirType
 	}
-	fh, err := ntCreateAtHandle(
-		windows.Handle(d.file.Fd()),
-		child,
-		windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_OPEN,
-		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT,
-		nil,
-	)
-	runtime.KeepAlive(d.file)
+	fh, err := openOwnedRegularFileForMutation(func() (windows.Handle, error) {
+		h, err := ntCreateAtHandle(
+			windows.Handle(d.file.Fd()),
+			child,
+			windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_OPEN,
+			windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT,
+			nil,
+		)
+		runtime.KeepAlive(d.file)
+		return h, err
+	}, d.userSID)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(fh)
-
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(fh, &fi); err != nil {
-		return err
-	}
-	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-		return errInvalidSessionDirType
-	}
-	if !isWindowsHandleOwnedByCurrentUser(fh, d.userSID) {
-		return errInvalidSessionDirOwner
-	}
 	return setHandleDeleteDisposition(fh)
 }
 
@@ -1134,29 +1107,20 @@ func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSess
 	if err != nil {
 		return err
 	}
-	srcH, err := ntCreateAtRoot(
-		srcRoot,
-		srcName,
-		windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_OPEN,
-		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
-		nil,
-	)
+	srcH, err := openOwnedRegularFileForMutation(func() (windows.Handle, error) {
+		return ntCreateAtRoot(
+			srcRoot,
+			srcName,
+			windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_OPEN,
+			windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			nil,
+		)
+	}, userSID)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(srcH)
-
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(srcH, &fi); err != nil {
-		return err
-	}
-	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-		return errInvalidSessionDirType
-	}
-	if !isWindowsHandleOwnedByCurrentUser(srcH, userSID) {
-		return errInvalidSessionDirOwner
-	}
 
 	err = ntRenameHandleNoReplace(srcH, windows.Handle(dstDir.file.Fd()), dstName)
 	runtime.KeepAlive(dstDir.file)

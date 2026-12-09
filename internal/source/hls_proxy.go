@@ -2443,15 +2443,6 @@ func resolveHLSHTTPReference(baseURL *url.URL, raw string) (*url.URL, bool) {
 	return u, u.Scheme == "" || u.Scheme == "https" || u.Scheme == "http"
 }
 
-// ResolveHLSURIAttributes makes the HTTP(S) URI attributes in a playlist tag absolute.
-func ResolveHLSURIAttributes(line string, baseURL *url.URL) string {
-	out, err := ResolveHLSURIAttributesBounded(line, baseURL, MaxExpandedHLSPlaylistBytes)
-	if err != nil {
-		return line
-	}
-	return out
-}
-
 // ResolveHLSURIAttributesBounded resolves HTTP(S) URI attributes while enforcing per-URI
 // and line byte budgets so long base URL paths cannot expand into unbounded strings.
 func ResolveHLSURIAttributesBounded(line string, baseURL *url.URL, maxLineBytes int) (string, error) {
@@ -2485,14 +2476,6 @@ func ResolveHLSURIAttributesBounded(line string, baseURL *url.URL, maxLineBytes 
 		return "", ErrHLSPlaylistTooLarge
 	}
 	return out, nil
-}
-
-// RewriteProxyHLSPlaylist resolves playlist references and passes each upstream URL and
-// its local filename extension to the proxy that will serve it.
-func RewriteProxyHLSPlaylist(text string, baseURL *url.URL, proxyURI func(absURL, ext string) string) string {
-	return RewriteProxyHLSPlaylistWithVariables(text, baseURL, HLSVariables{}, func(absURL, ext string, _ HLSVariables) string {
-		return proxyURI(absURL, ext)
-	})
 }
 
 // RewriteProxyHLSPlaylistWithVariables propagates a snapshot of the master variables

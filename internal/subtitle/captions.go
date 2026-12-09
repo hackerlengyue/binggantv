@@ -36,6 +36,7 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 
+	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
 )
@@ -1809,38 +1810,6 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-func isWindowsDrivePrefix(s string) bool {
-	return len(s) == 2 && isASCIIAlpha(s[0]) && s[1] == ':'
-}
-
-func isWindowsDrivePath(p string) bool {
-	if len(p) < 3 || !isASCIIAlpha(p[0]) || p[1] != ':' {
-		return false
-	}
-	if p[2] != '\\' && p[2] != '/' {
-		return false
-	}
-	// Reject hypothetical single-letter URL schemes such as "a://host".
-	return !strings.HasPrefix(p[1:], "://")
-}
-
-func stripWindowsExtendedPrefix(p string) string {
-	if len(p) >= 8 && (strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`)) &&
-		strings.EqualFold(p[4:7], "UNC") && (p[7] == '\\' || p[7] == '/') {
-		if p[0] == '/' {
-			return "//" + p[8:]
-		}
-		return `\\` + p[8:]
-	}
-	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`) {
-		rest := p[4:]
-		if isWindowsDrivePath(rest) {
-			return rest
-		}
-	}
-	return p
-}
-
 func isLocalMediaInput(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1850,130 +1819,8 @@ func isLocalMediaInput(raw string) bool {
 	return !hasScheme || scheme == "file"
 }
 
-func parseWindowsExtendedFileURL(rest, goos string) (string, bool) {
-	s := rest
-	if len(s) > len("localhost") && strings.EqualFold(s[:len("localhost")], "localhost") &&
-		(s[len("localhost")] == '/' || s[len("localhost")] == '\\') {
-		s = s[len("localhost"):]
-	}
-	var after string
-	switch {
-	case strings.HasPrefix(s, `/\\?\`):
-		after = s[len(`/\\?\`):]
-	case strings.HasPrefix(s, `\\?\`):
-		after = s[len(`\\?\`):]
-	case strings.HasPrefix(s, `/?/`):
-		after = s[len(`/?/`):]
-	case strings.HasPrefix(s, `?/`):
-		after = s[len(`?/`):]
-	case len(s) >= 5 && strings.EqualFold(s[:5], `/%3F/`):
-		after = s[5:]
-	case len(s) >= 4 && strings.EqualFold(s[:4], `%3F/`):
-		after = s[4:]
-	default:
-		return "", false
-	}
-	if len(after) > 4 && strings.EqualFold(after[:3], "UNC") && (after[3] == '/' || after[3] == '\\') {
-		tail := after[4:]
-		if decoded, err := url.PathUnescape(tail); err == nil {
-			tail = decoded
-		}
-		if tail == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + strings.ReplaceAll(tail, "/", `\`), true
-		}
-		return "//" + strings.ReplaceAll(tail, `\`, "/"), true
-	}
-	if isWindowsDrivePath(after) {
-		decoded := after
-		if d, err := url.PathUnescape(after); err == nil {
-			decoded = d
-		}
-		if goos == "windows" {
-			return strings.ReplaceAll(decoded, "/", `\`), true
-		}
-		return strings.ReplaceAll(decoded, `\`, "/"), true
-	}
-	return "", false
-}
-
-func fileURLToLocalPathForOS(rawURL, goos string) (string, bool) {
-	// Trim only leading whitespace and trailing line breaks so trailing spaces in filenames survive.
-	trimmed := strings.TrimRight(strings.TrimLeft(rawURL, " \t\r\n"), "\r\n")
-	if len(trimmed) < len("file://") || !strings.EqualFold(trimmed[:len("file://")], "file://") {
-		return "", false
-	}
-	rest := trimmed[len("file://"):]
-
-	if extPath, ok := parseWindowsExtendedFileURL(rest, goos); ok {
-		return extPath, true
-	}
-
-	parseTarget := trimmed
-	if isWindowsDrivePath(rest) && strings.Contains(rest, `\`) {
-		parseTarget = "file://" + strings.ReplaceAll(rest, `\`, "/")
-	}
-
-	u, err := url.Parse(parseTarget)
-	if err != nil || !strings.EqualFold(u.Scheme, "file") {
-		return "", false
-	}
-
-	p := u.Path
-	if isWindowsDrivePrefix(u.Host) {
-		if p == "" {
-			return "", false
-		}
-		drivePath := u.Host + p
-		if goos == "windows" {
-			return strings.ReplaceAll(drivePath, "/", `\`), true
-		}
-		return drivePath, true
-	}
-	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-		if p == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + u.Host + strings.ReplaceAll(p, "/", `\`), true
-		}
-		return "//" + u.Host + p, true
-	}
-	if p == "" {
-		return "", false
-	}
-	if len(p) > 1 && p[0] == '/' && (strings.HasPrefix(p[1:], `\\?\`) || strings.HasPrefix(p[1:], `//?/`)) {
-		stripped := stripWindowsExtendedPrefix(p[1:])
-		if goos == "windows" {
-			return strings.ReplaceAll(stripped, "/", `\`), true
-		}
-		return strings.ReplaceAll(stripped, `\`, "/"), true
-	}
-	if len(p) >= 4 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
-		if goos == "windows" {
-			return strings.ReplaceAll(p[1:], "/", `\`), true
-		}
-	}
-	if goos == "windows" {
-		return strings.ReplaceAll(p, "/", `\`), true
-	}
-	return p, true
-}
-
-func normalizeMediaInputForOS(raw, goos string) string {
-	if strings.TrimSpace(raw) == "" {
-		return raw
-	}
-	if localPath, ok := fileURLToLocalPathForOS(raw, goos); ok {
-		return localPath
-	}
-	return stripWindowsExtendedPrefix(raw)
-}
-
 func normalizeMediaInput(raw string) string {
-	return normalizeMediaInputForOS(raw, runtime.GOOS)
+	return model.NormalizeMediaInputForOS(raw, runtime.GOOS)
 }
 
 func isHTTPMediaInput(raw string) bool {
@@ -2146,7 +1993,7 @@ func validatedFFmpegMediaInput(raw string) (string, error) {
 		}
 		input := u.Path
 		if runtime.GOOS == "windows" {
-			if isWindowsDrivePath(input[1:]) {
+			if model.IsWindowsDrivePath(input[1:]) {
 				input = input[1:]
 			}
 			input = strings.ReplaceAll(input, "/", `\`)
@@ -2210,7 +2057,7 @@ type embeddedCueSpan struct {
 // bound.
 func ExtractEmbeddedSubtitles(ctx context.Context, ffmpegPath, mediaURL string, trackIdx int) ([]Cue, error) {
 	if ctx == nil {
-		// StreamEmbeddedSubtitles defaults a nil context; do the same before
+		// StreamEmbeddedSubtitlesWithOptions defaults a nil context; do the same before
 		// deriving the cancellable child context.
 		ctx = context.Background()
 	}
@@ -2261,19 +2108,6 @@ func ExtractEmbeddedSubtitles(ctx context.Context, ffmpegPath, mediaURL string, 
 		cues[i] = Cue{Start: sp.start, End: sp.end, Text: flat[sp.off : sp.off+sp.n]}
 	}
 	return sortCues(cues), err
-}
-
-// StreamEmbeddedSubtitles extracts text cues incrementally via FFmpeg so both VOD and ongoing live
-// streams publish cues immediately without waiting for EOF, honoring HTTP headers and proxies.
-func StreamEmbeddedSubtitles(
-	ctx context.Context,
-	ffmpegPath, mediaURL, userAgent string,
-	headers map[string]string,
-	proxyURL string,
-	trackIdx int,
-	onCue func(Cue),
-) error {
-	return StreamEmbeddedSubtitlesWithOptions(ctx, ffmpegPath, mediaURL, userAgent, headers, proxyURL, false, trackIdx, onCue)
 }
 
 // StreamEmbeddedSubtitlesWithOptions extracts embedded text subtitles with explicit system-proxy policy.

@@ -5,16 +5,12 @@
 //  Created by kintan on 2018/3/11.
 //
 
+import AppKit
 import CoreGraphics
 import CoreMedia
 import Foundation
 import Libavformat
 import Libavutil
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-#endif
 class SubtitleDecode: DecodeProtocol {
     /// Sanity ceiling for `AVCodecContext.subtitle_header`. A real ASS/SSA
     /// header block is a few hundred bytes; 4 MiB is far past anything a

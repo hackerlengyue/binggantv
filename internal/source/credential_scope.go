@@ -1005,7 +1005,7 @@ func classifyXMLManifestPrefix(prefix []byte) xmlManifestPrefixState {
 			if !isXMLManifestSpace(rest[len(doctype)]) {
 				return xmlManifestPrefixNo
 			}
-			next, closed := skipXMLDoctypePrefix(rest[len(doctype):])
+			next, closed := netx.SkipXMLDoctype(rest[len(doctype):])
 			if !closed {
 				return xmlManifestPrefixIncomplete
 			}
@@ -1049,55 +1049,6 @@ func isXMLManifestSpace(c byte) bool {
 func isXMLManifestNameByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
 		c == '_' || c == '.' || c == '-' || c == ':' || c >= 0x80
-}
-
-// skipXMLDoctypePrefix consumes a DOCTYPE declaration up to and including its
-// closing '>' outside quoted values and an optional internal subset. b starts
-// immediately after "<!DOCTYPE". It reports false while the declaration is
-// still open, so the caller can keep reading.
-func skipXMLDoctypePrefix(b []byte) ([]byte, bool) {
-	var quote byte
-	bracketDepth := 0
-	for i := 0; i < len(b); i++ {
-		c := b[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if bracketDepth > 0 && bytes.HasPrefix(b[i:], []byte("<!--")) {
-			end := bytes.Index(b[i+4:], []byte("-->"))
-			if end < 0 {
-				return nil, false
-			}
-			i += 4 + end + 2
-			continue
-		}
-		if bracketDepth > 0 && bytes.HasPrefix(b[i:], []byte("<?")) {
-			end := bytes.Index(b[i+2:], []byte("?>"))
-			if end < 0 {
-				return nil, false
-			}
-			i += 2 + end + 1
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '[':
-			bracketDepth++
-		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
-			}
-		case '>':
-			if bracketDepth == 0 {
-				return b[i+1:], true
-			}
-		}
-	}
-	return nil, false
 }
 
 func sdpPrefixIncomplete(prefix []byte) bool {
@@ -1935,23 +1886,6 @@ func (opts SameOriginProxyOptions) ValidateHeaders() error {
 		}
 	}
 	return nil
-}
-
-// StartSameOriginHTTPProxy starts an ephemeral loopback HTTP proxy for subprocesses (FFmpeg / FFprobe)
-// so HTTP(S) requests and redirects never leak Authorization, Proxy-Authorization, Cookie, or Referer
-// across origins, preserve same-origin session cookies, and strictly allow only app-selected upstream URLs.
-func StartSameOriginHTTPProxy(
-	ctx context.Context,
-	rawURL, userAgent, referer string,
-	headers map[string]string,
-	proxyURL string,
-) (localURL string, stop func(), err error) {
-	return StartSameOriginHTTPProxyWithOptions(ctx, rawURL, SameOriginProxyOptions{
-		UserAgent: userAgent,
-		Referer:   referer,
-		Headers:   headers,
-		ProxyURL:  proxyURL,
-	})
 }
 
 // StartSameOriginHTTPProxyWithOptions starts an ephemeral loopback HTTP proxy with explicit proxy policy.

@@ -1,7 +1,6 @@
 package player
 
 import (
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -40,36 +39,101 @@ type storedCookie struct {
 	expiry   time.Time // zero means session cookie
 }
 
+type cookieOriginBucket struct {
+	origin     string
+	cookies    []storedCookie
+	maxExpiry  time.Time // latest cookie expiry when !hasSession
+	hasSession bool
+	prev       *cookieOriginBucket
+	next       *cookieOriginBucket
+}
+
+func (b *cookieOriginBucket) updateExpiryMeta() {
+	b.hasSession = false
+	b.maxExpiry = time.Time{}
+	for _, sc := range b.cookies {
+		if sc.expiry.IsZero() {
+			b.hasSession = true
+			b.maxExpiry = time.Time{}
+			return
+		}
+		if b.maxExpiry.IsZero() || sc.expiry.After(b.maxExpiry) {
+			b.maxExpiry = sc.expiry
+		}
+	}
+}
+
 // originScopedCookieJar stores HTTP session cookies strictly keyed by canonical
 // scheme://host:port origin and enforces RFC 6265 path matching, Secure flag, and expiry.
 type originScopedCookieJar struct {
 	mu      sync.RWMutex
-	origins map[string][]storedCookie
-	// touched records, per origin, the jar-wide sequence number of its last
-	// write; the least recently written origin is evicted once maxOrigins is
-	// exceeded. It is kept in its own map so the origins field keeps its type.
-	touched map[string]uint64
-	seq     uint64
+	origins map[string]*cookieOriginBucket
+	// Intrusive doubly-linked LRU ordered by last write (lruHead = MRU, lruTail = LRU).
+	lruHead *cookieOriginBucket
+	lruTail *cookieOriginBucket
+	// Lower bound on the earliest time at which any origin bucket can become
+	// completely empty via expiry (zero when all buckets hold session cookies).
+	nextBucketExpiry time.Time
 }
 
 var cookieDomainIDNA = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.VerifyDNSLength(true))
 
 func newOriginScopedCookieJar() *originScopedCookieJar {
 	return &originScopedCookieJar{
-		origins: make(map[string][]storedCookie),
-		touched: make(map[string]uint64),
+		origins: make(map[string]*cookieOriginBucket),
 	}
+}
+
+func (j *originScopedCookieJar) lruPushFrontLocked(b *cookieOriginBucket) {
+	b.prev = nil
+	b.next = j.lruHead
+	if j.lruHead != nil {
+		j.lruHead.prev = b
+	} else {
+		j.lruTail = b
+	}
+	j.lruHead = b
+}
+
+func (j *originScopedCookieJar) lruRemoveLocked(b *cookieOriginBucket) {
+	if b.prev != nil {
+		b.prev.next = b.next
+	} else if j.lruHead == b {
+		j.lruHead = b.next
+	}
+	if b.next != nil {
+		b.next.prev = b.prev
+	} else if j.lruTail == b {
+		j.lruTail = b.prev
+	}
+	b.prev = nil
+	b.next = nil
+}
+
+func (j *originScopedCookieJar) lruMoveToFrontLocked(b *cookieOriginBucket) {
+	if j.lruHead == b {
+		return
+	}
+	j.lruRemoveLocked(b)
+	j.lruPushFrontLocked(b)
 }
 
 func (j *originScopedCookieJar) clone() *originScopedCookieJar {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	clone := newOriginScopedCookieJar()
-	for origin, cookies := range j.origins {
-		clone.origins[origin] = slices.Clone(cookies)
+	clone.nextBucketExpiry = j.nextBucketExpiry
+	// Walk from tail to head pushing to front so the cloned LRU matches exact order.
+	for b := j.lruTail; b != nil; b = b.prev {
+		cb := &cookieOriginBucket{
+			origin:     b.origin,
+			cookies:    slices.Clone(b.cookies),
+			maxExpiry:  b.maxExpiry,
+			hasSession: b.hasSession,
+		}
+		clone.origins[cb.origin] = cb
+		clone.lruPushFrontLocked(cb)
 	}
-	maps.Copy(clone.touched, j.touched)
-	clone.seq = j.seq
 	return clone
 }
 
@@ -175,8 +239,7 @@ func sanitizeCookieText(s string) string {
 // liveCookiesLocked returns the origin's cookies with expired ones purged, so a
 // cookie that is never re-sent cannot occupy memory forever. Vacated backing
 // array slots are zeroed so retained strings can be collected immediately.
-func (j *originScopedCookieJar) liveCookiesLocked(orig string, now time.Time) []storedCookie {
-	cur := j.origins[orig]
+func liveCookies(cur []storedCookie, now time.Time) []storedCookie {
 	kept := cur[:0]
 	for _, sc := range cur {
 		if !sc.expiry.IsZero() && !sc.expiry.After(now) {
@@ -209,36 +272,37 @@ func (j *originScopedCookieJar) evictOneCookieLocked(cur []storedCookie) []store
 	return cur[:len(cur)-1]
 }
 
-// trimOriginsLocked purges expired cookies across all origins first so stale
-// buckets never displace live sessions, then evicts least recently written
-// origins while the jar still holds more origins than cookieJarMaxOrigins.
+// trimOriginsLocked purges expired cookies across origins only when at least
+// one bucket's expiry lower bound has elapsed, then evicts least recently
+// written origins in O(1) from the LRU tail while over cookieJarMaxOrigins.
 // Callers hold the write lock.
 func (j *originScopedCookieJar) trimOriginsLocked(now time.Time) {
 	if len(j.origins) <= cookieJarMaxOrigins {
 		return
 	}
-	for orig := range j.origins {
-		kept := j.liveCookiesLocked(orig, now)
-		if len(kept) == 0 {
-			delete(j.origins, orig)
-			delete(j.touched, orig)
-		} else {
-			j.origins[orig] = kept
-		}
-	}
-	for len(j.origins) > cookieJarMaxOrigins && len(j.touched) > 0 {
-		oldest := ""
-		var oldestSeq uint64
-		for orig, seq := range j.touched {
-			if oldest == "" || seq < oldestSeq {
-				oldest, oldestSeq = orig, seq
+	if !j.nextBucketExpiry.IsZero() && !now.Before(j.nextBucketExpiry) {
+		var nextMin time.Time
+		for b := j.lruTail; b != nil; {
+			prev := b.prev
+			kept := liveCookies(b.cookies, now)
+			if len(kept) == 0 {
+				j.lruRemoveLocked(b)
+				delete(j.origins, b.origin)
+			} else {
+				b.cookies = kept
+				b.updateExpiryMeta()
+				if !b.hasSession && !b.maxExpiry.IsZero() && (nextMin.IsZero() || b.maxExpiry.Before(nextMin)) {
+					nextMin = b.maxExpiry
+				}
 			}
+			b = prev
 		}
-		if oldest == "" {
-			return
-		}
-		delete(j.origins, oldest)
-		delete(j.touched, oldest)
+		j.nextBucketExpiry = nextMin
+	}
+	for len(j.origins) > cookieJarMaxOrigins && j.lruTail != nil {
+		oldest := j.lruTail
+		j.lruRemoveLocked(oldest)
+		delete(j.origins, oldest.origin)
 	}
 }
 
@@ -259,13 +323,13 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.origins == nil {
-		j.origins = make(map[string][]storedCookie)
+		j.origins = make(map[string]*cookieOriginBucket)
 	}
-	if j.touched == nil {
-		j.touched = make(map[string]uint64)
+	bucket := j.origins[orig]
+	var cur []storedCookie
+	if bucket != nil {
+		cur = liveCookies(bucket.cookies, now)
 	}
-	j.seq++
-	cur := j.liveCookiesLocked(orig, now)
 	for _, ck := range cookies {
 		if ck == nil {
 			continue
@@ -352,12 +416,25 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	}
 	if len(cur) == 0 {
 		// Do not leak an empty bucket per origin that ever sent a cookie.
-		delete(j.origins, orig)
-		delete(j.touched, orig)
+		if bucket != nil {
+			j.lruRemoveLocked(bucket)
+			delete(j.origins, orig)
+		}
 	} else {
-		origKey := strings.Clone(orig)
-		j.origins[origKey] = cur
-		j.touched[origKey] = j.seq
+		if bucket == nil {
+			origKey := strings.Clone(orig)
+			bucket = &cookieOriginBucket{origin: origKey, cookies: cur}
+			j.origins[origKey] = bucket
+			j.lruPushFrontLocked(bucket)
+		} else {
+			bucket.cookies = cur
+			j.lruMoveToFrontLocked(bucket)
+		}
+		bucket.updateExpiryMeta()
+		if !bucket.hasSession && !bucket.maxExpiry.IsZero() &&
+			(j.nextBucketExpiry.IsZero() || bucket.maxExpiry.Before(j.nextBucketExpiry)) {
+			j.nextBucketExpiry = bucket.maxExpiry
+		}
 	}
 	j.trimOriginsLocked(now)
 }
@@ -378,7 +455,10 @@ func (j *originScopedCookieJar) Cookies(u *url.URL) []*http.Cookie {
 	}
 
 	j.mu.RLock()
-	cur := j.origins[orig]
+	var cur []storedCookie
+	if bucket := j.origins[orig]; bucket != nil {
+		cur = bucket.cookies
+	}
 	var matched []storedCookie
 	for _, sc := range cur {
 		if !sc.expiry.IsZero() && !sc.expiry.After(now) {

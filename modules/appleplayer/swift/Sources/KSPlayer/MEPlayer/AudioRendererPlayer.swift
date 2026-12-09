@@ -81,12 +81,7 @@ public class AudioRendererPlayer: AudioOutput {
 //        }
     }
 
-    public func prepare(audioFormat: AVAudioFormat) {
-        #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
-        KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
-        #endif
-    }
+    public func prepare(audioFormat _: AVAudioFormat) {}
 
     public func play() {
         serializationQueue.sync {
@@ -197,11 +192,6 @@ public class AudioRendererPlayer: AudioOutput {
                     synchronizer.setRate(desiredRate, time: frame.presentationTime)
                     source?.setAudio(time: frame.presentationTime, position: -1)
                 }
-                #if !os(macOS)
-                if AVAudioSession.sharedInstance().preferredInputNumberOfChannels != channelCount {
-                    try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(channelCount))
-                }
-                #endif
             }
         }
     }

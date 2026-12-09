@@ -812,34 +812,89 @@ func lobeSettingsGroup(title func() string, body func()) {
 	})
 }
 
+type lobeSettingsRowSpec struct {
+	key        string
+	divider    bool
+	button     bool
+	compact    bool // sidebar nav row metrics (pad 6/10, gap 10, labelGap 1, desc 10.5 single-line)
+	label      func() string
+	desc       func() string
+	titleStyle func() s.Attr
+	disabled   func() bool
+	onClick    func()
+	style      s.Attr
+	leading    func()
+	labelWrap  func(buildText func())
+	trailing   func()
+}
+
+// lobeSettingsRowShell builds the shared layout, divider, key, typography and
+// trailing slot used by Settings rows, switch rows, link rows and sidebar nav rows.
+func lobeSettingsRowShell(spec lobeSettingsRowSpec) ui.Element {
+	if spec.divider {
+		layout.Divider(layout.DividerProps{})
+	}
+	label := lobeDynStr(spec.label)
+	padV, padH, gap, labelGap, descSize := float32(11), float32(14), float32(12), float32(2), float32(11.5)
+	if spec.compact {
+		padV, padH, gap, labelGap, descSize = 6, 10, 10, 1, 10.5
+	}
+	el := ui.Row()
+	if spec.button {
+		el = ui.ButtonBase()
+	}
+	if spec.key != "" {
+		el.Key(spec.key)
+	}
+	el.Style(s.Width(s.Fill), s.Padding(padV, padH), s.Align(s.Center), s.Gap(gap), spec.style)
+	if spec.button {
+		el.Style(s.Justify(s.Start), s.Cursor(s.CursorPointer)).Label(label)
+		if spec.onClick != nil {
+			el.OnClick(spec.onClick)
+		}
+	}
+	if spec.disabled != nil {
+		el.Disabled(spec.disabled).DimDisabled(false)
+	}
+	el.Children(func() {
+		if spec.leading != nil {
+			spec.leading()
+		}
+		buildText := func() {
+			if spec.titleStyle != nil {
+				ui.Text(label).Style(spec.titleStyle())
+			} else {
+				ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.SingleLine(true), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
+			}
+			if spec.desc != nil {
+				ui.Show(func() bool { return spec.desc() != "" }, func() {
+					descEl := ui.Text(spec.desc).Style(s.FontSize(descSize), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					if spec.compact {
+						descEl.Style(s.SingleLine(true))
+					}
+				})
+			}
+		}
+		if spec.labelWrap != nil {
+			spec.labelWrap(buildText)
+		} else {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(labelGap)).Children(buildText)
+		}
+		if spec.trailing != nil {
+			spec.trailing()
+		}
+	})
+	return el
+}
+
 // lobeSettingsRow renders a compact horizontal Settings row (label + optional short description on left,
 // trailing control on right) separated cleanly by hairline dividers inside lobeSettingsGroup.
 func lobeSettingsRow(label, desc func() string, showDivider bool, trailing func()) {
-	if showDivider {
-		layout.Divider(layout.DividerProps{})
+	var trail func()
+	if trailing != nil {
+		trail = func() { ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(trailing) }
 	}
-	label = lobeDynStr(label)
-	ui.Row().Style(s.Width(s.Fill), s.Padding(11, 14), s.Align(s.Center), s.Gap(12)).Children(func() {
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Text(label).Style(
-				s.FontSize(13.5),
-				s.FontWeight(s.Medium),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-			)
-			if desc != nil {
-				ui.Show(func() bool { return desc() != "" }, func() {
-					ui.Text(desc).Style(
-						s.FontSize(11.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-					)
-				})
-			}
-		})
-		if trailing != nil {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(trailing)
-		}
-	})
+	lobeSettingsRowShell(lobeSettingsRowSpec{divider: showDivider, label: label, desc: desc, trailing: trail})
 }
 
 // lobeSettingsSwitchRow renders a Settings row whose label and trailing Switch both toggle val cleanly.
@@ -857,148 +912,82 @@ func lobeSettingsSwitchRowDisabled(key string, label, desc func() string, val *u
 // onChange hears only user edits: clicking the label row reports the value it set, and the
 // Switch reports its own user change, never a programmatic signal update.
 func lobeSettingsSwitchRowWithLabel(key string, label, desc, switchLabel func() string, val *ui.Signal[bool], showDivider bool, disabled func() bool, onChange func(bool)) {
-	if showDivider {
-		layout.Divider(layout.DividerProps{})
-	}
 	if val == nil {
+		if showDivider {
+			layout.Divider(layout.DividerProps{})
+		}
 		return
 	}
 	label = lobeDynStr(label)
-	row := ui.Row().Key(key+"-row").Style(
-		s.Width(s.Fill),
-		s.Padding(11, 14),
-		s.Align(s.Center),
-		s.Gap(12),
-		theme.Style(func(tk *theme.Tokens) s.Attr {
+	applyDisabled := func(el ui.Element) {
+		if disabled != nil {
+			el.Disabled(disabled).DimDisabled(false).Style(s.When(disabled, s.Cursor(s.CursorDefault)))
+		}
+	}
+	lobeSettingsRowShell(lobeSettingsRowSpec{
+		key: key + "-row", divider: showDivider, label: label, desc: desc, disabled: disabled,
+		style: theme.Style(func(tk *theme.Tokens) s.Attr {
 			if disabled != nil && disabled() {
 				return s.Of(s.Opacity(0.65), s.Cursor(s.CursorDefault))
 			}
 			return s.Of(s.Hover(s.Background(tk.FillTertiary)))
 		}),
-	)
-	if disabled != nil {
-		row.Disabled(disabled).DimDisabled(false)
-	}
-	row.Children(func() {
-		lblBtn := ui.ButtonBase().Key(key+"-row-lbl").Style(
-			s.Direction(s.Vertical),
-			s.Grow(1),
-			s.MinWidth(0),
-			s.Align(s.Start),
-			s.Gap(2),
-			s.Cursor(s.CursorPointer),
-		).TabStop(false).Label(label)
-		if disabled != nil {
-			lblBtn.Disabled(disabled).DimDisabled(false)
-			lblBtn.Style(s.When(disabled, s.Cursor(s.CursorDefault)))
-		}
-		lblBtn.OnClick(func() {
-			if disabled != nil && disabled() {
-				return
-			}
-			next := !val.Peek()
-			val.Set(next)
-			if onChange != nil {
-				onChange(next)
-			}
-		})
-		lblBtn.Children(func() {
-			ui.Text(label).Style(
-				s.FontSize(13.5),
-				s.FontWeight(s.Medium),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-			)
-			if desc != nil {
-				ui.Show(func() bool { return desc() != "" }, func() {
-					ui.Text(desc).Style(
-						s.FontSize(11.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-					)
-				})
-			}
-		})
-		labelText := func() string {
-			if switchLabel != nil {
-				if name := switchLabel(); name != "" {
-					return name
+		labelWrap: func(buildText func()) {
+			lblBtn := ui.ButtonBase().Key(key+"-row-lbl").Style(
+				s.Direction(s.Vertical), s.Grow(1), s.MinWidth(0), s.Align(s.Start), s.Gap(2), s.Cursor(s.CursorPointer),
+			).TabStop(false).Label(label)
+			applyDisabled(lblBtn)
+			lblBtn.OnClick(func() {
+				if disabled != nil && disabled() {
+					return
 				}
+				next := !val.Peek()
+				val.Set(next)
+				if onChange != nil {
+					onChange(next)
+				}
+			})
+			lblBtn.Children(buildText)
+		},
+		trailing: func() {
+			labelText := func() string {
+				if switchLabel != nil {
+					if name := switchLabel(); name != "" {
+						return name
+					}
+				}
+				return label()
 			}
-			return label()
-		}
-		sw := choice.Switch(val, choice.SwitchProps{LabelText: labelText})
-		sw.OnChange(func() {
-			if onChange != nil {
-				onChange(val.Peek())
-			}
-		})
-		if disabled != nil {
-			sw.Disabled(disabled).DimDisabled(false)
-			sw.Style(s.When(disabled, s.Cursor(s.CursorDefault)))
-		}
+			sw := choice.Switch(val, choice.SwitchProps{LabelText: labelText})
+			sw.OnChange(func() {
+				if onChange != nil {
+					onChange(val.Peek())
+				}
+			})
+			applyDisabled(sw)
+		},
 	})
 }
 
 // lobeSettingsLinkRow renders a clickable disclosure row inside a Settings group card.
 func lobeSettingsLinkRow(key string, label, desc, value func() string, showDivider bool, onClick func()) ui.Element {
-	if showDivider {
-		layout.Divider(layout.DividerProps{})
-	}
-	label = lobeDynStr(label)
-	btn := ui.ButtonBase().Key(key).Style(
-		s.Width(s.Fill),
-		s.Padding(11, 14),
-		s.Align(s.Center),
-		s.Justify(s.Start),
-		s.Gap(12),
-		s.Cursor(s.CursorPointer),
-		theme.Style(func(tk *theme.Tokens) s.Attr {
-			// Hover uses a subtler fill so the hovered row stays distinct from a
-			// selected one.
-			return s.Of(
-				s.Hover(s.Background(tk.FillTertiary)),
-				s.Pressed(s.Background(tk.FillSecondary)),
-			)
+	return lobeSettingsRowShell(lobeSettingsRowSpec{
+		key: key, divider: showDivider, button: true, label: label, desc: desc, onClick: onClick,
+		style: theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.Hover(s.Background(tk.FillTertiary)), s.Pressed(s.Background(tk.FillSecondary)))
 		}),
-	).Label(label)
-	if onClick != nil {
-		btn.OnClick(onClick)
-	}
-	btn.Children(func() {
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Text(label).Style(
-				s.FontSize(13.5),
-				s.FontWeight(s.Medium),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-			)
-			if desc != nil {
-				ui.Show(func() bool { return desc() != "" }, func() {
-					ui.Text(desc).Style(
-						s.FontSize(11.5),
+		trailing: func() {
+			if value != nil {
+				ui.Show(func() bool { return value() != "" }, func() {
+					ui.Text(value).Style(
+						s.FontSize(12.5), s.SingleLine(true), s.MaxWidth(160), s.MinWidth(0), s.Shrink(1),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 					)
 				})
 			}
-		})
-		if value != nil {
-			ui.Show(func() bool { return value() != "" }, func() {
-				ui.Text(value).Style(
-					s.FontSize(12.5),
-					s.SingleLine(true),
-					s.MaxWidth(160),
-					s.MinWidth(0),
-					s.Shrink(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
-			})
-		}
-		ui.Icon(lobeDisclosureChevron()).Style(
-			s.FontSize(14),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }),
-		)
+			ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(14), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }))
+		},
 	})
-	return btn
 }
 
 // Shared sidebar navigation label metrics. The main APTV sidebar, its inline
@@ -1022,80 +1011,33 @@ func sidebarNavWeight(selected bool) int {
 
 // lobeSettingsNavRow renders an APTV-style rich icon-badge row in the Settings window sidebar.
 func lobeSettingsNavRow(key string, icon *ui.SVG, badgeBg s.Color, title, subtitle func() string, active, danger func() bool, onClick func()) ui.Element {
-	title = lobeDynStr(title)
 	activeNow := func() bool { return active != nil && active() }
 	dangerNow := func() bool { return danger != nil && danger() }
-	btn := ui.ButtonBase().Key(key).Style(
-		s.Width(s.Fill),
-		s.Padding(6, 10),
-		s.Align(s.Center),
-		s.Justify(s.Start),
-		s.Gap(10),
-		s.Cursor(s.CursorPointer),
-		theme.Style(func(tk *theme.Tokens) s.Attr {
-			// The active row uses the native Lobe/macOS selection fill, not the brand
-			// color: every badge keeps its own hue, and the title stays legible in both
-			// appearances. Hover uses a subtler FillTertiary so the hovered item stays
-			// visually distinct from the selected category.
+	return lobeSettingsRowShell(lobeSettingsRowSpec{
+		key: key, button: true, compact: true, label: title, desc: subtitle, onClick: onClick,
+		style: theme.Style(func(tk *theme.Tokens) s.Attr {
+			bg, hover := s.Transparent, tk.FillTertiary
 			if activeNow() {
-				return s.Of(
-					s.Radius(tk.BorderRadius),
-					s.Background(tk.FillSecondary),
-					s.Hover(s.Background(tk.FillSecondary)),
-					s.Pressed(s.Background(tk.Fill)),
-				)
+				bg, hover = tk.FillSecondary, tk.FillSecondary
 			}
-			return s.Of(
-				s.Radius(tk.BorderRadius),
-				s.Background(s.Transparent),
-				s.Hover(s.Background(tk.FillTertiary)),
-				s.Pressed(s.Background(tk.Fill)),
-			)
+			return s.Of(s.Radius(tk.BorderRadius), s.Background(bg), s.Hover(s.Background(hover)), s.Pressed(s.Background(tk.Fill)))
 		}),
-	).Label(title)
-	if onClick != nil {
-		btn.OnClick(onClick)
-	}
-	btn.Children(func() {
-		ui.Box().Style(
-			s.Width(24),
-			s.Height(24),
-			s.Radius(6),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.NoShrink(true),
-			s.Background(badgeBg),
-		).Children(func() {
-			ui.Icon(icon).Style(s.FontSize(14), s.TextColor(s.Hex("#FFFFFF")))
-		})
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-			ui.Text(title).Style(
-				s.FontSize(sidebarNavFontSize),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr {
-					fg := tk.Text
-					if activeNow() {
-						fg = tk.TextHeading
-					}
-					if dangerNow() {
-						fg = tk.Error
-					}
-					return s.Of(
-						s.FontWeight(sidebarNavWeight(activeNow())),
-						s.TextColor(fg),
-					)
-				}),
-			)
-			if subtitle != nil {
-				ui.Show(func() bool { return subtitle() != "" }, func() {
-					ui.Text(subtitle).Style(
-						s.FontSize(10.5),
-						s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-					)
-				})
-			}
-		})
+		leading: func() {
+			ui.Box().Style(s.Width(24), s.Height(24), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true), s.Background(badgeBg)).Children(func() {
+				ui.Icon(icon).Style(s.FontSize(14), s.TextColor(s.Hex("#FFFFFF")))
+			})
+		},
+		titleStyle: func() s.Attr {
+			return s.Of(s.FontSize(sidebarNavFontSize), s.SingleLine(true), theme.Style(func(tk *theme.Tokens) s.Attr {
+				fg := tk.Text
+				if activeNow() {
+					fg = tk.TextHeading
+				}
+				if dangerNow() {
+					fg = tk.Error
+				}
+				return s.Of(s.FontWeight(sidebarNavWeight(activeNow())), s.TextColor(fg))
+			}))
+		},
 	})
-	return btn
 }

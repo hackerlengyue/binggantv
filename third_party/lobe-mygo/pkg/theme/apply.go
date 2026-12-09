@@ -26,6 +26,51 @@ func withAlpha(c s.Color, a uint8) s.Color {
 	return c
 }
 
+// sameUndimmedFields reports whether a and b agree on every exported *ui.Theme
+// field that MyGo's dimmed() leaves untouched.
+func sameUndimmedFields(a, b *ui.Theme) bool {
+	return a.Dark == b.Dark &&
+		a.DisableAutoDimming == b.DisableAutoDimming &&
+		a.Background == b.Background &&
+		a.Surface == b.Surface &&
+		a.SurfaceHover == b.SurfaceHover &&
+		a.SurfacePressed == b.SurfacePressed &&
+		a.Border == b.Border &&
+		a.Text == b.Text &&
+		a.TextMuted == b.TextMuted &&
+		a.AccentText == b.AccentText &&
+		a.InactiveAccent == b.InactiveAccent &&
+		a.Danger == b.Danger &&
+		a.Warning == b.Warning &&
+		a.Success == b.Success &&
+		a.Focus == b.Focus &&
+		a.FocusRingWidth == b.FocusRingWidth &&
+		a.FocusRingOffset == b.FocusRingOffset &&
+		a.Scrollbar == b.Scrollbar &&
+		a.ScrollbarWidth == b.ScrollbarWidth &&
+		a.ScrollbarStyle == b.ScrollbarStyle &&
+		a.BorderStrong == b.BorderStrong &&
+		a.Inverse == b.Inverse &&
+		a.InverseText == b.InverseText &&
+		a.Radius == b.Radius &&
+		a.FontSize == b.FontSize &&
+		a.Font == b.Font &&
+		a.Spacing == b.Spacing &&
+		a.TooltipDelay == b.TooltipDelay
+}
+
+// sameNativeTheme reports whether a and b have identical exported *ui.Theme fields.
+func sameNativeTheme(a, b *ui.Theme) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Accent == b.Accent &&
+		a.AccentHover == b.AccentHover &&
+		a.AccentPressed == b.AccentPressed &&
+		a.Selection == b.Selection &&
+		sameUndimmedFields(a, b)
+}
+
 // isDimmedCopyOf reports whether dimmed is the inactive-window shallow copy
 // MyGo's dimmed(orig) produces (same fields as *orig, with Accent, AccentHover,
 // AccentPressed and Selection faded to InactiveAccent).
@@ -38,34 +83,7 @@ func isDimmedCopyOf(dimmed, orig *ui.Theme) bool {
 	if dimmed.Accent != a || dimmed.AccentHover != a || dimmed.AccentPressed != a || dimmed.Selection != sel {
 		return false
 	}
-	return dimmed.Dark == orig.Dark &&
-		dimmed.DisableAutoDimming == orig.DisableAutoDimming &&
-		dimmed.Background == orig.Background &&
-		dimmed.Surface == orig.Surface &&
-		dimmed.SurfaceHover == orig.SurfaceHover &&
-		dimmed.SurfacePressed == orig.SurfacePressed &&
-		dimmed.Border == orig.Border &&
-		dimmed.Text == orig.Text &&
-		dimmed.TextMuted == orig.TextMuted &&
-		dimmed.AccentText == orig.AccentText &&
-		dimmed.InactiveAccent == orig.InactiveAccent &&
-		dimmed.Danger == orig.Danger &&
-		dimmed.Warning == orig.Warning &&
-		dimmed.Success == orig.Success &&
-		dimmed.Focus == orig.Focus &&
-		dimmed.FocusRingWidth == orig.FocusRingWidth &&
-		dimmed.FocusRingOffset == orig.FocusRingOffset &&
-		dimmed.Scrollbar == orig.Scrollbar &&
-		dimmed.ScrollbarWidth == orig.ScrollbarWidth &&
-		dimmed.ScrollbarStyle == orig.ScrollbarStyle &&
-		dimmed.BorderStrong == orig.BorderStrong &&
-		dimmed.Inverse == orig.Inverse &&
-		dimmed.InverseText == orig.InverseText &&
-		dimmed.Radius == orig.Radius &&
-		dimmed.FontSize == orig.FontSize &&
-		dimmed.Font == orig.Font &&
-		dimmed.Spacing == orig.Spacing &&
-		dimmed.TooltipDelay == orig.TooltipDelay
+	return sameUndimmedFields(dimmed, orig)
 }
 
 // NewConfig makes a Config from a light and a dark set of tokens. Their Dark
@@ -160,18 +178,47 @@ func tokensFor(th *ui.Theme) *Tokens {
 	return defaults.Tokens(th.Dark)
 }
 
-// dimmedTokens returns the tokens of the one registered theme th is the
-// dimmed copy of, nil when none or more than one match with different tokens.
+// dimmedTokens returns the tokens of the registered theme th is the dimmed copy
+// of, nil when none or genuinely ambiguous.
+//
+// Provenance rules prevent cross-window pollution: a token-only DeriveTheme
+// (identical native *ui.Theme fields, custom Lobe tokens) or an unmounted
+// derived theme in Window A never makes Window B's unique Config root theme
+// lookup ambiguous, while two distinct Configs (or a live Scope whose mutated
+// native accent became indistinguishable after dimming) still fall back cleanly
+// to Lobe UI defaults rather than guessing.
 func dimmedTokens(th *ui.Theme) *Tokens {
-	var unique *Tokens
-	ambiguous := false
+	var (
+		configUnique    *Tokens
+		configAmbiguous bool
+
+		liveScopedUnique    *Tokens
+		liveScopedAmbiguous bool
+
+		otherUnique    *Tokens
+		otherAmbiguous bool
+	)
+	record := func(unique **Tokens, ambiguous *bool, tk *Tokens) {
+		if *ambiguous {
+			return
+		}
+		if *unique == nil {
+			*unique = tk
+		} else if **unique != *tk {
+			*ambiguous = true
+		}
+	}
 	themes.Range(func(k, v any) bool {
 		orig := k.(weak.Pointer[ui.Theme]).Value()
 		if orig == nil || !isDimmedCopyOf(th, orig) {
 			return true
 		}
 		e := v.(themeEntry)
-		if sc := e.scope.Value(); sc != nil {
+		if e.origin == themeOriginScoped {
+			sc := e.scope.Value()
+			if sc == nil {
+				return true
+			}
 			if latest := sc.latest.Load(); latest != nil && e.tokens != latest.tokens {
 				// A version a newer one replaced: only the current one tells
 				// what the window draws the scope in.
@@ -182,18 +229,32 @@ func dimmedTokens(th *ui.Theme) *Tokens {
 		if tk == nil {
 			return true
 		}
-		if unique == nil {
-			unique = tk
-		} else if *unique != *tk {
-			ambiguous = true
-			return false
+		switch e.origin {
+		case themeOriginConfig:
+			record(&configUnique, &configAmbiguous, tk)
+		case themeOriginScoped:
+			if !e.nativeUnchanged {
+				record(&liveScopedUnique, &liveScopedAmbiguous, tk)
+			}
+			record(&otherUnique, &otherAmbiguous, tk)
+		default:
+			record(&otherUnique, &otherAmbiguous, tk)
 		}
 		return true
 	})
-	if unique == nil || ambiguous {
+	if configAmbiguous {
 		return nil
 	}
-	return copyTokens(unique)
+	if configUnique != nil {
+		if liveScopedAmbiguous || (liveScopedUnique != nil && *liveScopedUnique != *configUnique) {
+			return nil
+		}
+		return copyTokens(configUnique)
+	}
+	if otherUnique == nil || otherAmbiguous {
+		return nil
+	}
+	return copyTokens(otherUnique)
 }
 
 // TokensOf returns a copy of the tokens of c.Theme(). Matching MyGo's
@@ -265,44 +326,64 @@ func Style(rule StyleRule) s.Attr {
 func ambientThemeReader(c *ui.Context) ui.Reader[*ui.Theme] {
 	var (
 		mount         *ui.Theme
-		pinned        bool
 		windowFlipped bool
+		disposed      bool
 	)
+	pinned := ui.NewSignal(false)
 	first := true
-	ui.Watch(c.Theme, func(cur, _ *ui.Theme) {
+	ui.Watch(func() *ui.Theme {
+		if pinned.Get() {
+			return mount
+		}
+		return c.Theme()
+	}, func(cur, _ *ui.Theme) {
 		if first {
 			first = false
 			mount = cur
 			return
 		}
-		windowFlipped = true
+		if !pinned.Peek() {
+			windowFlipped = true
+		}
 	})
+	ui.OnCleanup(func() { disposed = true })
 	th := ui.NewMemo(func() *ui.Theme {
+		if pinned.Get() {
+			return mount
+		}
 		return c.Theme()
 	})
 	c.Post(func() {
-		if mount == nil || pinned || windowFlipped {
+		if disposed || mount == nil || pinned.Peek() || windowFlipped {
 			return
 		}
 		if ui.Untrack(func() *ui.Theme { return c.Theme() }) != mount {
-			pinned = true
+			pinned.Set(true)
 		}
 	})
 	return ambientReader{
-		memo: th,
-		resolve: func(cur *ui.Theme) *ui.Theme {
-			if pinned {
-				return mount
-			}
-			return cur
-		},
+		pinned: pinned,
+		mount:  mount,
+		memo:   th,
 	}
 }
 
 type ambientReader struct {
-	memo    *ui.Memo[*ui.Theme]
-	resolve func(*ui.Theme) *ui.Theme
+	pinned *ui.Signal[bool]
+	mount  *ui.Theme
+	memo   *ui.Memo[*ui.Theme]
 }
 
-func (r ambientReader) Get() *ui.Theme  { return r.resolve(r.memo.Get()) }
-func (r ambientReader) Peek() *ui.Theme { return r.resolve(r.memo.Peek()) }
+func (r ambientReader) Get() *ui.Theme {
+	if r.pinned.Get() {
+		return r.mount
+	}
+	return r.memo.Get()
+}
+
+func (r ambientReader) Peek() *ui.Theme {
+	if r.pinned.Peek() {
+		return r.mount
+	}
+	return r.memo.Peek()
+}

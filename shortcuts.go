@@ -1382,18 +1382,37 @@ func (a *app) rejectUnsupportedShortcutCapture() {
 	a.publishShortcutChange()
 }
 
+func (a *app) clearShortcutDraftState() bool {
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+	return wasRecording
+}
+
+func (a *app) persistShortcutOrRollback(reg *shortcutRegistry, snap shortcutRegistrySnapshot, wasRecording bool) bool {
+	if persistErr := a.persistShortcuts(); persistErr != nil {
+		reg.restore(snap)
+		a.shortcutError = a.shortcutPersistErrorKey(persistErr)
+		if wasRecording {
+			a.notifyShortcutsMenuBarChanged()
+		}
+		a.publishUI(changeShortcuts)
+		return false
+	}
+	a.notifyShortcutsMenuBarChanged()
+	a.publishShortcutChange()
+	return true
+}
+
 // clearShortcutSettingsUIState resets any active key-capture recorder, conflict
 // banner, or reserved-key error in the Settings → 快捷键 pane.
 func (a *app) clearShortcutSettingsUIState() {
 	if a == nil {
 		return
 	}
-	wasRecording := a.shortcutRecordingID != ""
-	a.shortcutRecordingID = ""
-	a.shortcutConflict = nil
-	a.shortcutConflictActionID = ""
-	a.shortcutError = ""
-	if wasRecording {
+	if a.clearShortcutDraftState() {
 		a.notifyShortcutsMenuBarChanged()
 	}
 	a.publishShortcutChange()
@@ -1405,28 +1424,12 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	if a == nil {
 		return false
 	}
-	wasRecording := a.shortcutRecordingID != ""
-	a.shortcutRecordingID = ""
-	a.shortcutConflict = nil
-	a.shortcutConflictActionID = ""
-	a.shortcutError = ""
-
+	wasRecording := a.clearShortcutDraftState()
 	reg := a.shortcutReg()
 	snap := reg.snapshot()
 	err := reg.SetBinding(actionID, binding)
 	if err == nil {
-		if persistErr := a.persistShortcuts(); persistErr != nil {
-			reg.restore(snap)
-			a.shortcutError = a.shortcutPersistErrorKey(persistErr)
-			if wasRecording {
-				a.notifyShortcutsMenuBarChanged()
-			}
-			a.publishUI(changeShortcuts)
-			return false
-		}
-		a.notifyShortcutsMenuBarChanged()
-		a.publishShortcutChange()
-		return true
+		return a.persistShortcutOrRollback(reg, snap, wasRecording)
 	}
 	if wasRecording {
 		a.notifyShortcutsMenuBarChanged()
@@ -1434,15 +1437,12 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	var reservedErr *ShortcutReservedError
 	if errors.As(err, &reservedErr) {
 		a.shortcutError = reservedErr.ReasonKey
-		a.publishShortcutChange()
-		return false
-	}
-	var conflictErr *ShortcutConflictError
-	if errors.As(err, &conflictErr) {
-		a.shortcutConflict = conflictErr
-		a.shortcutConflictActionID = actionID
-		a.publishShortcutChange()
-		return false
+	} else {
+		var conflictErr *ShortcutConflictError
+		if errors.As(err, &conflictErr) {
+			a.shortcutConflict = conflictErr
+			a.shortcutConflictActionID = actionID
+		}
 	}
 	a.publishShortcutChange()
 	return false
@@ -1454,30 +1454,14 @@ func (a *app) confirmReplaceShortcutConflict() bool {
 	if a == nil || a.shortcutConflict == nil || a.shortcutConflictActionID == "" {
 		return false
 	}
-	actionID := a.shortcutConflictActionID
-	binding := a.shortcutConflict.Binding
-	wasRecording := a.shortcutRecordingID != ""
+	actionID, binding := a.shortcutConflictActionID, a.shortcutConflict.Binding
 	reg := a.shortcutReg()
 	snap := reg.snapshot()
 	if err := reg.ReplaceBinding(actionID, binding); err != nil {
 		return false
 	}
-	a.shortcutRecordingID = ""
-	a.shortcutConflict = nil
-	a.shortcutConflictActionID = ""
-	a.shortcutError = ""
-	if persistErr := a.persistShortcuts(); persistErr != nil {
-		reg.restore(snap)
-		a.shortcutError = a.shortcutPersistErrorKey(persistErr)
-		if wasRecording {
-			a.notifyShortcutsMenuBarChanged()
-		}
-		a.publishUI(changeShortcuts)
-		return false
-	}
-	a.notifyShortcutsMenuBarChanged()
-	a.publishShortcutChange()
-	return true
+	wasRecording := a.clearShortcutDraftState()
+	return a.persistShortcutOrRollback(reg, snap, wasRecording)
 }
 
 // commitShortcutMutation runs fn on a's shortcutRegistry and persists the
@@ -1486,34 +1470,17 @@ func (a *app) commitShortcutMutation(alwaysPersist bool, fn func(*shortcutRegist
 	if a == nil {
 		return false
 	}
-	wasRecording := a.shortcutRecordingID != ""
-	a.shortcutRecordingID = ""
-	a.shortcutConflict = nil
-	a.shortcutConflictActionID = ""
-	a.shortcutError = ""
-
+	wasRecording := a.clearShortcutDraftState()
 	reg := a.shortcutReg()
 	snap := reg.snapshot()
-	changed := fn(reg)
-	if !changed && !alwaysPersist {
+	if !fn(reg) && !alwaysPersist {
 		if wasRecording {
 			a.notifyShortcutsMenuBarChanged()
 		}
 		a.publishShortcutChange()
 		return false
 	}
-	if persistErr := a.persistShortcuts(); persistErr != nil {
-		reg.restore(snap)
-		a.shortcutError = a.shortcutPersistErrorKey(persistErr)
-		if wasRecording {
-			a.notifyShortcutsMenuBarChanged()
-		}
-		a.publishUI(changeShortcuts)
-		return false
-	}
-	a.notifyShortcutsMenuBarChanged()
-	a.publishShortcutChange()
-	return true
+	return a.persistShortcutOrRollback(reg, snap, wasRecording)
 }
 
 // unbindShortcutAction explicitly unbinds actionID and persists the change.

@@ -42,6 +42,78 @@ private enum PacketDisposition {
     case drop
 }
 
+/// O(1) amortized FIFO deque using a head index. Releases popped elements
+/// immediately so class-backed packets do not retain native FFmpeg buffers, and
+/// compacts backing storage only when `head >= 64 && head * 2 >= storage.count`.
+struct HeadIndexDeque<Element> {
+    private var storage = ContiguousArray<Element?>()
+    private var head = 0
+
+    var count: Int { storage.count - head }
+    var isEmpty: Bool { head >= storage.count }
+
+    mutating func append(_ element: Element) {
+        storage.append(element)
+    }
+
+    @discardableResult
+    mutating func popFirst() -> Element? {
+        guard head < storage.count else { return nil }
+        let element = storage[head]
+        storage[head] = nil
+        head += 1
+        if head == storage.count {
+            storage.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 64, head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
+        return element
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = false) {
+        storage.removeAll(keepingCapacity: keepingCapacity)
+        head = 0
+    }
+
+    mutating func drainAll() -> [Element] {
+        guard head < storage.count else {
+            head = 0
+            return []
+        }
+        var result = [Element]()
+        result.reserveCapacity(count)
+        for index in head ..< storage.count {
+            if let element = storage[index] {
+                result.append(element)
+            }
+        }
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+        return result
+    }
+
+    func forEachElement(_ body: (Element) -> Void) {
+        guard head < storage.count else { return }
+        for index in head ..< storage.count {
+            if let element = storage[index] {
+                body(element)
+            }
+        }
+    }
+
+    func contains(where predicate: (Element) -> Bool) -> Bool {
+        guard head < storage.count else { return false }
+        for index in head ..< storage.count {
+            if let element = storage[index], predicate(element) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
     fileprivate var _seekTime = 0.0
     private var seekOnPresentationTimeline = false
@@ -212,6 +284,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     var packetCount: Int { 0 }
+    var packetMaxCount: Int { 0 }
     let description: String
     weak var delegate: CodecCapacityDelegate?
     let mediaType: AVFoundation.AVMediaType
@@ -222,7 +295,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     /// `AsyncPlayerItemTrack` does: decoding a next-cycle packet immediately
     /// would interleave (and, because the render queue is time-sorted, put
     /// ahead of) the current cycle's remaining frames. Guarded by `stateLock`.
-    private var loopPackets = [Packet]()
+    private var loopPackets = HeadIndexDeque<Packet>()
     /// Bumped by every seek flush, shutdown and new loop cycle. A handoff
     /// batch snapshots this and drops any of its packets that would otherwise
     /// be decoded (or published) into a timeline that has already moved on.
@@ -284,9 +357,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             }
             _seekTime = 0
             resetVideoSeekPreview()
-            let bufferedPackets = loopPackets
+            let bufferedPackets = loopPackets.drainAll()
             let batchGeneration = loopPacketsGeneration
-            loopPackets.removeAll()
             let shouldDecode = _state == .decoding || _state == .flush
             stateLock.unlock()
             // The current cycle is over: its remaining frames must not render
@@ -424,7 +496,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             // without bound while nothing renders.
             let limit = max(256, outputRenderQueue.maxCount)
             if loopPackets.count >= limit {
-                loopPackets.removeFirst()
+                loopPackets.popFirst()
             }
             loopPackets.append(packet)
             return .buffer
@@ -917,6 +989,10 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private var _packetQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
     var packetQueue: CircularBuffer<Packet> { stateLock.withLock { _packetQueue } }
     override var packetCount: Int { packetQueue.count }
+    override var packetMaxCount: Int {
+        let queue = packetQueue
+        return queue.maxCapacity > 0 ? queue.maxCapacity : queue.maxCount
+    }
     // A dedicated packet queue can absorb the next cycle while the current
     // cycle's frames render, so this track supports the seamless loop path.
     override var supportsSeamlessLoop: Bool { true }

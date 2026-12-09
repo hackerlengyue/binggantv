@@ -904,73 +904,13 @@ func decodeXMLBytes(src, dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// skipDelim consumes bytes until delim is matched and consumed, enforcing that
-// total bytes (including alreadyConsumed) do not exceed limit.
-func (s *xmltvScanner) skipDelim(delim []byte, alreadyConsumed, limit int, limitErr error) error {
-	consumed := alreadyConsumed
-	d0 := delim[0]
-	dlen := len(delim)
-	for {
-		if consumed > limit {
-			return limitErr
-		}
-		avail := s.buf[s.pos:s.end]
-		if len(avail) < dlen {
-			if err := s.ensure(dlen); err != nil {
-				if errors.Is(err, io.EOF) {
-					return errors.New("XML syntax error: unexpected EOF")
-				}
-				return err
-			}
-			avail = s.buf[s.pos:s.end]
-		}
-		idx := bytes.IndexByte(avail, d0)
-		if idx < 0 {
-			n := len(avail)
-			if consumed+n > limit {
-				return limitErr
-			}
-			s.advance(n)
-			consumed += n
-			continue
-		}
-		if idx+dlen > len(avail) {
-			if idx > 0 {
-				if consumed+idx > limit {
-					return limitErr
-				}
-				s.advance(idx)
-				consumed += idx
-			}
-			if err := s.ensure(dlen); err != nil {
-				if errors.Is(err, io.EOF) {
-					return errors.New("XML syntax error: unexpected EOF")
-				}
-				return err
-			}
-			continue
-		}
-		if bytes.Equal(avail[idx:idx+dlen], delim) {
-			n := idx + dlen
-			if consumed+n > limit {
-				return limitErr
-			}
-			s.advance(n)
-			return nil
-		}
-		n := idx + 1
-		if consumed+n > limit {
-			return limitErr
-		}
-		s.advance(n)
-		consumed += n
+// scanDelim scans up to delim (consuming delim) while enforcing total raw bytes
+// (including alreadyConsumed) <= limit. When capture is true, it returns the
+// bytes before delim (using s.tokBuf only when the span crosses a buffer refill).
+func (s *xmltvScanner) scanDelim(delim []byte, alreadyConsumed, limit int, limitErr error, capture bool) ([]byte, error) {
+	if capture {
+		s.tokBuf = s.tokBuf[:0]
 	}
-}
-
-// readDelim reads bytes up to delim (consuming delim) into s.tokBuf and returns
-// the slice before delim, enforcing total raw bytes <= limit.
-func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limitErr error) ([]byte, error) {
-	s.tokBuf = s.tokBuf[:0]
 	consumed := alreadyConsumed
 	d0 := delim[0]
 	dlen := len(delim)
@@ -994,7 +934,9 @@ func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limit
 			if consumed+n > limit {
 				return nil, limitErr
 			}
-			s.tokBuf = append(s.tokBuf, avail...)
+			if capture {
+				s.tokBuf = append(s.tokBuf, avail...)
+			}
 			s.advance(n)
 			consumed += n
 			continue
@@ -1004,7 +946,9 @@ func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limit
 				if consumed+idx > limit {
 					return nil, limitErr
 				}
-				s.tokBuf = append(s.tokBuf, avail[:idx]...)
+				if capture {
+					s.tokBuf = append(s.tokBuf, avail[:idx]...)
+				}
 				s.advance(idx)
 				consumed += idx
 			}
@@ -1020,6 +964,10 @@ func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limit
 			n := idx + dlen
 			if consumed+n > limit {
 				return nil, limitErr
+			}
+			if !capture {
+				s.advance(n)
+				return nil, nil
 			}
 			if len(s.tokBuf) == 0 {
 				out := avail[:idx]
@@ -1034,10 +982,25 @@ func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limit
 		if consumed+n > limit {
 			return nil, limitErr
 		}
-		s.tokBuf = append(s.tokBuf, avail[:n]...)
+		if capture {
+			s.tokBuf = append(s.tokBuf, avail[:n]...)
+		}
 		s.advance(n)
 		consumed += n
 	}
+}
+
+// skipDelim consumes bytes until delim is matched and consumed, enforcing that
+// total bytes (including alreadyConsumed) do not exceed limit.
+func (s *xmltvScanner) skipDelim(delim []byte, alreadyConsumed, limit int, limitErr error) error {
+	_, err := s.scanDelim(delim, alreadyConsumed, limit, limitErr, false)
+	return err
+}
+
+// readDelim reads bytes up to delim (consuming delim) into s.tokBuf and returns
+// the slice before delim, enforcing total raw bytes <= limit.
+func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limitErr error) ([]byte, error) {
+	return s.scanDelim(delim, alreadyConsumed, limit, limitErr, true)
 }
 
 // skipDoctype consumes a <!DOCTYPE ...> or <!...> directive after "<!".
@@ -1798,106 +1761,23 @@ func (s *xmltvScanner) appendTextCapped(chunk []byte, total *int, maxBytes int) 
 	return nil
 }
 
-// readDecodedTextCapped reads character data up to '<', decoding entities and
-// normalizing CR/CRLF, appending directly into s.textBuf with zero closure allocations.
-func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *int, maxBytes int) error {
-	consumed := 0
-	s.resetEntBuf()
-	pendingCR := false
-	for {
-		avail := s.buf[s.pos:s.end]
-		if len(avail) == 0 {
-			if err := s.fill(); err != nil {
-				s.resetEntBuf()
-				if errors.Is(err, io.EOF) {
-					return errors.New("XML syntax error: unexpected EOF")
-				}
-				return err
-			}
-			avail = s.buf[s.pos:s.end]
+// appendDecodedText writes a decoded character chunk into s.textBuf using either
+// strict channel-metadata byte caps (reject on overflow) or capped programme-text
+// truncation (store up to maxBytes and cap total skipped bytes).
+func (s *xmltvScanner) appendDecodedText(chunk []byte, total *int, maxBytes int64, strict bool) error {
+	if strict {
+		if int64(len(chunk)) > maxBytes-int64(len(s.textBuf)) {
+			return errChannelMetadataTooLarge
 		}
-		lt := bytes.IndexByte(avail, '<')
-		chunk := avail
-		if lt >= 0 {
-			chunk = avail[:lt]
-		}
-		if consumed+len(chunk) > limit {
-			s.resetEntBuf()
-			return limitErr
-		}
-		if len(chunk) > 0 {
-			if pendingCR {
-				pendingCR = false
-				if chunk[0] == '\n' {
-					s.advance(1)
-					consumed++
-					chunk = chunk[1:]
-					if len(chunk) == 0 {
-						if lt >= 0 {
-							return nil
-						}
-						continue
-					}
-				}
-			}
-			if len(s.entBuf) > 0 {
-				decoded, adv, complete, err := s.feedPendingEntity(chunk)
-				if err != nil {
-					s.resetEntBuf()
-					return err
-				}
-				if complete {
-					if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
-						return err
-					}
-				}
-				s.advance(adv)
-				consumed += adv
-				continue
-			}
-			work := chunk
-			if lt < 0 {
-				if lastAmp := bytes.LastIndexByte(work, '&'); lastAmp >= 0 && bytes.IndexByte(work[lastAmp:], ';') < 0 {
-					s.entBuf = append(s.entBuf[:0], work[lastAmp:]...)
-					work = work[:lastAmp]
-				}
-			}
-			if len(work) > 0 && lt < 0 && len(s.entBuf) == 0 && work[len(work)-1] == '\r' {
-				pendingCR = true
-			}
-			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
-				if err := s.appendTextCapped(work, total, maxBytes); err != nil {
-					s.resetEntBuf()
-					return err
-				}
-			} else {
-				decoded, err := decodeXMLBytes(work, s.decBuf[:0])
-				if err != nil {
-					s.resetEntBuf()
-					return err
-				}
-				s.decBuf = decoded
-				if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
-					s.resetEntBuf()
-					return err
-				}
-			}
-			s.advance(len(chunk))
-			consumed += len(chunk)
-		}
-		if lt >= 0 {
-			if len(s.entBuf) > 0 {
-				s.resetEntBuf()
-				return errors.New("XML syntax error: unterminated entity reference")
-			}
-			return nil
-		}
+		s.textBuf = append(s.textBuf, chunk...)
+		return nil
 	}
+	return s.appendTextCapped(chunk, total, int(maxBytes))
 }
 
-// readDecodedTextChunks reads character data up to '<', decoding entities and
-// normalizing CR/CRLF, invoking cb on each decoded slice while bounding raw bytes by limit.
-func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func([]byte) error) error {
+// readDecodedText reads character data up to '<', decoding entities and
+// normalizing CR/CRLF, appending directly into s.textBuf with zero closure allocations.
+func (s *xmltvScanner) readDecodedText(limit int, limitErr error, total *int, maxBytes int64, strict bool) error {
 	consumed := 0
 	s.resetEntBuf()
 	pendingCR := false
@@ -1944,7 +1824,7 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 					return err
 				}
 				if complete {
-					if err := cb(decoded); err != nil {
+					if err := s.appendDecodedText(decoded, total, maxBytes, strict); err != nil {
 						return err
 					}
 				}
@@ -1963,7 +1843,7 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 				pendingCR = true
 			}
 			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
-				if err := cb(work); err != nil {
+				if err := s.appendDecodedText(work, total, maxBytes, strict); err != nil {
 					s.resetEntBuf()
 					return err
 				}
@@ -1974,7 +1854,7 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 					return err
 				}
 				s.decBuf = decoded
-				if err := cb(decoded); err != nil {
+				if err := s.appendDecodedText(decoded, total, maxBytes, strict); err != nil {
 					s.resetEntBuf()
 					return err
 				}
@@ -2100,13 +1980,47 @@ func (s *xmltvScanner) readCDATAChunks(alreadyConsumed, limit int, limitErr erro
 	}
 }
 
-// readElementText consumes an open element's children and returns its trimmed
-// direct text truncated to maxBytes at a UTF-8 boundary.
-func (s *xmltvScanner) readElementText(maxBytes int) (string, error) {
+func (s *xmltvScanner) tryConsumeCDATAStart() (bool, error) {
+	if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	if s.end-s.pos >= 2 && s.buf[s.pos+1] == '[' {
+		if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
+			s.advance(8)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// readElementTextMode consumes an open element's children and returns its
+// trimmed direct text. When strict is false, text is truncated at maxBytes on a
+// UTF-8 boundary and child subtrees are skipped; when strict is true, exceeding
+// maxBytes or raw channel-metadata headroom fails with errChannelMetadataTooLarge.
+func (s *xmltvScanner) readElementTextMode(maxBytes int64, strict bool) (string, error) {
 	s.textBuf = s.textBuf[:0]
 	total := 0
 	const rawLimit = maxProgrammeTextSkipBytes + len("<![CDATA[]]>")
+	var endOffset int64
+	if strict {
+		endOffset = s.offset + min(maxBytes, maxParsedChannelTextBytes) + maxXMLTVElementTextHeadroom
+	}
+	depth := 0
 	for {
+		lim := rawLimit
+		limitErr := errProgrammeTextTooLarge
+		if strict {
+			remaining := endOffset - s.offset
+			if remaining < 0 {
+				return "", errChannelMetadataTooLarge
+			}
+			limitErr = errChannelMetadataTooLarge
+			if depth > 0 && remaining > maxXMLTVTokenBytes {
+				remaining = maxXMLTVTokenBytes
+				limitErr = errXMLTVTokenTooLarge
+			}
+			lim = int(remaining)
+		}
 		b, err := s.peekByte()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -2115,7 +2029,13 @@ func (s *xmltvScanner) readElementText(maxBytes int) (string, error) {
 			return "", err
 		}
 		if b != '<' {
-			if err := s.readDecodedTextCapped(rawLimit, errProgrammeTextTooLarge, &total, maxBytes); err != nil {
+			if strict && depth > 0 {
+				if err := s.skipTextUntilLT(lim, limitErr, false); err != nil {
+					return "", err
+				}
+				continue
+			}
+			if err := s.readDecodedText(lim, limitErr, &total, maxBytes, strict); err != nil {
 				return "", err
 			}
 			continue
@@ -2128,40 +2048,62 @@ func (s *xmltvScanner) readElementText(maxBytes int) (string, error) {
 			}
 			return "", err
 		}
-		if next == '!' {
-			if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
-				return "", err
+		if next == '!' && depth == 0 {
+			isCDATA, cErr := s.tryConsumeCDATAStart()
+			if cErr != nil {
+				return "", cErr
 			}
-			if s.end-s.pos >= 2 && s.buf[s.pos+1] == '[' {
-				if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
-					s.advance(8)
-					err := s.readCDATAChunks(9, rawLimit, errProgrammeTextTooLarge, func(chunk []byte) error {
-						return s.appendTextCapped(chunk, &total, maxBytes)
-					})
-					if err != nil {
-						return "", err
-					}
-					continue
+			if isCDATA {
+				err := s.readCDATAChunks(9, lim, limitErr, func(chunk []byte) error {
+					return s.appendDecodedText(chunk, &total, maxBytes, strict)
+				})
+				if err != nil {
+					return "", err
 				}
+				continue
 			}
 		}
-		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(rawLimit, errProgrammeTextTooLarge)
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(lim, limitErr)
 		if err != nil {
 			return "", err
 		}
-		if isEnd {
+		if !strict {
+			if isEnd {
+				if !s.popTag(name) {
+					return "", errors.New("XML syntax error: mismatched end tag")
+				}
+				return s.takeText(cutUTF8(s.textBuf, int(maxBytes))), nil
+			}
+			if isStart && !selfClosing {
+				s.pushTag(name)
+				if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
+					return "", err
+				}
+			}
+			continue
+		}
+		if isStart && !selfClosing {
+			depth++
+			if depth > maxXMLTVSkipDepth {
+				return "", errXMLTVElementTooDeep
+			}
+			s.pushTag(name)
+		} else if isEnd {
 			if !s.popTag(name) {
 				return "", errors.New("XML syntax error: mismatched end tag")
 			}
-			return s.takeText(cutUTF8(s.textBuf, maxBytes)), nil
-		}
-		if isStart && !selfClosing {
-			s.pushTag(name)
-			if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
-				return "", err
+			if depth == 0 {
+				return s.takeText(s.textBuf), nil
 			}
+			depth--
 		}
 	}
+}
+
+// readElementText consumes an open element's children and returns its trimmed
+// direct text truncated to maxBytes at a UTF-8 boundary.
+func (s *xmltvScanner) readElementText(maxBytes int) (string, error) {
+	return s.readElementTextMode(int64(maxBytes), false)
 }
 
 // cutUTF8 returns the longest prefix of s that is at most max bytes and ends on
@@ -2192,95 +2134,7 @@ func (s *xmltvScanner) takeText(text []byte) string {
 // readElementTextLimited consumes an open <display-name> element while rejecting
 // text payloads whose total buffered size exceeds maxBytes.
 func (s *xmltvScanner) readElementTextLimited(maxBytes int64) (string, error) {
-	s.textBuf = s.textBuf[:0]
-	endOffset := s.offset + min(maxBytes, maxParsedChannelTextBytes) + maxXMLTVElementTextHeadroom
-	depth := 0
-	for {
-		remaining := endOffset - s.offset
-		if remaining < 0 {
-			return "", errChannelMetadataTooLarge
-		}
-		limitErr := errChannelMetadataTooLarge
-		if depth > 0 && remaining > maxXMLTVTokenBytes {
-			remaining = maxXMLTVTokenBytes
-			limitErr = errXMLTVTokenTooLarge
-		}
-		lim := int(remaining)
-		b, err := s.peekByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return "", errors.New("XML syntax error: unexpected EOF")
-			}
-			return "", err
-		}
-		if b != '<' {
-			if depth > 0 {
-				if err := s.skipTextUntilLT(lim, limitErr, false); err != nil {
-					return "", err
-				}
-				continue
-			}
-			err := s.readDecodedTextChunks(lim, limitErr, func(chunk []byte) error {
-				if int64(len(chunk)) > maxBytes-int64(len(s.textBuf)) {
-					return errChannelMetadataTooLarge
-				}
-				s.textBuf = append(s.textBuf, chunk...)
-				return nil
-			})
-			if err != nil {
-				return "", err
-			}
-			continue
-		}
-		s.advance(1)
-		next, err := s.peekByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return "", errors.New("XML syntax error: unexpected EOF")
-			}
-			return "", err
-		}
-		if next == '!' && depth == 0 {
-			if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
-				return "", err
-			}
-			if s.end-s.pos >= 2 && s.buf[s.pos+1] == '[' {
-				if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
-					s.advance(8)
-					err := s.readCDATAChunks(9, lim, limitErr, func(chunk []byte) error {
-						if int64(len(chunk)) > maxBytes-int64(len(s.textBuf)) {
-							return errChannelMetadataTooLarge
-						}
-						s.textBuf = append(s.textBuf, chunk...)
-						return nil
-					})
-					if err != nil {
-						return "", err
-					}
-					continue
-				}
-			}
-		}
-		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(lim, limitErr)
-		if err != nil {
-			return "", err
-		}
-		if isStart && !selfClosing {
-			depth++
-			if depth > maxXMLTVSkipDepth {
-				return "", errXMLTVElementTooDeep
-			}
-			s.pushTag(name)
-		} else if isEnd {
-			if !s.popTag(name) {
-				return "", errors.New("XML syntax error: mismatched end tag")
-			}
-			if depth == 0 {
-				return s.takeText(s.textBuf), nil
-			}
-			depth--
-		}
-	}
+	return s.readElementTextMode(maxBytes, true)
 }
 
 type xmltvBuilder struct {

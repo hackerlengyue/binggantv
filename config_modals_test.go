@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1924,6 +1925,33 @@ func BenchmarkMergeSourcePickerRender(b *testing.B) {
 	}
 }
 
+func BenchmarkSnapshotFavoriteForEdit_5k(b *testing.B) {
+	a := newApp()
+	const n = 5000
+	favs := make([]model.Favorite, n)
+	for i := range favs {
+		ch := model.Channel{
+			model.KeyName:          fmt.Sprintf("Fav Channel %04d", i),
+			model.KeyURL:           fmt.Sprintf("https://example.test/live/%04d.m3u8", i),
+			model.KeyGroupTitle:    fmt.Sprintf("Group %02d", i%25),
+			model.KeyTvgID:         fmt.Sprintf("epg-%04d", i),
+			model.KeyTvgLogo:       fmt.Sprintf("https://img.example.test/%04d.png", i),
+			model.KeyHTTPUserAgent: "KankanPlayer/1.0",
+		}
+		key := ch.RecomputeKey()
+		ch[model.KeyEntryID] = key
+		favs[i] = model.Favorite{Key: key, Channel: ch, Seq: i}
+	}
+	a.favorites = favs
+	targetKey := favs[n/2].Key
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.snapshotFavoriteForEdit(targetKey)
+	}
+}
+
 var benchProbeKeySink string
 
 func BenchmarkChannelProbeCacheKeyForURL(b *testing.B) {
@@ -2335,5 +2363,84 @@ func TestCommitAddModalPreparedConfigAutoActivatesOnlyWhenNoActiveConfig(t *test
 	a.waitStoreWrites(2 * time.Second)
 	if a.activeConfigID != "cfg-first" {
 		t.Fatalf("after second config add: activeConfigID = %q, want preserved %q", a.activeConfigID, "cfg-first")
+	}
+}
+
+func TestSnapshotFavoriteForEditDestinationLookupAndConflict(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "简体中文"
+
+	for i := range 40 {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Fav-%02d", i),
+			model.KeyURL:        fmt.Sprintf("http://127.0.0.1/fav-%02d.ts", i),
+			model.KeyGroupTitle: "News",
+		}
+		if _, err := a.store.ToggleFavorite(ch); err != nil {
+			t.Fatalf("ToggleFavorite(%d): %v", i, err)
+		}
+	}
+	if err := a.reloadFavoritesFromStore(); err != nil {
+		t.Fatalf("reloadFavoritesFromStore: %v", err)
+	}
+	if len(a.favorites) != 40 {
+		t.Fatalf("favorites len = %d, want 40", len(a.favorites))
+	}
+
+	srcOrig := a.favorites[5]
+	dstOrig := a.favorites[25]
+	a.snapshotFavoriteForEdit(srcOrig.Key)
+
+	// Source snapshot is cloned & isolated from live channel map.
+	gotSrc, ok := a.favoriteEditSnapshot()
+	if !ok || gotSrc.Key != srcOrig.Key {
+		t.Fatalf("favoriteEditSnapshot() = (%+v, %v), want key %q", gotSrc, ok, srcOrig.Key)
+	}
+	gotSrc.Channel[model.KeyName] = "MutatedCopy"
+	if a.favorites[5].Channel.Name() == "MutatedCopy" {
+		t.Fatal("favoriteEditSnapshot shared Channel map with live favorite")
+	}
+
+	// Destination snapshot resolves lazily in O(1), clones only the requested row, and handles missing & self keys.
+	if got := a.favoriteEditDestinationSnapshot("does-not-exist"); got != nil {
+		t.Fatalf("missing key returned %+v, want nil", got)
+	}
+	selfSnap := a.favoriteEditDestinationSnapshot(srcOrig.Key)
+	if selfSnap == nil || selfSnap.Key != srcOrig.Key {
+		t.Fatalf("self destination snapshot = %+v, want %q", selfSnap, srcOrig.Key)
+	}
+	dstSnap := a.favoriteEditDestinationSnapshot(dstOrig.Key)
+	if dstSnap == nil || dstSnap.Key != dstOrig.Key || dstSnap.Channel.Name() != dstOrig.Channel.Name() {
+		t.Fatalf("destination snapshot = %+v, want %+v", dstSnap, dstOrig)
+	}
+	dstSnap.Channel[model.KeyGroupTitle] = "MutatedDest"
+	if a.favorites[25].Channel.Group() == "MutatedDest" {
+		t.Fatal("favoriteEditDestinationSnapshot shared Channel map with live favorite")
+	}
+
+	// Concurrent modification of the destination row in SQLite must still be caught as ErrFavoriteConflict.
+	dstMutated := dstOrig.Channel.Clone()
+	dstMutated[model.KeyTvgLogo] = "http://127.0.0.1/concurrent-logo.png"
+	if _, err := a.store.MergeOrUpdateFavoriteChecked(dstOrig.Key, dstOrig, model.Favorite{
+		Key: dstOrig.Key, Channel: dstMutated, Seq: dstOrig.Seq, CreatedAt: dstOrig.CreatedAt,
+	}, nil); err != nil {
+		t.Fatalf("concurrent destination update failed: %v", err)
+	}
+
+	expected, _ := a.favoriteEditSnapshot()
+	updatedCh := dstOrig.Channel.Clone()
+	updatedCh[model.KeyEntryID] = dstOrig.Key
+	updatedFav := model.Favorite{Key: dstOrig.Key, Channel: updatedCh, Seq: expected.Seq, CreatedAt: expected.CreatedAt}
+	if err := a.saveFavoriteChecked(srcOrig.Key, expected, updatedFav); !errors.Is(err, store.ErrFavoriteConflict) {
+		t.Fatalf("saveFavoriteChecked with mutated destination: err = %v, want store.ErrFavoriteConflict", err)
+	}
+
+	// Merging onto an unmodified destination succeeds cleanly.
+	cleanDst := a.favorites[30]
+	updatedCleanCh := cleanDst.Channel.Clone()
+	updatedCleanCh[model.KeyEntryID] = cleanDst.Key
+	updatedCleanFav := model.Favorite{Key: cleanDst.Key, Channel: updatedCleanCh, Seq: expected.Seq, CreatedAt: expected.CreatedAt}
+	if err := a.saveFavoriteChecked(srcOrig.Key, expected, updatedCleanFav); err != nil {
+		t.Fatalf("saveFavoriteChecked onto clean destination: unexpected err = %v", err)
 	}
 }

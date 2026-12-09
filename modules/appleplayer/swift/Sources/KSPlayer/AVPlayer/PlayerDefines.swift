@@ -5,26 +5,10 @@
 //  Created by kintan on 2018/3/9.
 //
 
+import AppKit
 import AVFoundation
 import CoreMedia
 import CoreServices
-#if canImport(UIKit)
-import UIKit
-
-public extension KSOptions {
-    @MainActor
-    static var windowScene: UIWindowScene? {
-        UIApplication.shared.connectedScenes.first as? UIWindowScene
-    }
-
-    @MainActor
-    static var sceneSize: CGSize {
-        let window = windowScene?.windows.first
-        return window?.bounds.size ?? .zero
-    }
-}
-#else
-import AppKit
 import SwiftUI
 
 public typealias UIView = NSView
@@ -34,7 +18,6 @@ public extension KSOptions {
         NSScreen.main?.frame.size ?? .zero
     }
 }
-#endif
 
 // extension MediaPlayerTrack {
 //    static func == (lhs: Self, rhs: Self) -> Bool {
@@ -48,45 +31,12 @@ public enum DynamicRange: Int32 {
     case hlg = 3
     case dolbyVision = 5
 
-    #if canImport(UIKit)
-    var hdrMode: AVPlayer.HDRMode {
-        switch self {
-        case .sdr:
-            return AVPlayer.HDRMode(rawValue: 0)
-        case .hdr10:
-            return .hdr10 // 2
-        case .hlg:
-            return .hlg // 1
-        case .dolbyVision:
-            return .dolbyVision // 4
-        }
-    }
-    #endif
     public static var availableHDRModes: [DynamicRange] {
-        #if os(macOS)
         if NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0 > 1.0 {
             return [.hdr10]
         } else {
             return [.sdr]
         }
-        #else
-        let availableHDRModes = AVPlayer.availableHDRModes
-        if availableHDRModes == AVPlayer.HDRMode(rawValue: 0) {
-            return [.sdr]
-        } else {
-            var modes = [DynamicRange]()
-            if availableHDRModes.contains(.dolbyVision) {
-                modes.append(.dolbyVision)
-            }
-            if availableHDRModes.contains(.hdr10) {
-                modes.append(.hdr10)
-            }
-            if availableHDRModes.contains(.hlg) {
-                modes.append(.hlg)
-            }
-            return modes
-        }
-        #endif
     }
 }
 
@@ -174,15 +124,27 @@ public enum ClockProcessType {
 public protocol CapacityProtocol {
     var fps: Float { get }
     var packetCount: Int { get }
+    var packetMaxCount: Int { get }
     var frameCount: Int { get }
     var frameMaxCount: Int { get }
     var isEndOfFile: Bool { get }
     var mediaType: AVFoundation.AVMediaType { get }
 }
 
+public extension CapacityProtocol {
+    var packetMaxCount: Int { 4096 }
+}
+
 extension CapacityProtocol {
     var loadedTime: TimeInterval {
-        TimeInterval(packetCount + frameCount) / TimeInterval(fps)
+        guard fps.isFinite, fps > 0 else { return 0 }
+        let total = TimeInterval(max(0, packetCount)) + TimeInterval(max(0, frameCount))
+        let result = total / TimeInterval(fps)
+        return result.isFinite ? result : 0
+    }
+
+    var isPacketQueueApproachingCapacity: Bool {
+        packetMaxCount > 0 && packetCount > 0 && packetCount * 4 >= packetMaxCount * 3
     }
 }
 

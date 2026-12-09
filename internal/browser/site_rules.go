@@ -57,6 +57,19 @@ var siteRules = func() []siteRule {
 	return rules
 }()
 
+var siteRulesByPageHost = func() map[string]*siteRule {
+	m := make(map[string]*siteRule, 64)
+	for i := range siteRules {
+		r := &siteRules[i]
+		for _, host := range r.Pages {
+			if _, exists := m[host]; !exists {
+				m[host] = r
+			}
+		}
+	}
+	return m
+}()
+
 func normalizeSiteHost(host string) string {
 	host = strings.ToLower(host)
 	// Strip a single DNS trailing dot. A hostname that already ends in ".." is
@@ -137,20 +150,17 @@ func siteForPage(page *url.URL) (*siteRule, string) {
 		return nil, ""
 	}
 	host := normalizeSiteHost(page.Hostname())
-	for i := range siteRules {
-		r := &siteRules[i]
-		if !slices.Contains(r.Pages, host) {
-			continue
-		}
-		if slices.Contains(r.LiveHosts, host) || hasPrefixIn(page.Path, r.Live) {
-			return r, "live"
-		}
-		if slices.Contains(r.VODHosts, host) || hasPrefixIn(page.Path, r.VOD) {
-			return r, "vod"
-		}
-		return r, ""
+	r := siteRulesByPageHost[host]
+	if r == nil {
+		return nil, ""
 	}
-	return nil, ""
+	if slices.Contains(r.LiveHosts, host) || hasPrefixIn(page.Path, r.Live) {
+		return r, "live"
+	}
+	if slices.Contains(r.VODHosts, host) || hasPrefixIn(page.Path, r.VOD) {
+		return r, "vod"
+	}
+	return r, ""
 }
 
 func hasPrefixIn(s string, prefixes []string) bool {

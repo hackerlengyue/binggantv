@@ -332,6 +332,50 @@ func PublishScreenshotPNGInRoot(
 	return publishScreenshotPNGInRoot(ctx, srcRoot, srcName, dstRoot, dstName, sameRootRelSrc, linkFn)
 }
 
+func publishScreenshotPNGWithOps(
+	ctx context.Context,
+	linkSrc string,
+	dstName string,
+	link func(string, string) error,
+	openSrc func() (*os.File, error),
+	createDst func() (*os.File, error),
+	removeDst func() error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if link != nil && linkSrc != "" {
+		if err := link(linkSrc, dstName); err == nil || errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+
+	// Filesystems without hard links (or cross-directory fallback publication)
+	// still support exclusive file creation. O_EXCL detects collisions even
+	// when a failed link couldn't report one.
+	src, err := openSrc()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dst, err := createDst()
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if err == nil {
+		err = dst.Sync()
+	}
+	err = errors.Join(err, dst.Close(), ctx.Err())
+	if err != nil {
+		_ = removeDst()
+	}
+	return err
+}
+
 func publishScreenshotPNGInRoot(
 	ctx context.Context,
 	srcRoot *os.Root,
@@ -341,70 +385,25 @@ func publishScreenshotPNGInRoot(
 	sameRootRelSrc string,
 	link func(string, string) error,
 ) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if link != nil && sameRootRelSrc != "" {
-		if err := link(sameRootRelSrc, dstName); err == nil || errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-
-	// Filesystems without hard links (or cross-directory fallback publication)
-	// still support exclusive file creation. O_EXCL detects collisions even
-	// when a failed link couldn't report one.
-	src, err := srcRoot.Open(srcName)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dst, err := dstRoot.OpenFile(dstName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, src)
-	if err == nil {
-		err = dst.Sync()
-	}
-	err = errors.Join(err, dst.Close(), ctx.Err())
-	if err != nil {
-		_ = dstRoot.Remove(dstName)
-	}
-	return err
+	return publishScreenshotPNGWithOps(
+		ctx,
+		sameRootRelSrc,
+		dstName,
+		link,
+		func() (*os.File, error) { return srcRoot.Open(srcName) },
+		func() (*os.File, error) { return dstRoot.OpenFile(dstName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) },
+		func() error { return dstRoot.Remove(dstName) },
+	)
 }
 
 func publishScreenshotPNG(ctx context.Context, stagedPath, destination string, link func(string, string) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := link(stagedPath, destination); err == nil || errors.Is(err, os.ErrExist) {
-		return err
-	}
-
-	// Filesystems without hard links still support exclusive file creation.
-	// O_EXCL detects collisions even when the failed link couldn't report one.
-	src, err := os.Open(stagedPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dst, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, src)
-	if err == nil {
-		err = dst.Sync()
-	}
-	err = errors.Join(err, dst.Close(), ctx.Err())
-	if err != nil {
-		_ = os.Remove(destination)
-	}
-	return err
+	return publishScreenshotPNGWithOps(
+		ctx,
+		stagedPath,
+		destination,
+		link,
+		func() (*os.File, error) { return os.Open(stagedPath) },
+		func() (*os.File, error) { return os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) },
+		func() error { return os.Remove(destination) },
+	)
 }

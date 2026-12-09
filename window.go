@@ -180,10 +180,17 @@ func playerMiniSizeForVideoAspect(videoW, videoH int) (int, int) {
 	return w, h
 }
 
+// displayWorkAreasOverride lets tests inject synthetic multi-monitor work areas
+// without a live screen module; nil uses mygo.Screen.Displays().
+var displayWorkAreasOverride func() []mygo.Rectangle
+
 // connectedDisplayWorkAreas returns the work area of every connected display.
 // It is empty before App.Run and in headless tests, where the screen module is
 // unavailable; callers then leave bounds untouched.
 func connectedDisplayWorkAreas() (areas []mygo.Rectangle) {
+	if displayWorkAreasOverride != nil {
+		return displayWorkAreasOverride()
+	}
 	if !mygo.App.IsReady() {
 		return nil
 	}
@@ -213,37 +220,50 @@ func clampRectToWorkAreas(r mygo.Rectangle, areas []mygo.Rectangle) mygo.Rectang
 	}
 	r.Width = min(r.Width, area.Width)
 	r.Height = min(r.Height, area.Height)
-	r.X = clampIntToRange(r.X, area.X, area.X+area.Width-r.Width)
-	r.Y = clampIntToRange(r.Y, area.Y, area.Y+area.Height-r.Height)
+	r.X = clampIntToRange(r.X, area.X, area.X+(area.Width-r.Width))
+	r.Y = clampIntToRange(r.Y, area.Y, area.Y+(area.Height-r.Height))
 	return r
 }
 
-// bestWorkAreaFor picks the work area that overlaps r the most. A window saved
-// on a display that is no longer connected has no overlap, so the nearest
-// display by center distance wins instead.
+// bestWorkAreaFor picks the valid work area that overlaps r the most. A window
+// saved on a display that is no longer connected has no overlap, so the nearest
+// valid display by center distance wins instead. Junk zero/negative-size areas
+// are skipped, and overlap/distance math uses float64 to avoid signed int
+// overflow on extreme coordinates.
 func bestWorkAreaFor(r mygo.Rectangle, areas []mygo.Rectangle) mygo.Rectangle {
-	best := areas[0]
-	bestOverlap := -1
+	var best mygo.Rectangle
+	bestOverlap := 0.0
+	rx1, ry1 := float64(r.X), float64(r.Y)
+	rx2, ry2 := rx1+float64(r.Width), ry1+float64(r.Height)
 	for _, area := range areas {
-		ow := min(area.X+area.Width, r.X+r.Width) - max(area.X, r.X)
-		oh := min(area.Y+area.Height, r.Y+r.Height) - max(area.Y, r.Y)
-		overlap := max(ow, 0) * max(oh, 0)
-		if overlap > bestOverlap {
-			best, bestOverlap = area, overlap
+		if area.Width <= 0 || area.Height <= 0 {
+			continue
+		}
+		ax1, ay1 := float64(area.X), float64(area.Y)
+		ax2, ay2 := ax1+float64(area.Width), ay1+float64(area.Height)
+		ow := min(ax2, rx2) - max(ax1, rx1)
+		oh := min(ay2, ry2) - max(ay1, ry1)
+		if ow > 0 && oh > 0 {
+			if overlap := ow * oh; overlap > bestOverlap {
+				best, bestOverlap = area, overlap
+			}
 		}
 	}
 	if bestOverlap > 0 {
 		return best
 	}
-	rcx := r.X + r.Width/2
-	rcy := r.Y + r.Height/2
-	bestDist := -1
+	rcx := rx1 + float64(r.Width)/2
+	rcy := ry1 + float64(r.Height)/2
+	bestDist := math.Inf(1)
+	found := false
 	for _, area := range areas {
-		dx := area.X + area.Width/2 - rcx
-		dy := area.Y + area.Height/2 - rcy
-		dist := dx*dx + dy*dy
-		if bestDist < 0 || dist < bestDist {
-			best, bestDist = area, dist
+		if area.Width <= 0 || area.Height <= 0 {
+			continue
+		}
+		dx := float64(area.X) + float64(area.Width)/2 - rcx
+		dy := float64(area.Y) + float64(area.Height)/2 - rcy
+		if dist := math.Hypot(dx, dy); !found || dist < bestDist {
+			best, bestDist, found = area, dist, true
 		}
 	}
 	return best
@@ -276,10 +296,16 @@ func fitWindowSizeToWorkArea(width, height, minW, minH int, workArea mygo.Rectan
 	if h > maxH {
 		h = maxH
 	}
-	if mw > w && w > 0 {
+	if mw > maxW {
+		mw = maxW
+	}
+	if mh > maxH {
+		mh = maxH
+	}
+	if w > 0 && mw > w {
 		mw = w
 	}
-	if mh > h && h > 0 {
+	if h > 0 && mh > h {
 		mh = h
 	}
 	return w, h, mw, mh
@@ -1311,6 +1337,11 @@ func (m *windowManager) buildSplitWindowMenuItems(lang, goos string) []*mygo.Men
 	return m.buildApplicationMenuItemsForContext(lang, goos, false, false, true)
 }
 
+type menuActionSpec struct {
+	id, label, actionID, fixedAccel string
+	click                           func(*mygo.MenuItem, *mygo.Window)
+}
+
 func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, browserMenu, playerMenu, splitMenu bool) []*mygo.MenuItem {
 	m.mu.Lock()
 	hasMainWin := m.mainWin != nil
@@ -1322,10 +1353,7 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		playerClaimed = m.app.playerClaimedMenuAccelerators(goos)
 	}
 	menuAccelFor := func(actionID string) string {
-		if recording || m.app == nil {
-			return ""
-		}
-		if splitMenu && actionID == "main.toggle_sidebar" {
+		if recording || m.app == nil || (splitMenu && actionID == "main.toggle_sidebar") {
 			return ""
 		}
 		b := m.app.shortcutReg().BindingFor(actionID)
@@ -1337,15 +1365,31 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		if splitMenu && canon == "f11" {
 			return ""
 		}
-		if len(playerClaimed) > 0 && canon != "" {
-			if _, taken := playerClaimed[canon]; taken {
-				return ""
-			}
+		if _, taken := playerClaimed[canon]; canon != "" && taken {
+			return ""
 		}
 		if browserMenu && isBrowserAddressBarAccelerator(accel, goos) {
 			return ""
 		}
 		return accel
+	}
+	makeAction := func(sp menuActionSpec) *mygo.MenuItem {
+		accel := sp.fixedAccel
+		if sp.actionID != "" {
+			accel = menuAccelFor(sp.actionID)
+		}
+		return &mygo.MenuItem{ID: sp.id, Label: i18n.T(lang, sp.label), Accelerator: accel, Click: sp.click}
+	}
+	items := make(map[string]*mygo.MenuItem, 6)
+	for _, sp := range []menuActionSpec{
+		{"about-binggantv", "关于 饼干TV", "", "", func(*mygo.MenuItem, *mygo.Window) { m.showAboutPanel() }},
+		{"open-settings", "设置…", "main.open_settings", "", func(*mygo.MenuItem, *mygo.Window) { m.openSettingsWindow() }},
+		{"open-quick-play", "打开播放地址…", "main.open_quick_play", "", func(_ *mygo.MenuItem, win *mygo.Window) { m.handleQuickPlayMenuClick(win) }},
+		{"open-browser", "网页嗅探浏览器", "main.open_browser", "", func(*mygo.MenuItem, *mygo.Window) { m.openBrowserFromMenu() }},
+		{"open-split", "多画面分屏", "main.open_split", "", func(*mygo.MenuItem, *mygo.Window) { m.openSplitFromMenu() }},
+		{"close-window", "关闭窗口", "", "CmdOrCtrl+W", func(_ *mygo.MenuItem, win *mygo.Window) { m.handleCloseWindowMenuClick(win) }},
+	} {
+		items[sp.id] = makeAction(sp)
 	}
 
 	sidebarItem := &mygo.MenuItem{
@@ -1355,9 +1399,7 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		Checked:     !m.app.collapsed,
 		Disabled:    !hasMainWin,
 		Accelerator: menuAccelFor("main.toggle_sidebar"),
-		Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-			m.toggleSidebarFromMenu(item)
-		},
+		Click:       func(item *mygo.MenuItem, _ *mygo.Window) { m.toggleSidebarFromMenu(item) },
 	}
 	sidebarItem.SetEnabled(hasMainWin)
 	switch {
@@ -1371,137 +1413,54 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		m.sidebarItem = sidebarItem
 	}
 
-	aboutItem := &mygo.MenuItem{
-		ID:    "about-binggantv",
-		Label: i18n.T(lang, "关于 饼干TV"),
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.showAboutPanel()
-		},
-	}
-
-	settingsItem := &mygo.MenuItem{
-		ID:          "open-settings",
-		Label:       i18n.T(lang, "设置…"),
-		Accelerator: menuAccelFor("main.open_settings"),
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.openSettingsWindow()
-		},
-	}
-
-	quickPlayAccel := menuAccelFor("main.open_quick_play")
-	openURLItem := &mygo.MenuItem{
-		ID:          "open-quick-play",
-		Label:       i18n.T(lang, "打开播放地址…"),
-		Accelerator: quickPlayAccel,
-		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-			m.handleQuickPlayMenuClick(win)
-		},
-	}
-
 	var focusAddressItem *mygo.MenuItem
 	if browserMenu {
 		addrAccel := browserAddressBarShortcut.MenuAccelerator()
 		if recording {
 			addrAccel = ""
 		}
-		focusAddressItem = &mygo.MenuItem{
-			ID:          "focus-browser-address",
-			Label:       i18n.T(lang, "地址栏"),
-			Accelerator: addrAccel,
-			Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-				m.focusBrowserAddressBar(win)
-			},
-		}
-	}
-
-	browserItem := &mygo.MenuItem{
-		ID:          "open-browser",
-		Label:       i18n.T(lang, "网页嗅探浏览器"),
-		Accelerator: menuAccelFor("main.open_browser"),
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.openBrowserFromMenu()
-		},
-	}
-
-	splitItem := &mygo.MenuItem{
-		ID:          "open-split",
-		Label:       i18n.T(lang, "多画面分屏"),
-		Accelerator: menuAccelFor("main.open_split"),
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.openSplitFromMenu()
-		},
-	}
-
-	closeWindowItem := &mygo.MenuItem{
-		ID:          "close-window",
-		Label:       i18n.T(lang, "关闭窗口"),
-		Accelerator: "CmdOrCtrl+W",
-		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-			m.handleCloseWindowMenuClick(win)
-		},
-	}
-
-	var topMenus []*mygo.MenuItem
-	if goos == "darwin" {
-		topMenus = append(topMenus, &mygo.MenuItem{
-			Label: i18n.T(lang, "饼干TV"),
-			Submenu: []*mygo.MenuItem{
-				aboutItem,
-				mygo.Separator(),
-				settingsItem,
-				mygo.Separator(),
-				{Role: mygo.RoleServices},
-				mygo.Separator(),
-				{Role: mygo.RoleHide},
-				{Role: mygo.RoleHideOthers},
-				{Role: mygo.RoleUnhide},
-				mygo.Separator(),
-				{Role: mygo.RoleQuit},
-			},
+		focusAddressItem = makeAction(menuActionSpec{
+			id: "focus-browser-address", label: "地址栏", fixedAccel: addrAccel,
+			click: func(_ *mygo.MenuItem, win *mygo.Window) { m.focusBrowserAddressBar(win) },
 		})
 	}
+	compactMenu := func(entries ...*mygo.MenuItem) []*mygo.MenuItem {
+		out := make([]*mygo.MenuItem, 0, len(entries))
+		for _, it := range entries {
+			if it != nil {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	when := func(cond bool, it *mygo.MenuItem) *mygo.MenuItem {
+		if cond {
+			return it
+		}
+		return nil
+	}
 
-	fileSub := []*mygo.MenuItem{
-		openURLItem,
-	}
-	if focusAddressItem != nil {
-		fileSub = append(fileSub, focusAddressItem)
-	}
-	fileSub = append(fileSub,
-		mygo.Separator(),
-		browserItem,
-		splitItem,
+	isDarwin := goos == "darwin"
+	fileSub := compactMenu(
+		items["open-quick-play"], focusAddressItem,
+		mygo.Separator(), items["open-browser"], items["open-split"],
+		when(!isDarwin, mygo.Separator()), when(!isDarwin, items["open-settings"]),
+		mygo.Separator(), items["close-window"],
+		when(!isDarwin, mygo.Separator()), when(!isDarwin, &mygo.MenuItem{Role: mygo.RoleQuit}),
 	)
-	if goos != "darwin" {
-		fileSub = append(fileSub, mygo.Separator(), settingsItem)
-	}
-	fileSub = append(fileSub, mygo.Separator(), closeWindowItem)
-	if goos != "darwin" {
-		fileSub = append(fileSub, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
-	}
-
 	editMenu := &mygo.MenuItem{Role: mygo.RoleEditMenu}
-	if goos != "darwin" {
+	windowMenu := &mygo.MenuItem{Role: mygo.RoleWindowMenu}
+	fullScreen := &mygo.MenuItem{Role: mygo.RoleToggleFullScreen}
+	if !isDarwin {
 		redoAccel := "Shift+CmdOrCtrl+Z"
 		if goos == "windows" {
 			redoAccel = "Ctrl+Y"
 		}
 		editMenu.Submenu = []*mygo.MenuItem{
-			{Role: mygo.RoleUndo},
-			{Role: mygo.RoleRedo, Accelerator: redoAccel},
-			mygo.Separator(),
-			{Role: mygo.RoleCut},
-			{Role: mygo.RoleCopy},
-			{Role: mygo.RolePaste},
-			{Role: mygo.RoleDelete},
-			mygo.Separator(),
+			{Role: mygo.RoleUndo}, {Role: mygo.RoleRedo, Accelerator: redoAccel}, mygo.Separator(),
+			{Role: mygo.RoleCut}, {Role: mygo.RoleCopy}, {Role: mygo.RolePaste}, {Role: mygo.RoleDelete}, mygo.Separator(),
 			{Role: mygo.RoleSelectAll},
 		}
-	}
-
-	windowMenu := &mygo.MenuItem{Role: mygo.RoleWindowMenu}
-	fullScreen := &mygo.MenuItem{Role: mygo.RoleToggleFullScreen}
-	if goos != "darwin" {
 		// An explicit submenu retains MyGo's localized Window label and prevents
 		// its default Close role from taking the File menu's accelerator.
 		windowMenu.Submenu = []*mygo.MenuItem{{Role: mygo.RoleMinimize}}
@@ -1512,35 +1471,25 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		fullScreen = &mygo.MenuItem{
 			Label:       strings.TrimSuffix(i18n.T(lang, "全屏 (F)"), " (F)"),
 			Accelerator: f11Accel,
-			Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-				m.toggleFocusedWindowFullScreen(win)
-			},
+			Click:       func(_ *mygo.MenuItem, win *mygo.Window) { m.toggleFocusedWindowFullScreen(win) },
 		}
 	}
-	topMenus = append(topMenus,
-		&mygo.MenuItem{
-			Label:   i18n.T(lang, "文件"),
-			Submenu: fileSub,
-		},
-		editMenu,
-		&mygo.MenuItem{
-			Label: i18n.T(lang, "显示"),
+	return compactMenu(
+		when(isDarwin, &mygo.MenuItem{
+			Label: i18n.T(lang, "饼干TV"),
 			Submenu: []*mygo.MenuItem{
-				sidebarItem,
-				mygo.Separator(),
-				fullScreen,
+				items["about-binggantv"], mygo.Separator(), items["open-settings"], mygo.Separator(),
+				{Role: mygo.RoleServices}, mygo.Separator(),
+				{Role: mygo.RoleHide}, {Role: mygo.RoleHideOthers}, {Role: mygo.RoleUnhide}, mygo.Separator(),
+				{Role: mygo.RoleQuit},
 			},
-		},
+		}),
+		&mygo.MenuItem{Label: i18n.T(lang, "文件"), Submenu: fileSub},
+		editMenu,
+		&mygo.MenuItem{Label: i18n.T(lang, "显示"), Submenu: []*mygo.MenuItem{sidebarItem, mygo.Separator(), fullScreen}},
 		windowMenu,
+		when(!isDarwin, &mygo.MenuItem{ID: "help-menu", Label: i18n.T(lang, "帮助"), Submenu: []*mygo.MenuItem{items["about-binggantv"]}}),
 	)
-	if goos != "darwin" {
-		topMenus = append(topMenus, &mygo.MenuItem{
-			ID:      "help-menu",
-			Label:   i18n.T(lang, "帮助"),
-			Submenu: []*mygo.MenuItem{aboutItem},
-		})
-	}
-	return topMenus
 }
 
 // canonicalMenuAccelerator normalizes an Electron/MyGo accelerator string for
@@ -2043,19 +1992,25 @@ func (m *windowManager) openManagedWindow(spec managedWindowSpec) *mygo.Window {
 			spec.onClosedAlways()
 		}
 	})
-	if spec.afterListeners != nil {
-		spec.afterListeners(win)
-	}
-	if spec.darkButtons {
-		applyWindowButtonsTheme(win, mygo.ThemeDark)
-	}
-	if !win.IsDestroyed() && !win.IsMaximized() && !win.IsFullScreen() {
+	clampRestoredBounds := func() {
+		if win.IsDestroyed() || win.IsMaximized() || win.IsFullScreen() {
+			return
+		}
 		if b := win.Bounds(); b.Width > 0 && b.Height > 0 {
 			if clamped := m.app.clampBoundsToWorkArea(b); clamped != b {
 				win.SetBounds(clamped)
 			}
 		}
 	}
+	win.OnUnmaximize(clampRestoredBounds)
+	win.OnLeaveFullScreen(clampRestoredBounds)
+	if spec.afterListeners != nil {
+		spec.afterListeners(win)
+	}
+	if spec.darkButtons {
+		applyWindowButtonsTheme(win, mygo.ThemeDark)
+	}
+	clampRestoredBounds()
 	return win
 }
 
@@ -3040,7 +2995,10 @@ func (s playerWindowStateStore) LoadWindowStates() (map[string]mygo.WindowState,
 			ws.Height = max(ws.Height, minSize.height)
 			changed = true
 		}
-		if len(areas) > 0 && !ws.Maximized && !ws.FullScreen {
+		if len(areas) > 0 {
+			// Always clamp saved normal restore bounds (even when Maximized or
+			// FullScreen is true) so leaving maximized/fullscreen after
+			// disconnecting an external display never restores off-screen.
 			raw := mygo.Rectangle{X: ws.X, Y: ws.Y, Width: ws.Width, Height: ws.Height}
 			if clamped := clampRectToWorkAreas(raw, areas); clamped != raw {
 				ws.X, ws.Y, ws.Width, ws.Height = clamped.X, clamped.Y, clamped.Width, clamped.Height
@@ -3370,15 +3328,6 @@ func (m *windowManager) armPlayerMiniUnmaximizeFallback(win *mygo.Window) {
 		})
 	})
 	m.mu.Unlock()
-}
-
-// handlePlayerMiniUnmaximizeTimeout finishes the transition after the fallback
-// delay. It runs on the UI thread.
-func (m *windowManager) handlePlayerMiniUnmaximizeTimeout(win *mygo.Window) {
-	m.mu.Lock()
-	gen := m.playerMiniUnmaximizeTimerGen
-	m.mu.Unlock()
-	m.handlePlayerMiniUnmaximizeTimeoutGen(win, gen)
 }
 
 func (m *windowManager) handlePlayerMiniUnmaximizeTimeoutGen(win *mygo.Window, gen uint64) {

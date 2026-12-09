@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3520,6 +3521,41 @@ func BenchmarkSettingsNamedProxyBadgeUpdate(b *testing.B) {
 	}
 }
 
+func BenchmarkApplyDeletedProxy_20k(b *testing.B) {
+	a := newApp()
+	const n = 20000
+	chs := make([]model.Channel, n)
+	for i := range chs {
+		chs[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Channel %05d", i),
+			model.KeyURL:        fmt.Sprintf("https://example.test/ch/%05d.m3u8", i),
+			model.KeyGroupTitle: fmt.Sprintf("Group %02d", i%30),
+			model.KeyTvgID:      fmt.Sprintf("tvg-%05d", i),
+			model.KeyTvgLogo:    fmt.Sprintf("https://img.example.test/%05d.png", i),
+		}
+	}
+	cfg := &model.Config{
+		ID:       "cfg-20k",
+		Title:    "Big Playlist",
+		Type:     model.ConfigTypeRemote,
+		Channels: chs,
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	favs := make([]model.Favorite, 500)
+	for i := range favs {
+		favs[i] = model.Favorite{Key: fmt.Sprintf("fav-%03d", i), Channel: chs[i]}
+	}
+	a.favorites = favs
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.userProxies = []model.UserProxy{{ID: "proxy-unused", Name: "Unused", Type: "SOCKS5", Host: "127.0.0.1", Port: "1080"}}
+		a.applyDeletedProxy("proxy-unused", nil, nil)
+	}
+}
+
 func TestSettingsWindowVibrantRailAndSeam(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
@@ -4042,5 +4078,370 @@ func TestBackupScopeModalShowsAllEightExportRowsWithoutClipping(t *testing.T) {
 	}
 	if lastRow.Bounds.Y+lastRow.Bounds.H > 656 {
 		t.Fatalf("8th backup scope row overflows 656px viewport: bottom=%.1f", lastRow.Bounds.Y+lastRow.Bounds.H)
+	}
+}
+
+func TestProp_BackupRestoreTOCTOUAndEscapeClear(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20260417, 8080))
+	tmpDir := t.TempDir()
+
+	src := newTestAppWithStore(t)
+	src.settings.language = "简体中文"
+	src.settings.customUserAgent = "BackupSourceUA/2.0"
+	if err := src.persistUIState(); err != nil {
+		t.Fatalf("src persistUIState: %v", err)
+	}
+	if _, err := src.store.SaveUserProxy(model.UserProxy{
+		ID: "proxy-src", Name: "Source Proxy", Type: "HTTP", Host: "127.0.0.1", Port: "8080",
+	}); err != nil {
+		t.Fatalf("SaveUserProxy: %v", err)
+	}
+	if _, err := src.store.ToggleFavorite(model.Channel{
+		model.KeyName: "Src Fav", model.KeyURL: "http://127.0.0.1/src-fav.ts", model.KeyGroupTitle: "News",
+	}); err != nil {
+		t.Fatalf("ToggleFavorite: %v", err)
+	}
+
+	dst := newTestAppWithStore(t)
+	dst.settings.language = "简体中文"
+	dst.settings.customUserAgent = "BaselineUA/1.0"
+	if err := dst.persistUIState(); err != nil {
+		t.Fatalf("dst persistUIState: %v", err)
+	}
+	if err := dst.saveAndActivateConfig(&model.Config{
+		ID: "cfg-baseline", Title: "Baseline Config", Type: model.ConfigTypeBlank,
+		Channels: []model.Channel{{model.KeyName: "Base Ch", model.KeyURL: "http://127.0.0.1/base.ts"}},
+	}, true); err != nil {
+		t.Fatalf("dst saveAndActivateConfig: %v", err)
+	}
+	if _, err := dst.store.ToggleFavorite(model.Channel{
+		model.KeyName: "Base Fav", model.KeyURL: "http://127.0.0.1/base-fav.ts", model.KeyGroupTitle: "Base",
+	}); err != nil {
+		t.Fatalf("dst ToggleFavorite: %v", err)
+	}
+
+	const trials = 50
+	for trial := range trials {
+		trialCfgID := fmt.Sprintf("cfg-trial-%02d", trial)
+		if err := src.saveAndActivateConfig(&model.Config{
+			ID: trialCfgID, Title: fmt.Sprintf("Trial %02d", trial), Type: model.ConfigTypeBlank,
+			Channels: []model.Channel{{
+				model.KeyName: fmt.Sprintf("Trial Ch %02d", trial),
+				model.KeyURL:  fmt.Sprintf("http://127.0.0.1/trial-%02d.ts", trial),
+			}},
+		}, true); err != nil {
+			t.Fatalf("trial %d saveAndActivateConfig: %v", trial, err)
+		}
+
+		sel := store.BackupSelection{
+			Configs:            rng.IntN(2) == 1,
+			Favorites:          rng.IntN(2) == 1,
+			UserProxies:        rng.IntN(2) == 1,
+			Settings:           rng.IntN(2) == 1,
+			FusionCalibrations: rng.IntN(2) == 1,
+			RecentlyPlayed:     rng.IntN(2) == 1,
+			PlaybackProgress:   rng.IntN(2) == 1,
+			BrowserBookmarks:   rng.IntN(2) == 1,
+		}
+		if !sel.Any() {
+			sel.Configs = true
+		}
+
+		backupPath := filepath.Join(tmpDir, fmt.Sprintf("toctou-%02d.json", trial))
+		if err := src.exportBackupToPathWithSelection(backupPath, sel); err != nil {
+			t.Fatalf("trial %d exportBackupToPathWithSelection: %v", trial, err)
+		}
+
+		raw, err := readBackupFile(backupPath)
+		if err != nil {
+			t.Fatalf("trial %d readBackupFile: %v", trial, err)
+		}
+		expectedDigest := sha256.Sum256(raw)
+		if _, err := store.InspectBackupSummary(raw); err != nil {
+			t.Fatalf("trial %d InspectBackupSummary: %v", trial, err)
+		}
+
+		// Mutate a random byte in the previewed backup file before commit.
+		mutated := append([]byte(nil), raw...)
+		pos := rng.IntN(len(mutated))
+		mutated[pos] ^= byte(1 + rng.IntN(255))
+		if err := os.WriteFile(backupPath, mutated, 0o600); err != nil {
+			t.Fatalf("trial %d WriteFile mutated: %v", trial, err)
+		}
+
+		mode := store.BackupRestoreMerge
+		if rng.IntN(2) == 1 {
+			mode = store.BackupRestoreReplace
+		}
+		beforeEpoch := dst.storeEpoch.Load()
+		accepted, _, readErr, importErr := dst.runTrackedBackupImportWithSelection(dst.store, backupPath, mode, sel, expectedDigest)
+		if !accepted {
+			t.Fatalf("trial %d: expected tracked import to run", trial)
+		}
+		if readErr != nil {
+			t.Fatalf("trial %d: readErr = %v, want nil (mutated file is still readable)", trial, readErr)
+		}
+		if !errors.Is(importErr, errBackupFileChangedAfterPreview) {
+			t.Fatalf("trial %d (pos=%d mode=%s): err = %v, want errBackupFileChangedAfterPreview", trial, pos, mode, importErr)
+		}
+		if gotEpoch := dst.storeEpoch.Load(); gotEpoch != beforeEpoch {
+			t.Fatalf("trial %d: storeEpoch advanced from %d to %d despite TOCTOU rejection", trial, beforeEpoch, gotEpoch)
+		}
+		if dst.storeRestorePending.Load() {
+			t.Fatalf("trial %d: storeRestorePending stuck true after TOCTOU rejection", trial)
+		}
+		dst.uiPersistMu.Lock()
+		suspended := dst.uiPersistSuspend
+		dst.uiPersistMu.Unlock()
+		if suspended != 0 {
+			t.Fatalf("trial %d: uiPersistSuspend = %d after TOCTOU rejection, want 0", trial, suspended)
+		}
+	}
+
+	// Verify baseline store data remained 100% untouched across all 50 TOCTOU attempts.
+	cfgs, err := dst.store.ListConfigs()
+	if err != nil {
+		t.Fatalf("dst ListConfigs: %v", err)
+	}
+	if len(cfgs) != 1 || cfgs[0].ID != "cfg-baseline" {
+		t.Fatalf("dst configs modified by TOCTOU attempts: got %d configs", len(cfgs))
+	}
+	favs, err := dst.store.ListFavorites()
+	if err != nil {
+		t.Fatalf("dst ListFavorites: %v", err)
+	}
+	if len(favs) != 1 || favs[0].Channel.Name() != "Base Fav" {
+		t.Fatalf("dst favorites modified by TOCTOU attempts: got %+v", favs)
+	}
+
+	// Escape on the backup scope modal must clear pending path, mode, counts, and SHA-256 digest.
+	t.Run("EscapeClearsPendingPathAndSHA256", func(t *testing.T) {
+		validPath := filepath.Join(tmpDir, "escape-valid.json")
+		if err := src.exportBackupToPathWithSelection(validPath, store.AllBackupSections()); err != nil {
+			t.Fatalf("exportBackupToPathWithSelection: %v", err)
+		}
+		validRaw, err := os.ReadFile(validPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		wantDigest := sha256.Sum256(validRaw)
+		for _, mode := range []store.BackupRestoreMode{store.BackupRestoreMerge, store.BackupRestoreReplace} {
+			a := newTestAppWithStore(t)
+			a.settings.language = "简体中文"
+			oldDialog := backupOpenDialog
+			t.Cleanup(func() { backupOpenDialog = oldDialog })
+			win := new(mygo.Window)
+			jobs := make(chan func(), 8)
+			a.setWindowHooks(windowHooks{
+				settingsWin: func() *mygo.Window { return win },
+				dispatch:    func(fn func()) { jobs <- fn },
+			})
+			backupOpenDialog = func(mygo.OpenDialogOptions) ([]string, error) {
+				return []string{validPath}, nil
+			}
+			a.pickBackupForRestoreAsync(mode)
+			takeUICompletion(t, jobs)()
+			for len(jobs) > 0 {
+				(<-jobs)()
+			}
+			if !a.backupScopeOpen || a.backupScopePendingPath != validPath || !a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != wantDigest {
+				t.Fatalf("mode=%s: pending state not seeded before Escape", mode)
+			}
+			tt := newUITester(t, a.settingsWindowView, 860, 680)
+			tt.Frame()
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			if a.backupScopeOpen || a.backupScopeAction != "" ||
+				a.backupScopePendingPath != "" || a.backupScopePendingMode != "" ||
+				a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != ([32]byte{}) ||
+				a.backupScopeHasCounts || a.backupScopeCounts != (store.BackupRestoreSummary{}) {
+				t.Fatalf("mode=%s: Escape left pending restore state: open=%v path=%q hasSHA=%v",
+					mode, a.backupScopeOpen, a.backupScopePendingPath, a.backupScopeHasSHA256)
+			}
+		}
+	})
+}
+
+func TestSettingsProxyMutationsInvalidateSystemProxyCache(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "简体中文"
+	w := &windowSignals{alive: true}
+	w.appearance.resolvedLang = ui.NewSignal(i18n.LangZhHans)
+	st := newMountedSettingsState(a, w)
+
+	seedCache := func() uint64 {
+		ex := a.playerExtra()
+		ex.sysProxyMu.Lock()
+		if ex.sysProxyCache == nil {
+			ex.sysProxyCache = make(map[string]nativeSysProxyCacheEntry)
+		}
+		ex.sysProxyCache["http://example.com"] = nativeSysProxyCacheEntry{useProxy: true, expiresAt: time.Now().Add(time.Minute), envVer: a.currentPlayerNetEnvVersion()}
+		ex.sysProxyMu.Unlock()
+		return ex.netEnvVersion.Load()
+	}
+	assertInvalidated := func(label string, prevVer uint64) {
+		t.Helper()
+		ex := a.playerExtra()
+		if got := ex.netEnvVersion.Load(); got <= prevVer {
+			t.Fatalf("%s: netEnvVersion did not increment (prev=%d got=%d)", label, prevVer, got)
+		}
+		ex.sysProxyMu.Lock()
+		n := len(ex.sysProxyCache)
+		ex.sysProxyMu.Unlock()
+		if n != 0 {
+			t.Fatalf("%s: sysProxyCache not cleared (len=%d)", label, n)
+		}
+	}
+
+	// 1. System proxy toggle
+	v := seedCache()
+	a.settingsCommit(st, func() { a.settings.useSystemHTTPProxy = !a.settings.useSystemHTTPProxy })
+	assertInvalidated("useSystemHTTPProxy toggle", v)
+
+	// 2. Custom proxy enable + custom proxy URL draft + custom proxy type
+	v = seedCache()
+	a.settingsCommit(st, func() { a.settings.useCustomProxy = true })
+	assertInvalidated("useCustomProxy toggle", v)
+
+	v = seedCache()
+	st.customProxyAddr.Set("127.0.0.1:7890")
+	st.applyCustomProxyAddrDraft()
+	assertInvalidated("applyCustomProxyAddrDraft", v)
+
+	v = seedCache()
+	nextProxyType := "HTTP"
+	if a.settings.customProxyType == nextProxyType {
+		nextProxyType = "SOCKS5"
+	}
+	a.settingsCommit(st, func() { a.settings.customProxyType = nextProxyType })
+	assertInvalidated("customProxyType change", v)
+
+	// 3. Named user proxy add, select, edit, delete
+	v = seedCache()
+	a.proxyFormName, a.proxyFormType, a.proxyFormHost, a.proxyFormPort = "HK", "HTTP", "127.0.0.1", "9090"
+	a.saveUserProxyForm()
+	assertInvalidated("saveUserProxyForm add", v)
+	if len(a.userProxies) == 0 {
+		t.Fatal("expected named proxy to be saved")
+	}
+	pid := a.userProxies[0].ID
+
+	v = seedCache()
+	a.settingsCommit(st, func() {
+		a.settings.selectProxyID = pid
+		a.settings.useCustomProxy = true
+		a.applySelectProxySetting()
+	})
+	assertInvalidated("selectProxyID / applySelectProxySetting", v)
+
+	v = seedCache()
+	a.proxyEditID = pid
+	a.proxyFormName, a.proxyFormType, a.proxyFormHost, a.proxyFormPort = "HK-2", "SOCKS5", "127.0.0.1", "9091"
+	a.saveUserProxyForm()
+	assertInvalidated("saveUserProxyForm edit", v)
+
+	v = seedCache()
+	a.applyDeletedProxy(pid, nil, nil)
+	assertInvalidated("applyDeletedProxy", v)
+
+	// 4. Play / preview timeout changes
+	v = seedCache()
+	a.settingsCommit(st, func() { a.settings.playTimeout = a.settings.playTimeout + 1 })
+	assertInvalidated("playTimeout change", v)
+
+	v = seedCache()
+	a.settingsCommit(st, func() { a.settings.previewTimeout = a.settings.previewTimeout + 1 })
+	assertInvalidated("previewTimeout change", v)
+
+	// 5. Reset settings
+	v = seedCache()
+	a.performResetSettings()
+	assertInvalidated("performResetSettings", v)
+
+	// 6. Backup restore (Settings & UserProxies)
+	v = seedCache()
+	a.applyRestoredBackupStateWithSelection(store.BackupRestoreMerge, store.BackupSelection{Settings: true}, store.BackupRestoreSummary{Settings: 1})
+	assertInvalidated("applyRestoredBackupStateWithSelection(Settings)", v)
+
+	v = seedCache()
+	a.applyRestoredBackupStateWithSelection(store.BackupRestoreMerge, store.BackupSelection{UserProxies: true}, store.BackupRestoreSummary{UserProxies: 1})
+	assertInvalidated("applyRestoredBackupStateWithSelection(UserProxies)", v)
+}
+
+func TestApplyDeletedProxySkipsUnusedClonesAndStripsSubChannels(t *testing.T) {
+	a := newApp()
+	a.userProxies = []model.UserProxy{
+		{ID: "proxy-del", Name: "Del", Type: "HTTP", Host: "127.0.0.1", Port: "8080"},
+		{ID: "proxy-keep", Name: "Keep", Type: "HTTP", Host: "127.0.0.1", Port: "8081"},
+	}
+
+	chUntouched := model.Channel{model.KeyName: "Plain", model.KeyURL: "http://127.0.0.1/plain.ts"}
+	chOther := model.Channel{model.KeyName: "Other", model.KeyURL: "http://127.0.0.1/other.ts", model.KeySourceProxyID: "proxy-keep"}
+	chDirect := model.Channel{model.KeyName: "Direct", model.KeyURL: "http://127.0.0.1/direct.ts", model.KeySourceProxyID: "proxy-del"}
+	chNested := model.Channel{model.KeyName: "Nested", model.KeyURL: "http://127.0.0.1/nested.ts"}
+	chNested.SetSubChannels([]model.Channel{
+		{model.KeyName: "SubDel", model.KeyURL: "http://127.0.0.1/s1.ts", model.KeySourceProxyID: "proxy-del"},
+		{model.KeyName: "SubKeep", model.KeyURL: "http://127.0.0.1/s2.ts", model.KeySourceProxyID: "proxy-keep"},
+	})
+	chEscaped := model.Channel{
+		model.KeyName:        "Escaped",
+		model.KeyURL:         "http://127.0.0.1/esc.ts",
+		model.KeySubChannels: `[{"name":"EscSub","url":"http://127.0.0.1/es.ts","source_proxy_id":"\u0070roxy-del"}]`,
+	}
+	cfg := &model.Config{
+		ID:       "cfg-mem",
+		Title:    "Mem",
+		Type:     model.ConfigTypeBlank,
+		Channels: []model.Channel{chUntouched, chOther, chDirect, chNested, chEscaped},
+	}
+	a.configs = []*model.Config{cfg}
+
+	favDel := model.Favorite{Key: "f-del", Channel: model.Channel{model.KeyName: "FavDel", model.KeyURL: "http://127.0.0.1/fd.ts", model.KeySourceProxyID: "proxy-del"}}
+	favKeep := model.Favorite{Key: "f-keep", Channel: model.Channel{model.KeyName: "FavKeep", model.KeyURL: "http://127.0.0.1/fk.ts", model.KeySourceProxyID: "proxy-keep"}}
+	a.favorites = []model.Favorite{favDel, favKeep}
+	prevFavsView := a.favorites[:len(a.favorites):len(a.favorites)]
+
+	a.recentPlayed = []model.RecentlyPlay{
+		{Key: "r-del", Channel: model.Channel{model.KeyName: "RecDel", model.KeyURL: "http://127.0.0.1/rd.ts", model.KeySourceProxyID: "proxy-del"}},
+		{Key: "r-keep", Channel: model.Channel{model.KeyName: "RecKeep", model.KeyURL: "http://127.0.0.1/rk.ts", model.KeySourceProxyID: "proxy-keep"}},
+	}
+
+	a.applyDeletedProxy("proxy-del", nil, nil)
+
+	// Untouched channels were not unnecessarily cloned (underlying map identity preserved).
+	chUntouched["__sentinel__"] = "same"
+	if cfg.Channels[0]["__sentinel__"] != "same" {
+		t.Fatal("untouched channel was cloned unnecessarily")
+	}
+	delete(chUntouched, "__sentinel__")
+	chOther["__sentinel__"] = "same"
+	if cfg.Channels[1]["__sentinel__"] != "same" {
+		t.Fatal("other-proxy channel was cloned unnecessarily")
+	}
+	delete(chOther, "__sentinel__")
+
+	// Direct, nested sub-channel, and unicode-escaped sub-channel proxy IDs were stripped.
+	if got := cfg.Channels[2][model.KeySourceProxyID]; got != "" {
+		t.Fatalf("direct channel proxy ID not stripped: %q", got)
+	}
+	if chDirect[model.KeySourceProxyID] != "proxy-del" {
+		t.Fatal("original direct channel map mutated in place instead of copy-on-write")
+	}
+	nestedSubs := cfg.Channels[3].SubChannels()
+	if len(nestedSubs) != 2 || nestedSubs[0][model.KeySourceProxyID] != "" || nestedSubs[1][model.KeySourceProxyID] != "proxy-keep" {
+		t.Fatalf("nested sub-channel proxy stripping mismatch: %+v", nestedSubs)
+	}
+	escSubs := cfg.Channels[4].SubChannels()
+	if len(escSubs) != 1 || escSubs[0][model.KeySourceProxyID] != "" {
+		t.Fatalf("unicode-escaped sub-channel proxy ID not stripped: %+v", escSubs)
+	}
+	if a.favorites[0].Channel[model.KeySourceProxyID] != "" || a.favorites[1].Channel[model.KeySourceProxyID] != "proxy-keep" {
+		t.Fatalf("favorites proxy stripping mismatch: %+v", a.favorites)
+	}
+	if prevFavsView[0].Channel[model.KeySourceProxyID] != "proxy-del" {
+		t.Fatal("applyDeletedProxy mutated pre-existing a.favorites slice backing array in place")
+	}
+	if a.recentPlayed[0].Channel[model.KeySourceProxyID] != "" || a.recentPlayed[1].Channel[model.KeySourceProxyID] != "proxy-keep" {
+		t.Fatalf("recentPlayed proxy stripping mismatch: %+v", a.recentPlayed)
 	}
 }

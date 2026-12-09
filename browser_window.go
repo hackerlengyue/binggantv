@@ -219,16 +219,12 @@ type browserTab struct {
 	displayTitleHome string
 	displayTitleVal  string
 
-	// Memoized playable and primary counts, keyed by (collectorRev, collectorTotal).
-
 	// Memoized sorted sniffer drawer list and keys, keyed by (collectorRev, collectorTotal, filter).
-	drawerCacheRev      uint64
-	drawerCacheTotal    int
-	drawerCacheFilter   string
-	drawerCacheCards    []browserSnifferCard
-	drawerCacheChanKeys []string
-	drawerCacheChanLang i18n.Lang
-	drawerCacheOK       bool
+	drawerCacheRev    uint64
+	drawerCacheTotal  int
+	drawerCacheFilter string
+	drawerCacheCards  []browserSnifferCard
+	drawerCacheOK     bool
 }
 
 // browserWindowState holds everything one browser window shows. mu guards the tab list, the
@@ -268,11 +264,16 @@ type browserWindowState struct {
 	historyQuery        string
 	historyFocusPending bool
 	historyClearConfirm bool
-	historyFilterRev    uint64
+	historyFilterKey    browserHistoryIndexKey
 	historyFilterQuery  string
 	historyFilterDayKey int64
 	historyFilterZone   *time.Location
 	historyFiltered     []browserHistoryListItem
+	historyIndexValid   bool
+	historyIndexKey     browserHistoryIndexKey
+	historyIndexDayKey  int64
+	historyIndexZone    *time.Location
+	historySearchIndex  []browserHistorySearchEntry
 
 	// Device-local User-Agent switcher & browser preference state (excluded from v2 backups).
 	uaPreset         string
@@ -4788,6 +4789,21 @@ type browserHistoryListItem struct {
 	timeLabel  string
 }
 
+type browserHistoryIndexKey struct {
+	rev   uint64
+	ptr   *model.BrowserHistoryEntry
+	count int
+}
+
+type browserHistorySearchEntry struct {
+	displayURL      string
+	lowerTitle      string
+	lowerHost       string
+	lowerDisplayURL string
+	groupKey        string
+	timeLabel       string
+}
+
 func browserHistoryDayKey(t time.Time) int64 {
 	return int64(t.Year())*10000 + int64(t.Month())*100 + int64(t.Day())
 }
@@ -4805,40 +4821,92 @@ func browserHistoryGroupAndTime(visitedAt, now time.Time) (groupKey string, time
 	}
 }
 
+func (st *browserWindowState) historyIndexKeyLocked() browserHistoryIndexKey {
+	var ptr *model.BrowserHistoryEntry
+	if len(st.history) > 0 {
+		ptr = &st.history[0]
+	}
+	return browserHistoryIndexKey{rev: st.historyRev, ptr: ptr, count: len(st.history)}
+}
+
+func (st *browserWindowState) historySearchIndexLocked(key browserHistoryIndexKey, now time.Time, dayKey int64) []browserHistorySearchEntry {
+	loc := now.Location()
+	if !st.historyIndexValid || st.historyIndexKey != key {
+		var idx []browserHistorySearchEntry
+		if len(st.history) > 0 {
+			idx = make([]browserHistorySearchEntry, len(st.history))
+			for i, entry := range st.history {
+				displayURL := redactDisplayURL(store.RedactBrowserDisplayURL(entry.URL))
+				groupKey, timeLabel := browserHistoryGroupAndTime(entry.VisitedAt, now)
+				idx[i] = browserHistorySearchEntry{
+					displayURL:      displayURL,
+					lowerTitle:      strings.ToLower(entry.Title),
+					lowerHost:       strings.ToLower(entry.Host),
+					lowerDisplayURL: strings.ToLower(displayURL),
+					groupKey:        groupKey,
+					timeLabel:       timeLabel,
+				}
+			}
+		}
+		st.historySearchIndex = idx
+		st.historyIndexKey = key
+		st.historyIndexDayKey = dayKey
+		st.historyIndexZone = loc
+		st.historyIndexValid = true
+		return idx
+	}
+	if st.historyIndexDayKey != dayKey || st.historyIndexZone != loc {
+		for i, entry := range st.history {
+			groupKey, timeLabel := browserHistoryGroupAndTime(entry.VisitedAt, now)
+			st.historySearchIndex[i].groupKey = groupKey
+			st.historySearchIndex[i].timeLabel = timeLabel
+		}
+		st.historyIndexDayKey = dayKey
+		st.historyIndexZone = loc
+	}
+	return st.historySearchIndex
+}
+
 func (st *browserWindowState) filteredBrowserHistoryItems(now time.Time) []browserHistoryListItem {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	dayKey := browserHistoryDayKey(now)
+	indexKey := st.historyIndexKeyLocked()
 	q := strings.ToLower(strings.TrimSpace(st.historyQuery))
-	if st.historyFilterRev == st.historyRev && st.historyFilterQuery == q && st.historyFilterDayKey == dayKey && st.historyFilterZone == now.Location() && st.historyFiltered != nil {
+	if st.historyFilterKey == indexKey && st.historyFilterQuery == q && st.historyFilterDayKey == dayKey && st.historyFilterZone == now.Location() && st.historyFiltered != nil {
 		return st.historyFiltered
 	}
-	items := make([]browserHistoryListItem, 0, len(st.history)+3)
+	index := st.historySearchIndexLocked(indexKey, now, dayKey)
+	var items []browserHistoryListItem
+	if q == "" && len(st.history) > 0 {
+		items = make([]browserHistoryListItem, 0, len(st.history)+3)
+	}
 	lastGroup := ""
-	for _, entry := range st.history {
-		displayURL := redactDisplayURL(store.RedactBrowserDisplayURL(entry.URL))
-		if q != "" {
-			if !strings.Contains(strings.ToLower(entry.Title), q) &&
-				!strings.Contains(strings.ToLower(entry.Host), q) &&
-				!strings.Contains(strings.ToLower(displayURL), q) {
-				continue
-			}
+	for i := range st.history {
+		cached := &index[i]
+		if q != "" &&
+			!strings.Contains(cached.lowerTitle, q) &&
+			!strings.Contains(cached.lowerHost, q) &&
+			!strings.Contains(cached.lowerDisplayURL, q) {
+			continue
 		}
-		groupKey, timeLabel := browserHistoryGroupAndTime(entry.VisitedAt, now)
-		if groupKey != lastGroup {
+		if cached.groupKey != lastGroup {
 			items = append(items, browserHistoryListItem{
 				isHeader:  true,
-				headerKey: groupKey,
+				headerKey: cached.groupKey,
 			})
-			lastGroup = groupKey
+			lastGroup = cached.groupKey
 		}
 		items = append(items, browserHistoryListItem{
-			entry:      entry,
-			displayURL: displayURL,
-			timeLabel:  timeLabel,
+			entry:      st.history[i],
+			displayURL: cached.displayURL,
+			timeLabel:  cached.timeLabel,
 		})
 	}
-	st.historyFilterRev = st.historyRev
+	if items == nil {
+		items = []browserHistoryListItem{}
+	}
+	st.historyFilterKey = indexKey
 	st.historyFilterQuery = q
 	st.historyFilterDayKey = dayKey
 	st.historyFilterZone = now.Location()
@@ -5462,15 +5530,6 @@ func newBrowserPlaybackCookieJarWithContext(session []mygo.Cookie, siteCtx brows
 	}
 	jar.cookies = cookies
 	return jar
-}
-
-func (j *browserPlaybackCookieJar) isEmpty() bool {
-	if j == nil {
-		return true
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return len(j.cookies) == 0
 }
 
 // Cookies returns the cookies a request to u carries, longest path first, as
@@ -7195,6 +7254,22 @@ type browserTabUIInit struct {
 	zoom                                                                  float64
 }
 
+func browserTabInitLocked(tab *browserTab, trPlain func(string) string) browserTabUIInit {
+	return browserTabUIInit{
+		title:        browserTabDisplayTitle(tab, trPlain),
+		address:      tab.addressInput,
+		pageURL:      tab.url,
+		attachErr:    tab.attachErr,
+		loading:      tab.loading,
+		muted:        tab.muted,
+		canGoBack:    tab.canGoBack,
+		canGoForward: tab.canGoForward,
+		stopped:      tab.stopped,
+		hasView:      tab.webView != nil && !tab.webView.IsDestroyed(),
+		zoom:         browserTabZoomLocked(tab),
+	}
+}
+
 func newBrowserTabUI(init browserTabUIInit) *browserTabUI {
 	return &browserTabUI{
 		title:        ui.NewSignal(init.title),
@@ -7309,22 +7384,10 @@ func (a *app) newBrowserUI(w *windowSignals, st *browserWindowState, tr func(str
 	web := make([]browserWebViewItem, 0, len(st.tabs))
 	tabInits := make(map[string]browserTabUIInit, len(st.tabs))
 	for _, tab := range st.tabs {
-		hasView := tab.webView != nil && !tab.webView.IsDestroyed()
-		tabInits[tab.id] = browserTabUIInit{
-			title:        browserTabDisplayTitle(tab, trPlain),
-			address:      tab.addressInput,
-			pageURL:      tab.url,
-			attachErr:    tab.attachErr,
-			loading:      tab.loading,
-			muted:        tab.muted,
-			canGoBack:    tab.canGoBack,
-			canGoForward: tab.canGoForward,
-			stopped:      tab.stopped,
-			hasView:      hasView,
-			zoom:         browserTabZoomLocked(tab),
-		}
+		init := browserTabInitLocked(tab, trPlain)
+		tabInits[tab.id] = init
 		ids = append(ids, tab.id)
-		if hasView {
+		if init.hasView {
 			web = append(web, browserWebViewItem{ID: tab.id, View: tab.webView, Gen: tab.viewGen})
 		}
 	}
@@ -7474,38 +7537,13 @@ func (rt *browserUI) ensureTabUI(tab *browserTab) {
 	}
 	st := rt.st
 	st.mu.Lock()
-	hasView := tab.webView != nil && !tab.webView.IsDestroyed()
-	init := browserTabUIInit{
-		title:        browserTabDisplayTitle(tab, func(key string) string { return i18n.T(rt.app.settings.language, key) }),
-		address:      tab.addressInput,
-		pageURL:      tab.url,
-		attachErr:    tab.attachErr,
-		loading:      tab.loading,
-		muted:        tab.muted,
-		canGoBack:    tab.canGoBack,
-		canGoForward: tab.canGoForward,
-		stopped:      tab.stopped,
-		hasView:      hasView,
-		zoom:         browserTabZoomLocked(tab),
-	}
+	init := browserTabInitLocked(tab, func(key string) string { return i18n.T(rt.app.settings.language, key) })
 	st.mu.Unlock()
 	init.bookmarked = rt.app.browserTabIsBookmarked(st, tab)
 	rt.tabUIs[tab.id] = newBrowserTabUI(init)
 }
 
-// focusFindInput focuses the mounted find field and selects its text.
-func (rt *browserUI) focusFindInput() {
-	el := rt.findEl
-	if el == nil || !el.Valid() {
-		return
-	}
-	el.Focus()
-	el.SetTextSelection(0, math.MaxInt)
-}
-
-// focusAddressInput focuses the mounted address field and selects its text.
-func (rt *browserUI) focusAddressInput(selectAll bool) {
-	el := rt.addressEl
+func focusBrowserInput(el *ui.TextInputElement, selectAll bool) {
 	if el == nil || !el.Valid() {
 		return
 	}
@@ -7515,17 +7553,11 @@ func (rt *browserUI) focusAddressInput(selectAll bool) {
 	}
 }
 
-func sameBrowserWebViews(a, b []browserWebViewItem) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+// focusFindInput focuses the mounted find field and selects its text.
+func (rt *browserUI) focusFindInput() { focusBrowserInput(rt.findEl, true) }
+
+// focusAddressInput focuses the mounted address field and selects its text.
+func (rt *browserUI) focusAddressInput(selectAll bool) { focusBrowserInput(rt.addressEl, selectAll) }
 
 // sameBrowserSnifferCards compares the cards by identity and by every field the
 // drawer renders: the collector may enrich a stream in place under the same
@@ -7612,16 +7644,11 @@ func (rt *browserUI) sync() {
 	prefsReady := st.browserPrefsReadyLocked(app.storeEpoch.Load()) && !app.storeRestorePending.Load()
 	addressFocus := st.addressFocus
 	type tabSnap struct {
-		tab                                    *browserTab
-		tabUI                                  *browserTabUI
-		title                                  string
-		address                                string
-		url                                    string
-		attach                                 string
-		loading, muted, back, forward, stopped bool
-		zoom                                   float64
-		viewGen                                uint64
-		webView                                *mygo.WebView
+		tab     *browserTab
+		tabUI   *browserTabUI
+		init    browserTabUIInit
+		viewGen uint64
+		webView *mygo.WebView
 	}
 	snaps := make([]tabSnap, 0, len(st.tabs))
 	for _, tab := range st.tabs {
@@ -7632,11 +7659,8 @@ func (rt *browserUI) sync() {
 		}
 		snaps = append(snaps, tabSnap{
 			tab: tab, tabUI: tabUI,
-			title:   browserTabDisplayTitle(tab, trPlain),
-			address: tab.addressInput, url: tab.url, attach: tab.attachErr,
-			loading: tab.loading, muted: tab.muted, back: tab.canGoBack, forward: tab.canGoForward,
-			stopped: tab.stopped,
-			zoom:    browserTabZoomLocked(tab), viewGen: tab.viewGen, webView: tab.webView,
+			init:    browserTabInitLocked(tab, trPlain),
+			viewGen: tab.viewGen, webView: tab.webView,
 		})
 	}
 	// Drop the projections of closed tabs: without this the map keeps a
@@ -7696,23 +7720,22 @@ func (rt *browserUI) sync() {
 	web := make([]browserWebViewItem, 0, len(snaps))
 	for _, snap := range snaps {
 		ids = append(ids, snap.tab.id)
-		uiTab := snap.tabUI
-		setSignal(uiTab.title, snap.title)
+		uiTab, init := snap.tabUI, snap.init
+		setSignal(uiTab.title, init.title)
 		if addressFocus != snap.tab.id {
-			setSignal(uiTab.address, snap.address)
+			setSignal(uiTab.address, init.address)
 		}
-		setSignal(uiTab.pageURL, snap.url)
-		setSignal(uiTab.loading, snap.loading)
-		setSignal(uiTab.muted, snap.muted)
-		setSignal(uiTab.canGoBack, snap.back)
-		setSignal(uiTab.canGoForward, snap.forward)
-		setSignal(uiTab.zoom, snap.zoom)
-		setSignal(uiTab.attachErr, snap.attach)
-		setSignal(uiTab.stopped, snap.stopped)
-		hasView := snap.webView != nil && !snap.webView.IsDestroyed()
-		setSignal(uiTab.hasView, hasView)
+		setSignal(uiTab.pageURL, init.pageURL)
+		setSignal(uiTab.loading, init.loading)
+		setSignal(uiTab.muted, init.muted)
+		setSignal(uiTab.canGoBack, init.canGoBack)
+		setSignal(uiTab.canGoForward, init.canGoForward)
+		setSignal(uiTab.zoom, init.zoom)
+		setSignal(uiTab.attachErr, init.attachErr)
+		setSignal(uiTab.stopped, init.stopped)
+		setSignal(uiTab.hasView, init.hasView)
 		setSignal(uiTab.bookmarked, app.browserTabIsBookmarked(st, snap.tab))
-		if hasView {
+		if init.hasView {
 			// The native page's identity is (tab, view generation): navigation
 			// generations are deliberately absent, so traveling within a page
 			// (even a cross-document commit in the same view) never remounts or
@@ -7723,7 +7746,7 @@ func (rt *browserUI) sync() {
 	if !slices.Equal(rt.tabs.Peek(), ids) {
 		rt.tabs.Set(ids)
 	}
-	if !sameBrowserWebViews(rt.webViews.Peek(), web) {
+	if !slices.Equal(rt.webViews.Peek(), web) {
 		rt.webViews.Set(web)
 	}
 	if !sameBrowserSnifferCards(rt.sniffer.Peek(), cards) {
@@ -7825,13 +7848,7 @@ func (a *app) mountBrowser(w *windowSignals) {
 		a.ensureBrowserPrefs(st)
 	})
 
-	a.watchWindowUI(w, changeAppearance|changeShortcuts, func() {
-		if !rt.alive {
-			return
-		}
-		rt.sync()
-	})
-	a.watchWindowUI(w, changeSettings, func() {
+	a.watchWindowUI(w, changeAppearance|changeShortcuts|changeSettings, func() {
 		if !rt.alive {
 			return
 		}
@@ -7855,9 +7872,7 @@ func (a *app) mountBrowser(w *windowSignals) {
 	a.bindBrowserWindowShortcuts(w, st, rt)
 	a.mountToastFor(w)
 
-	ui.Current().Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-		return s.Background(tk.BgLayout)
-	}))
+	ui.Current().Root().Style(browserLayoutBgStyle())
 	ui.Row().Key("browser-win-root").Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Key("browser-win-main").Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0)).Children(func() {
 			rt.renderTabBar()
@@ -7912,12 +7927,13 @@ func (a *app) registerBrowserWindowShortcuts(w *windowSignals, st *browserWindow
 			}
 		}
 	}
-	ui.Shortcut(ui.Cmd, ui.KeyT, once(func() { a.browserNewTabFocusAddress(st) }))
-	ui.Shortcut(ui.Cmd, ui.KeyW, once(func() {
-		if !a.closeActiveBrowserTab(st) {
-			a.closeBrowserWindow()
+	noText := func(fn func()) func() {
+		return func() {
+			if !c.FocusTakesText() {
+				fn()
+			}
 		}
-	}))
+	}
 	focusAddress := func() {
 		browserSurfaceFocus(st.hostWindow())
 		st.mu.Lock()
@@ -7927,7 +7943,6 @@ func (a *app) registerBrowserWindowShortcuts(w *windowSignals, st *browserWindow
 		st.mu.Unlock()
 		rt.focusAddressInput(true)
 	}
-	ui.Shortcut(ui.Cmd, ui.KeyL, focusAddress)
 	quickPlayBinding := ShortcutBinding{}
 	if a.shortcutRecordingID == "" {
 		if b := a.shortcutReg().BindingFor("main.open_quick_play"); !b.IsEmpty() && b != browserAddressBarShortcut {
@@ -7936,69 +7951,17 @@ func (a *app) registerBrowserWindowShortcuts(w *windowSignals, st *browserWindow
 		}
 	}
 	rt.quickPlayBound = quickPlayBinding
-	if quickPlayBinding != (ShortcutBinding{Mods: ui.Alt, Key: ui.KeyD}) {
-		ui.Shortcut(ui.Alt, ui.KeyD, focusAddress)
-	}
-	if quickPlayBinding != (ShortcutBinding{Key: ui.KeyF6}) {
-		ui.Shortcut(0, ui.KeyF6, focusAddress)
-	}
-	ui.Shortcut(ui.Cmd, ui.KeyR, once(func() { a.browserReload(st, st.activeTab()) }))
-	if quickPlayBinding != (ShortcutBinding{Key: ui.KeyF5}) {
-		ui.Shortcut(0, ui.KeyF5, once(func() { a.browserReloadPage(st, st.activeTab(), false) }))
-	}
+
 	reloadIgnoringCache := once(func() { a.browserReloadPage(st, st.activeTab(), true) })
-	for _, sc := range []struct {
-		m ui.Modifiers
-		k ui.Key
-	}{{ui.Cmd | ui.Shift, ui.KeyR}, {ui.Shift, ui.KeyF5}, {ui.Ctrl, ui.KeyF5}} {
-		ui.Shortcut(sc.m, sc.k, reloadIgnoringCache)
-	}
 	back := func() { a.browserGoBack(st, st.activeTab()) }
 	forward := func() { a.browserGoForward(st, st.activeTab()) }
-	noText := func(fn func()) func() {
-		return func() {
-			if !c.FocusTakesText() {
-				fn()
-			}
-		}
-	}
-	ui.Shortcut(ui.Cmd, ui.KeyBracketLeft, back)
-	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, forward)
-	ui.Shortcut(ui.Alt, ui.KeyLeft, noText(back))
-	ui.Shortcut(ui.Alt, ui.KeyRight, noText(forward))
-	ui.Shortcut(0, ui.KeyBack, back)
-	ui.Shortcut(0, ui.KeyForward, forward)
-	ui.Shortcut(ui.Cmd, ui.KeyD, once(func() {
-		if tab := st.activeTab(); tab != nil && strings.TrimSpace(tab.url) != "" {
-			a.browserToggleBookmark(st, tab)
-		}
-	}))
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyS, once(func() { st.setShowSniffer(!st.showSniffer) }))
-	ui.Shortcut(ui.Cmd, ui.KeyY, once(func() { a.browserToggleHistoryDrawer(st) }))
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyU, once(func() { a.browserToggleUAPopover(st, st.activeTab()) }))
-	// Zoom in / out / reset (per-tab, clamped 50%..200%).
 	zoomIn := func() { a.browserZoomBy(st, st.activeTab(), browserZoomStep) }
-	ui.Shortcut(ui.Cmd, ui.KeyEqual, zoomIn)
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyEqual, zoomIn)
-	ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { a.browserZoomBy(st, st.activeTab(), -browserZoomStep) })
-	ui.Shortcut(ui.Cmd, ui.Key0, func() { a.browserResetZoom(st, st.activeTab()) })
-	// Direct tab switching (Cmd+1..8) and next/previous tab navigation.
-	for i, key := range [browser.MaxTabs]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8} {
-		idx := i
-		ui.Shortcut(ui.Cmd, key, func() { a.browserActivateTabByIndex(st, idx) })
-	}
 	nextTab := func() { a.browserStepTab(st, 1) }
 	prevTab := func() { a.browserStepTab(st, -1) }
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, nextTab)
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, prevTab)
-	ui.Shortcut(ui.Ctrl, ui.KeyTab, nextTab)
-	ui.Shortcut(ui.Ctrl|ui.Shift, ui.KeyTab, prevTab)
-	ui.Shortcut(ui.Cmd, ui.KeyF, func() { a.browserOpenFind(st) })
 	stepFind := func(backward, openIfClosed bool) func() {
 		return func() {
 			st.mu.Lock()
-			open := st.findOpen
-			hasQuery := strings.TrimSpace(st.findQuery) != ""
+			open, hasQuery := st.findOpen, strings.TrimSpace(st.findQuery) != ""
 			st.mu.Unlock()
 			if open && hasQuery {
 				a.browserRunFind(st, mygo.FindOptions{FindNext: true, Backward: backward})
@@ -8007,11 +7970,67 @@ func (a *app) registerBrowserWindowShortcuts(w *windowSignals, st *browserWindow
 			}
 		}
 	}
-	ui.Shortcut(ui.Cmd, ui.KeyG, stepFind(false, false))
-	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, stepFind(true, false))
-	ui.Shortcut(0, ui.KeyF3, stepFind(false, true))
-	ui.Shortcut(ui.Shift, ui.KeyF3, stepFind(true, true))
-	ui.Shortcut(0, ui.KeyEscape, once(func() { a.browserEscapeOrStop(st) }))
+
+	type browserShortcutSpec struct {
+		mods           ui.Modifiers
+		key            ui.Key
+		yieldQuickPlay bool
+		fn             func()
+	}
+	for _, sc := range []browserShortcutSpec{
+		{ui.Cmd, ui.KeyT, false, once(func() { a.browserNewTabFocusAddress(st) })},
+		{ui.Cmd, ui.KeyW, false, once(func() {
+			if !a.closeActiveBrowserTab(st) {
+				a.closeBrowserWindow()
+			}
+		})},
+		{ui.Cmd, ui.KeyL, false, focusAddress},
+		{ui.Alt, ui.KeyD, true, focusAddress},
+		{0, ui.KeyF6, true, focusAddress},
+		{ui.Cmd, ui.KeyR, false, once(func() { a.browserReload(st, st.activeTab()) })},
+		{0, ui.KeyF5, true, once(func() { a.browserReloadPage(st, st.activeTab(), false) })},
+		{ui.Cmd | ui.Shift, ui.KeyR, false, reloadIgnoringCache},
+		{ui.Shift, ui.KeyF5, false, reloadIgnoringCache},
+		{ui.Ctrl, ui.KeyF5, false, reloadIgnoringCache},
+		{ui.Cmd, ui.KeyBracketLeft, false, back},
+		{ui.Cmd, ui.KeyBracketRight, false, forward},
+		{ui.Alt, ui.KeyLeft, false, noText(back)},
+		{ui.Alt, ui.KeyRight, false, noText(forward)},
+		{0, ui.KeyBack, false, back},
+		{0, ui.KeyForward, false, forward},
+		{ui.Cmd, ui.KeyD, false, once(func() {
+			if tab := st.activeTab(); tab != nil && strings.TrimSpace(tab.url) != "" {
+				a.browserToggleBookmark(st, tab)
+			}
+		})},
+		{ui.Cmd | ui.Shift, ui.KeyS, false, once(func() { st.setShowSniffer(!st.showSniffer) })},
+		{ui.Cmd, ui.KeyY, false, once(func() { a.browserToggleHistoryDrawer(st) })},
+		{ui.Cmd | ui.Shift, ui.KeyU, false, once(func() { a.browserToggleUAPopover(st, st.activeTab()) })},
+		{ui.Cmd, ui.KeyEqual, false, zoomIn},
+		{ui.Cmd | ui.Shift, ui.KeyEqual, false, zoomIn},
+		{ui.Cmd, ui.KeyMinus, false, func() { a.browserZoomBy(st, st.activeTab(), -browserZoomStep) }},
+		{ui.Cmd, ui.Key0, false, func() { a.browserResetZoom(st, st.activeTab()) }},
+		{ui.Cmd | ui.Shift, ui.KeyBracketRight, false, nextTab},
+		{ui.Cmd | ui.Shift, ui.KeyBracketLeft, false, prevTab},
+		{ui.Ctrl, ui.KeyTab, false, nextTab},
+		{ui.Ctrl | ui.Shift, ui.KeyTab, false, prevTab},
+		{ui.Cmd, ui.KeyF, false, func() { a.browserOpenFind(st) }},
+		{ui.Cmd, ui.KeyG, false, stepFind(false, false)},
+		{ui.Cmd | ui.Shift, ui.KeyG, false, stepFind(true, false)},
+		{0, ui.KeyF3, false, stepFind(false, true)},
+		{ui.Shift, ui.KeyF3, false, stepFind(true, true)},
+		{0, ui.KeyEscape, false, once(func() { a.browserEscapeOrStop(st) })},
+	} {
+		if sc.yieldQuickPlay && quickPlayBinding == (ShortcutBinding{Mods: sc.mods, Key: sc.key}) {
+			continue
+		}
+		ui.Shortcut(sc.mods, sc.key, sc.fn)
+	}
+	// Direct tab switching (Cmd+1..8).
+	for i, key := range [browser.MaxTabs]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8} {
+		idx := i
+		ui.Shortcut(ui.Cmd, key, func() { a.browserActivateTabByIndex(st, idx) })
+	}
 }
 
 // renderTabBar draws the tab strip integrated into the inset titlebar with drag space,
@@ -8035,10 +8054,7 @@ func (rt *browserUI) renderTabBar() {
 		trailL, trailR := titleBarEdgeInsets(dir, bar, false)
 		padL := max(leadL+trailL+8, 10)
 		padR := max(leadR+trailR+8, 10)
-		ui.Column().Style(
-			s.Width(s.Fill), s.NoShrink(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) }),
-		).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), browserLayoutBgStyle()).Children(func() {
 			ui.Row().Key("bw-tabbar").Style(
 				s.Width(s.Fill), s.Height(barH), s.Padding(0, padR, 0, padL),
 				s.Align(s.Center), s.Gap(4),
@@ -8086,28 +8102,21 @@ func (rt *browserUI) renderTabItem(id string) {
 		}
 	})
 	item := ui.Row().Key("bw-tabitem-"+id).Style(
-		s.Align(s.Center), s.Gap(2), s.Padding(2, 4, 2, 6),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
-		s.Shrink(1), s.MinWidth(0), s.MaxWidth(212),
-		s.BorderWidth(1), activeAttr,
+		s.Align(s.Center), s.Gap(2), s.Padding(2, 4, 2, 6), a9RadiusStyle(),
+		s.Shrink(1), s.MinWidth(0), s.MaxWidth(212), s.BorderWidth(1), activeAttr,
 	)
 	item.OnHover(func(in bool) { tabUI.hovered.Set(in) })
 	item.Children(func() {
 		btn := ui.ButtonBase().Key("bw-tab-"+id).Style(
 			s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Padding(4, 5),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
-			s.Cursor(s.CursorPointer), s.Shrink(1),
-			s.MinWidth(0), s.MaxWidth(176),
+			browserRadiusSMStyle(), s.Cursor(s.CursorPointer), s.Shrink(1), s.MinWidth(0), s.MaxWidth(176),
 		).Label(func() string { return tabUI.title.Get() })
 		btn.Children(func() {
 			ui.Show(tabUI.loading, func() {
 				feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(
 					s.AlignSelf(s.Center), s.NoShrink(true))
 			}, func() {
-				ui.Icon(lucide.Globe()).Style(
-					s.FontSize(12),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
-					s.NoShrink(true))
+				ui.Icon(lucide.Globe()).Style(s.FontSize(12), browserTertiaryTextStyle(), s.NoShrink(true))
 			})
 			ui.Text(func() string { return tabUI.title.Get() }).Style(
 				s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
@@ -8124,27 +8133,18 @@ func (rt *browserUI) renderTabItem(id string) {
 		ui.Show(func() bool {
 			return rt.w.browser.activeTabID.Get() == id || tabUI.hovered.Get()
 		}, func() {
-			lobeStyledActionIcon(lucide.X(), action.ActionIconProps{
-				Variant:   action.ActionIconBorderless,
-				BlockSize: 20,
-				GlyphSize: 11,
-				TitleText: rt.tr("关闭标签页"),
-			}, staticBool(false)).OnClick(func() { rt.app.browserCloseTab(rt.st, id) })
+			browserBorderlessIcon(lucide.X(), 20, 11, rt.tr("关闭标签页"), staticBool(false), func() {
+				rt.app.browserCloseTab(rt.st, id)
+			})
 		})
 	})
 }
 
 func (rt *browserUI) renderNewTabButton() {
 	tabs := rt.tabs
-	lobeStyledActionIcon(lucide.Plus(), action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 24,
-		GlyphSize: 13,
-		TitleText: func() string {
-			return fmt.Sprintf("%s (%d/%d)", i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "新建标签页"),
-				len(tabs.Get()), browser.MaxTabs)
-		},
-	}, func() bool { return len(tabs.Get()) >= browser.MaxTabs }).OnClick(func() {
+	browserBorderlessIcon(lucide.Plus(), 24, 13, func() string {
+		return fmt.Sprintf("%s (%d/%d)", rt.t("新建标签页"), len(tabs.Get()), browser.MaxTabs)
+	}, func() bool { return len(tabs.Get()) >= browser.MaxTabs }, func() {
 		rt.app.browserNewTabFocusAddress(rt.st)
 	})
 }
@@ -8175,6 +8175,31 @@ func (rt *browserUI) activeTabUI() (*browserTabUI, *browserTab) {
 	return rt.tabUIs[id], rt.activeTab(id)
 }
 
+func browserTertiaryTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) })
+}
+func browserLayoutBgStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) })
+}
+func browserRadiusSMStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) })
+}
+func browserBorderSecondaryStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) })
+}
+
+func (rt *browserUI) t(key string) string {
+	return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), key)
+}
+
+func browserBorderlessIcon(icon *ui.SVG, block, glyph float32, title func() string, disabled func() bool, onClick func()) ui.Element {
+	el := lobeStyledActionIcon(icon, action.ActionIconProps{
+		Variant: action.ActionIconBorderless, BlockSize: block, GlyphSize: glyph, TitleText: title,
+	}, disabled)
+	el.OnClick(onClick)
+	return el
+}
+
 func browserToolbarIcon(icon *ui.SVG, props action.ActionIconProps, disabled func() bool) ui.Element {
 	props.Variant = action.ActionIconBorderless
 	props.BlockSize = 28
@@ -8182,25 +8207,112 @@ func browserToolbarIcon(icon *ui.SVG, props action.ActionIconProps, disabled fun
 	return lobeStyledActionIcon(icon, props, disabled)
 }
 
+func browserToolbarBadgeIcon(showBadge func() bool, badgeColor func(*theme.Tokens) s.Color, icon *ui.SVG, title func() string, active func() bool, onClick func()) {
+	ui.DynamicOn(showBadge, func(show bool) {
+		browserBadgeDot(func() bool { return show }, badgeColor, func() {
+			browserToolbarIcon(icon, action.ActionIconProps{
+				TitleText: title, ActiveWhen: active,
+			}, staticBool(false)).OnClick(onClick)
+		})
+	})
+}
+
+func browserBindHoverPress(el ui.Element) (hovered, pressed *ui.Signal[bool]) {
+	hovered = ui.NewSignal(false)
+	pressed = ui.NewSignal(false)
+	el.OnHover(func(in bool) { hovered.Set(in) })
+	el.OnPress(func(down bool) { pressed.Set(down) })
+	return hovered, pressed
+}
+
+func browserBadgePill(text func() string, warning bool) {
+	padV := float32(2)
+	if warning {
+		padV = 1
+	}
+	ui.Box().Style(s.Padding(padV, 6), s.Radius(4), s.NoShrink(true), s.BorderWidth(1),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			if warning {
+				return s.Of(s.Background(tk.WarningBg), s.BorderColor(tk.WarningBorder))
+			}
+			return s.Of(s.Background(tk.PrimaryBg), s.BorderColor(tk.PrimaryBorder))
+		}),
+	).Children(func() {
+		ui.Text(text).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				if warning {
+					return s.TextColor(tk.WarningText)
+				}
+				return s.TextColor(tk.PrimaryText)
+			}))
+	})
+}
+
+func browserUAPresetIcon(preset string) *ui.SVG {
+	switch preset {
+	case browser.UAPresetMobileIOS, browser.UAPresetMobileAndroid:
+		return lucide.Smartphone()
+	case browser.UAPresetCustom:
+		return lucide.SlidersHorizontal()
+	default:
+		return lucide.Monitor()
+	}
+}
+
+func renderBrowserDrawerEmpty(icon *ui.SVG, text func() string) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(32, 18), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
+		if icon != nil {
+			ui.Icon(icon).Style(s.FontSize(22), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }))
+		}
+		ui.Text(text).Style(s.FontSize(12.5), a9DescriptionTextStyle())
+	})
+}
+
+func (rt *browserUI) renderDrawerError(errSig *ui.Signal[string], onRetry func()) {
+	ui.Show(func() bool { return errSig.Get() != "" }, func() {
+		ui.Text(func() string { return errSig.Get() }).Style(s.FontSize(11.5), s.SingleLine(true), a9ErrorTextStyle())
+		ui.Show(func() bool { return rt.app.store != nil }, func() {
+			action.Button(rt.tr("重试"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(onRetry)
+		})
+	})
+}
+
+func renderBrowserDrawerRow[V ui.StringValue](rowKey, btnKey string, label V, onOpen func(), body func(), deleteTitle func() string, onDelete func()) {
+	ui.Row().Key(rowKey).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(2)).Children(func() {
+		open := ui.ButtonBase().Key(btnKey)
+		hovered, pressed := browserBindHoverPress(open)
+		open.Style(
+			s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
+			s.Align(s.Center), s.Gap(8), s.Padding(6, 8), a9RadiusStyle(), s.Cursor(s.CursorPointer),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				switch {
+				case pressed.Get():
+					return s.Background(tk.FillSecondary)
+				case hovered.Get():
+					return s.Background(tk.FillQuaternary)
+				}
+				return s.Attr{}
+			}),
+		).Label(label)
+		open.Children(body)
+		open.OnClick(onOpen)
+		browserBorderlessIcon(lucide.Trash2(), 24, 12, deleteTitle, staticBool(false), onDelete)
+	})
+}
+
 func (rt *browserUI) renderSideDrawer(key string, width float32, icon *ui.SVG, title func() string, headerPad s.Attr, headerExtra func(), onClose func(), body func()) {
 	ui.Box().Style(s.Width(1), s.AlignSelf(s.Stretch), s.NoShrink(true),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Border) }))
 	ui.Column().Key(key).Style(
-		s.Height(s.Fill), s.AlignSelf(s.Stretch), s.MinHeight(0), s.Width(width), s.NoShrink(true),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
+		s.Height(s.Fill), s.AlignSelf(s.Stretch), s.MinHeight(0), s.Width(width), s.NoShrink(true), a9ContainerBgStyle(),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), headerPad, s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-			ui.Icon(icon).Style(s.FontSize(15), s.NoShrink(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
-			ui.Text(title).Style(s.FontSize(14), s.FontWeight(600), s.Grow(1), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
+			ui.Icon(icon).Style(s.FontSize(15), s.NoShrink(true), a9SecondaryTextStyle())
+			ui.Text(title).Style(s.FontSize(14), s.FontWeight(600), s.Grow(1), s.SingleLine(true), a9HeadingTextStyle())
 			if headerExtra != nil {
 				headerExtra()
 			}
-			lobeStyledActionIcon(lucide.X(), action.ActionIconProps{
-				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 13,
-				TitleText: rt.tr("关闭"),
-			}, staticBool(false)).OnClick(onClose)
+			browserBorderlessIcon(lucide.X(), 24, 13, rt.tr("关闭"), staticBool(false), onClose)
 		})
 		body()
 	})
@@ -8215,10 +8327,7 @@ func (rt *browserUI) renderToolbarFor(id string) {
 	st := rt.st
 	tr := rt.tr
 	onStartPage := func() bool { return strings.TrimSpace(tabUI.pageURL.Get()) == "" }
-	ui.Column().Style(
-		s.Width(s.Fill), s.NoShrink(true),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
-	).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), a9ContainerBgStyle()).Children(func() {
 		ui.Row().Key("bw-toolbar").Style(
 			s.Width(s.Fill), s.Padding(8, 16, 8, 12), s.Align(s.Center), s.Gap(6),
 		).Children(func() {
@@ -8231,9 +8340,9 @@ func (rt *browserUI) renderToolbarFor(id string) {
 			browserToolbarIcon(nil, action.ActionIconProps{
 				TitleText: func() string {
 					if tabUI.loading.Get() {
-						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "停止加载")
+						return rt.t("停止加载")
 					}
-					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "刷新页面")
+					return rt.t("刷新页面")
 				},
 				IconSource: func() *ui.SVG {
 					if tabUI.loading.Get() {
@@ -8381,11 +8490,11 @@ func (rt *browserUI) renderToolbarFor(id string) {
 			browserToolbarIcon(nil, action.ActionIconProps{
 				TitleText: func() string {
 					if tabUI.muted.Get() {
-						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "取消静音")
+						return rt.t("取消静音")
 					}
-					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "静音")
+					return rt.t("静音")
 				},
-				ActiveWhen: func() bool { return tabUI.muted.Get() },
+				ActiveWhen: tabUI.muted.Get,
 				IconSource: func() *ui.SVG {
 					if tabUI.muted.Get() {
 						return lucide.VolumeX()
@@ -8402,12 +8511,12 @@ func (rt *browserUI) renderToolbarFor(id string) {
 			rt.renderUASwitcher()
 
 			browserToolbarIcon(lucide.Star(), action.ActionIconProps{
-				ActiveWhen: func() bool { return tabUI.bookmarked.Get() },
+				ActiveWhen: tabUI.bookmarked.Get,
 				TitleText: func() string {
 					if tabUI.bookmarked.Get() {
-						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "取消收藏")
+						return rt.t("取消收藏")
 					}
-					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "添加书签")
+					return rt.t("添加书签")
 				},
 			}, func() bool { return onStartPage() || (rt.app.store != nil && rt.bookmarkBusy.Get()) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				if tabUI.bookmarked.Get() && !onStartPage() {
@@ -8416,39 +8525,30 @@ func (rt *browserUI) renderToolbarFor(id string) {
 				return s.Attr{}
 			})).OnClick(func() { rt.app.browserToggleBookmark(st, tab) })
 
-			ui.DynamicOn(func() bool { return len(rt.w.browser.bookmarks.Get()) > 0 }, func(hasAny bool) {
-				browserBadgeDot(func() bool { return hasAny },
-					func(tk *theme.Tokens) s.Color { return tk.TextSecondary }, func() {
-						browserToolbarIcon(lucide.Bookmark(), action.ActionIconProps{
-							TitleText:  tr("书签"),
-							ActiveWhen: func() bool { return rt.w.browser.showBookmarks.Get() },
-						}, staticBool(false)).OnClick(func() { st.setShowBookmarks(!st.showBookmarks) })
-					})
-			})
+			browserToolbarBadgeIcon(
+				func() bool { return len(rt.w.browser.bookmarks.Get()) > 0 },
+				func(tk *theme.Tokens) s.Color { return tk.TextSecondary },
+				lucide.Bookmark(), tr("书签"), rt.w.browser.showBookmarks.Get,
+				func() { st.setShowBookmarks(!st.showBookmarks) },
+			)
+			browserToolbarBadgeIcon(
+				rt.w.browser.historyPaused.Get,
+				func(tk *theme.Tokens) s.Color { return tk.Warning },
+				lucide.History(),
+				func() string {
+					label := rt.t("历史记录")
+					if rt.w.browser.historyPaused.Get() {
+						label = rt.t("已暂停记录浏览历史")
+					}
+					return browserShortcutTooltip(string(rt.w.appearance.resolvedLang.Get()), runtime.GOOS, label, "Y", false)
+				},
+				rt.w.browser.showHistory.Get,
+				func() { rt.app.browserToggleHistoryDrawer(st) },
+			)
 
-			historyTooltip := func() string {
-				label := i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "历史记录")
-				if rt.w.browser.historyPaused.Get() {
-					label = i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "已暂停记录浏览历史")
-				}
-				return browserShortcutTooltip(string(rt.w.appearance.resolvedLang.Get()), runtime.GOOS, label, "Y", false)
-			}
-			ui.DynamicOn(func() bool { return rt.w.browser.historyPaused.Get() }, func(paused bool) {
-				browserBadgeDot(func() bool { return paused },
-					func(tk *theme.Tokens) s.Color { return tk.Warning }, func() {
-						browserToolbarIcon(lucide.History(), action.ActionIconProps{
-							TitleText:  historyTooltip,
-							ActiveWhen: func() bool { return rt.w.browser.showHistory.Get() },
-						}, staticBool(false)).OnClick(func() { rt.app.browserToggleHistoryDrawer(st) })
-					})
-			})
-
-			ui.Show(func() bool { return rt.snifferTotal.Get() > 0 }, func() {
-				rt.renderSnifferPill()
-			}, func() {
+			ui.Show(func() bool { return rt.snifferTotal.Get() > 0 }, rt.renderSnifferPill, func() {
 				browserToolbarIcon(lucide.Radar(), action.ActionIconProps{
-					TitleText:  tr("视频嗅探"),
-					ActiveWhen: func() bool { return rt.w.browser.showSniffer.Get() },
+					TitleText: tr("视频嗅探"), ActiveWhen: rt.w.browser.showSniffer.Get,
 				}, staticBool(false)).OnClick(func() { st.setShowSniffer(!st.showSniffer) })
 			})
 		})
@@ -8458,9 +8558,9 @@ func (rt *browserUI) renderToolbarFor(id string) {
 
 func (rt *browserUI) renderSnifferPill() {
 	st := rt.st
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
-	pill := ui.ButtonBase().Key("bw-sniffer-pill").Style(
+	pill := ui.ButtonBase().Key("bw-sniffer-pill")
+	hovered, pressed := browserBindHoverPress(pill)
+	pill.Style(
 		s.Direction(s.Horizontal), s.Height(28), s.PaddingX(9), s.Gap(5),
 		s.Align(s.Center), s.Radius(6), s.NoShrink(true), s.Cursor(s.CursorPointer),
 		s.BorderWidth(1),
@@ -8475,8 +8575,6 @@ func (rt *browserUI) renderSnifferPill() {
 			}
 		}),
 	).Label(rt.tr("视频嗅探"))
-	pill.OnHover(func(in bool) { hovered.Set(in) })
-	pill.OnPress(func(down bool) { pressed.Set(down) })
 	pill.Children(func() {
 		ui.Icon(lucide.Radar()).Style(s.FontSize(14), s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.SuccessText) }))
@@ -8508,10 +8606,7 @@ func (rt *browserUI) renderFindBarBody() {
 	tr := rt.tr
 	findQuery := rt.w.browser.findQuery
 	hasQuery := func() bool { return strings.TrimSpace(findQuery.Get()) != "" }
-	ui.Column().Key("bw-findbar").Style(
-		s.Width(s.Fill), s.NoShrink(true),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
-	).Children(func() {
+	ui.Column().Key("bw-findbar").Style(s.Width(s.Fill), s.NoShrink(true), a9ContainerBgStyle()).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill), s.Padding(6, 16, 6, 12), s.Align(s.Center),
 			s.Justify(s.End), s.Gap(6),
@@ -8568,22 +8663,16 @@ func (rt *browserUI) renderFindBarBody() {
 						return s.TextColor(tk.TextSecondary)
 					}))
 			})
-			lobeStyledActionIcon(lucide.ChevronUp(), action.ActionIconProps{
-				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 14,
-				TitleText: tr("上一个"),
-			}, func() bool { return !hasQuery() }).OnClick(func() {
+			noQuery := func() bool { return !hasQuery() }
+			browserBorderlessIcon(lucide.ChevronUp(), 24, 14, tr("上一个"), noQuery, func() {
 				rt.app.browserRunFind(st, mygo.FindOptions{FindNext: true, Backward: true})
 			})
-			lobeStyledActionIcon(lucide.ChevronDown(), action.ActionIconProps{
-				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 14,
-				TitleText: tr("下一个"),
-			}, func() bool { return !hasQuery() }).OnClick(func() {
+			browserBorderlessIcon(lucide.ChevronDown(), 24, 14, tr("下一个"), noQuery, func() {
 				rt.app.browserRunFind(st, mygo.FindOptions{FindNext: true})
 			})
-			lobeStyledActionIcon(lucide.X(), action.ActionIconProps{
-				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 13,
-				TitleText: tr("关闭"),
-			}, staticBool(false)).OnClick(func() { rt.app.browserCloseFind(st) })
+			browserBorderlessIcon(lucide.X(), 24, 13, tr("关闭"), staticBool(false), func() {
+				rt.app.browserCloseFind(st)
+			})
 		})
 		layout.Divider(layout.DividerProps{})
 	})
@@ -8695,8 +8784,7 @@ func (rt *browserUI) renderHomeGrid(columns int) {
 			).Children(func() {
 				presets := browser.DefaultPresets()
 				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					ui.Text(tr("常用网站")).Style(s.FontSize(13), s.FontWeight(600), s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
+					ui.Text(tr("常用网站")).Style(s.FontSize(13), s.FontWeight(600), s.SingleLine(true), a9HeadingTextStyle())
 					ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 						for start := 0; start < len(presets); start += columns {
 							rt.renderPresetRow(presets[start:], columns)
@@ -8706,26 +8794,20 @@ func (rt *browserUI) renderHomeGrid(columns int) {
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text(tr("书签")).Style(s.FontSize(13), s.FontWeight(600), s.Grow(1), s.SingleLine(true),
-							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
-						action.Button(tr("全部"), action.ButtonProps{
-							Variant: action.Text,
-							Size:    theme.Small,
-						}).OnClick(func() { st.setShowBookmarks(true) })
+						ui.Text(tr("书签")).Style(s.FontSize(13), s.FontWeight(600), s.Grow(1), s.SingleLine(true), a9HeadingTextStyle())
+						action.Button(tr("全部"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).
+							OnClick(func() { st.setShowBookmarks(true) })
 					})
 					rt.renderBookmarkError()
 					ui.Show(func() bool { return len(rt.w.browser.bookmarks.Get()) == 0 }, func() {
 						ui.Row().Key("bw-home-empty-bookmarks").Style(
-							s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(14, 16),
-							s.Radius(12), s.BorderWidth(1),
+							s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(14, 16), s.Radius(12), s.BorderWidth(1),
 							theme.Style(func(tk *theme.Tokens) s.Attr {
 								return s.Of(s.Background(tk.FillQuaternary), s.BorderColor(tk.BorderSecondary))
 							}),
 						).Children(func() {
-							ui.Icon(lucide.Bookmark()).Style(s.FontSize(14), s.NoShrink(true),
-								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
-							ui.Text(tr("暂无书签")).Style(s.FontSize(12.5), s.SingleLine(true),
-								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+							ui.Icon(lucide.Bookmark()).Style(s.FontSize(14), s.NoShrink(true), browserTertiaryTextStyle())
+							ui.Text(tr("暂无书签")).Style(s.FontSize(12.5), s.SingleLine(true), a9DescriptionTextStyle())
 						})
 					})
 					recent := ui.NewMemoFunc(func() []model.BrowserBookmark {
@@ -8761,9 +8843,9 @@ func (rt *browserUI) renderPresetRow(presets []browser.PresetSite, columns int) 
 
 // renderPresetTile draws one shortcut card of the start page.
 func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
-	tile := ui.ButtonBase().Key("bw-preset-"+preset.ID).Style(
+	tile := ui.ButtonBase().Key("bw-preset-" + preset.ID)
+	hovered, pressed := browserBindHoverPress(tile)
+	tile.Style(
 		s.Direction(s.Vertical), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
 		s.Align(s.Start), s.Justify(s.Center), s.Padding(12, 14), s.MinHeight(72),
 		s.Radius(14), s.Cursor(s.CursorPointer), s.BorderWidth(1),
@@ -8772,15 +8854,12 @@ func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
 			return s.Of(s.Background(bg), s.BorderColor(border))
 		}),
 	).Label(rt.tr(preset.Name))
-	tile.OnHover(func(in bool) { hovered.Set(in) })
-	tile.OnPress(func(down bool) { pressed.Set(down) })
 	tile.Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			if bmp := browserPresetIconBitmap(preset.ID); bmp != nil {
 				ui.Box().Style(
-					s.Width(42), s.Height(42), s.Radius(10), s.Overflow(s.Clip),
-					s.NoShrink(true), s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+					s.Width(42), s.Height(42), s.Radius(10), s.Overflow(s.Clip), s.NoShrink(true), s.BorderWidth(1),
+					browserBorderSecondaryStyle(),
 				).Children(func() {
 					img := ui.Image(bmp)
 					img.Fit(ui.Cover)
@@ -8788,19 +8867,15 @@ func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
 				})
 			} else {
 				ui.Box().Style(
-					s.Width(42), s.Height(42), s.Radius(10), s.Align(s.Center),
-					s.Justify(s.Center), s.NoShrink(true), s.Background(browserPresetAccent(preset.ID)),
-					s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+					s.Width(42), s.Height(42), s.Radius(10), s.Align(s.Center), s.Justify(s.Center),
+					s.NoShrink(true), s.Background(browserPresetAccent(preset.ID)), s.BorderWidth(1), browserBorderSecondaryStyle(),
 				).Children(func() {
 					ui.Icon(browserPresetIcon(preset.ID)).Style(s.FontSize(20), s.TextColor(s.Hex("#FFFFFF")))
 				})
 			}
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Text(rt.tr(preset.Name)).Style(s.FontSize(14), s.FontWeight(600), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-				ui.Text(browserHostOf(preset.URL)).Style(s.FontSize(11.5), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				ui.Text(rt.tr(preset.Name)).Style(s.FontSize(14), s.FontWeight(600), s.SingleLine(true), a9PrimaryTextStyle())
+				ui.Text(browserHostOf(preset.URL)).Style(s.FontSize(11.5), s.SingleLine(true), a9DescriptionTextStyle())
 			})
 		})
 	})
@@ -8814,9 +8889,9 @@ func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
 
 func (rt *browserUI) renderRecentBookmarkChip(bm model.BrowserBookmark) {
 	st := rt.st
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
-	chip := ui.ButtonBase().Key("bw-recent-bm-"+bm.RecordID).Style(
+	chip := ui.ButtonBase().Key("bw-recent-bm-" + bm.RecordID)
+	hovered, pressed := browserBindHoverPress(chip)
+	chip.Style(
 		s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
 		s.Align(s.Center), s.Gap(10), s.Padding(9, 12), s.Radius(10),
 		s.Cursor(s.CursorPointer), s.BorderWidth(1),
@@ -8825,18 +8900,13 @@ func (rt *browserUI) renderRecentBookmarkChip(bm model.BrowserBookmark) {
 			return s.Of(s.Background(bg), s.BorderColor(border))
 		}),
 	).Label(bm.Title)
-	chip.OnHover(func(in bool) { hovered.Set(in) })
-	chip.OnPress(func(down bool) { pressed.Set(down) })
 	host := browserHostOf(bm.URL)
 	chip.Children(func() {
-		ui.Icon(lucide.Bookmark()).Style(s.FontSize(14), s.NoShrink(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+		ui.Icon(lucide.Bookmark()).Style(s.FontSize(14), s.NoShrink(true), browserTertiaryTextStyle())
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-			ui.Text(bm.Title).Style(s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
+			ui.Text(bm.Title).Style(s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true), a9PrimaryTextStyle())
 			if host != "" {
-				ui.Text(host).Style(s.FontSize(11), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				ui.Text(host).Style(s.FontSize(11), s.SingleLine(true), a9DescriptionTextStyle())
 			}
 		})
 	})
@@ -8880,59 +8950,43 @@ func (rt *browserUI) renderPreviewCard() {
 			s.Justify(s.Center),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }),
 		).Children(func() {
-			ui.Icon(lucide.Globe()).Style(s.FontSize(26),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+			ui.Icon(lucide.Globe()).Style(s.FontSize(26), browserTertiaryTextStyle())
 		})
-		ui.Text(func() string { return tabUI.title.Get() }).Style(
-			s.FontSize(15), s.FontWeight(600), s.SingleLine(true), s.MaxWidth(480),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
-		ui.Text(func() string { return tabUI.pageURL.Get() }).Style(s.FontSize(11.5), s.SingleLine(true), s.MaxWidth(480),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+		ui.Text(func() string { return tabUI.title.Get() }).Style(s.FontSize(15), s.FontWeight(600), s.SingleLine(true), s.MaxWidth(480), a9HeadingTextStyle())
+		ui.Text(func() string { return tabUI.pageURL.Get() }).Style(s.FontSize(11.5), s.SingleLine(true), s.MaxWidth(480), a9DescriptionTextStyle())
 		showUnavailable := func() bool {
 			return needsRuntime || tabUI.attachErr.Get() != ""
 		}
 		ui.Show(showUnavailable, func() {
 			ui.Text(func() string {
-				return strings.TrimRight(i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "内置浏览器不可用："), ":： ")
-			}).Style(s.FontSize(15), s.FontWeight(600), s.TextAlign(s.Center), s.MaxWidth(520),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
+				return strings.TrimRight(rt.t("内置浏览器不可用："), ":： ")
+			}).Style(s.FontSize(15), s.FontWeight(600), s.TextAlign(s.Center), s.MaxWidth(520), a9HeadingTextStyle())
 			if needsRuntime {
 				ui.Text(tr("Microsoft Edge WebView2 运行时不可用，请安装或修复后重试。")).Style(
-					s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520), a9DescriptionTextStyle())
 			}
 			ui.Show(func() bool { return tabUI.attachErr.Get() != "" }, func() {
 				ui.Text(func() string {
 					return browserAttachErrorText(string(rt.w.appearance.resolvedLang.Get()), tabUI.attachErr.Get())
-				}).Style(s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				}).Style(s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520), a9DescriptionTextStyle())
 			})
 		}, func() {
 			ui.Show(tabUI.stopped, func() {
-				ui.Text(tr("页面加载已停止，请选择重试重新加载。")).Style(
-					s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				ui.Text(tr("页面加载已停止，请选择重试重新加载。")).Style(s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520), a9DescriptionTextStyle())
 			}, func() {
 				ui.Text(tr("当前环境未启用内置网页视图，嗅探到的视频流仍可用 饼干TV 播放")).Style(
-					s.FontSize(11.5), s.TextAlign(s.Center), s.MaxWidth(520),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+					s.FontSize(11.5), s.TextAlign(s.Center), s.MaxWidth(520), browserTertiaryTextStyle())
 			})
 		})
 		ui.Row().Style(s.Gap(8), s.Wrap(true), s.Justify(s.Center)).Children(func() {
 			if needsRuntime {
-				action.Button(tr("下载 WebView2 运行时"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).OnClick(func() { c.OpenURL(browserWebView2RuntimeURL) })
+				action.Button(tr("下载 WebView2 运行时"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
+					OnClick(func() { c.OpenURL(browserWebView2RuntimeURL) })
 			}
-			action.Button(tr("重试"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).OnClick(func() { rt.app.browserLoadURL(st, tab, tabUI.pageURL.Peek()) })
-			action.Button(tr("在浏览器中打开"), action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).OnClick(func() { c.OpenURL(tabUI.pageURL.Peek()) })
+			action.Button(tr("重试"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				OnClick(func() { rt.app.browserLoadURL(st, tab, tabUI.pageURL.Peek()) })
+			action.Button(tr("在浏览器中打开"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).
+				OnClick(func() { c.OpenURL(tabUI.pageURL.Peek()) })
 		})
 	})
 }
@@ -8943,23 +8997,15 @@ func (rt *browserUI) renderBookmarksDrawer() {
 	tr := rt.tr
 	rt.renderSideDrawer("bw-bookmarks-drawer", 340, lucide.Bookmark(), tr("书签"), s.Padding(10, 14), nil, func() { st.setShowBookmarks(false) }, func() {
 		ui.Text(func() string {
-			return fmt.Sprintf(i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "已收藏 %d / 100"),
-				len(rt.w.browser.bookmarks.Get()))
-		}).Style(s.FontSize(11), s.Padding(0, 14, 8, 14),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			return fmt.Sprintf(rt.t("已收藏 %d / 100"), len(rt.w.browser.bookmarks.Get()))
+		}).Style(s.FontSize(11), s.Padding(0, 14, 8, 14), a9DescriptionTextStyle())
 		layout.Divider(layout.DividerProps{})
 		ui.Column().Key("bw-bookmarks-body").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Show(func() bool { return rt.bookmarkErr.Get() != "" }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12, 0, 10)).Children(func() {
-					rt.renderBookmarkError()
-				})
+				ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12, 0, 10)).Children(rt.renderBookmarkError)
 			})
 			ui.Show(func() bool { return len(rt.w.browser.bookmarks.Get()) == 0 }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(32, 18), s.Align(s.Center),
-					s.Justify(s.Center)).Children(func() {
-					ui.Text(tr("暂无书签")).Style(s.FontSize(12.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-				})
+				renderBrowserDrawerEmpty(nil, tr("暂无书签"))
 			}, func() {
 				ui.List(rt.w.browser.bookmarks, func(bm model.BrowserBookmark) string { return bm.RecordID },
 					func(bm model.BrowserBookmark, row ui.ListRow) {
@@ -8972,23 +9018,12 @@ func (rt *browserUI) renderBookmarksDrawer() {
 }
 
 func (rt *browserUI) renderBookmarkError() {
-	ui.Show(func() bool { return rt.bookmarkErr.Get() != "" }, func() {
-		ui.Text(func() string { return rt.bookmarkErr.Get() }).Style(s.FontSize(11.5), s.SingleLine(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-		ui.Show(func() bool { return rt.app.store != nil }, func() {
-			action.Button(rt.tr("重试"), action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).OnClick(func() { rt.app.refreshBrowserBookmarks(rt.st) })
-		})
-	})
+	rt.renderDrawerError(rt.bookmarkErr, func() { rt.app.refreshBrowserBookmarks(rt.st) })
 }
 
 // renderBookmarkRow draws one saved page with open and delete actions.
 func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 	st := rt.st
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
 	displayURL := redactDisplayURL(bm.URL)
 	// The button's accessible name is the whole text it shows (title, then URL):
 	// a name repeating only part of it would be read twice by assistive
@@ -9000,45 +9035,17 @@ func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 		}
 		name += displayURL
 	}
-	ui.Row().Key("bw-bm-row-"+bm.RecordID).Style(
-		s.Width(s.Fill), s.Align(s.Center), s.Gap(2),
-	).Children(func() {
-		open := ui.ButtonBase().Key("bw-bm-"+bm.RecordID).Style(
-			s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			s.Align(s.Center), s.Gap(8), s.Padding(6, 8),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
-			s.Cursor(s.CursorPointer),
-			theme.Style(func(tk *theme.Tokens) s.Attr {
-				switch {
-				case pressed.Get():
-					return s.Background(tk.FillSecondary)
-				case hovered.Get():
-					return s.Background(tk.FillQuaternary)
-				}
-				return s.Attr{}
-			}),
-		).Label(name)
-		open.OnHover(func(in bool) { hovered.Set(in) })
-		open.OnPress(func(down bool) { pressed.Set(down) })
-		open.Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-				ui.Text(bm.Title).Style(s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-				ui.Text(displayURL).Style(s.FontSize(10.5), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-			})
+	renderBrowserDrawerRow("bw-bm-row-"+bm.RecordID, "bw-bm-"+bm.RecordID, name, func() {
+		if tab := rt.currentActiveTab(); tab != nil {
+			rt.app.browserLoadURL(st, tab, bm.URL)
+		}
+		st.setShowBookmarks(false)
+	}, func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text(bm.Title).Style(s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true), a9PrimaryTextStyle())
+			ui.Text(displayURL).Style(s.FontSize(10.5), s.SingleLine(true), a9DescriptionTextStyle())
 		})
-		open.OnClick(func() {
-			if tab := rt.activeTab(rt.w.browser.activeTabID.Peek()); tab != nil {
-				rt.app.browserLoadURL(st, tab, bm.URL)
-			}
-			st.setShowBookmarks(false)
-		})
-		lobeStyledActionIcon(lucide.Trash2(), action.ActionIconProps{
-			Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 12,
-			TitleText: rt.tr("删除书签"),
-		}, staticBool(false)).OnClick(func() { rt.app.browserRemoveBookmark(st, bm) })
-	})
+	}, rt.tr("删除书签"), func() { rt.app.browserRemoveBookmark(st, bm) })
 }
 
 // renderHistoryDrawer draws the right-hand persistent browsing history panel.
@@ -9049,8 +9056,7 @@ func (rt *browserUI) renderHistoryDrawer() {
 	rt.renderSideDrawer("bw-history-drawer", 340, lucide.History(), tr("历史记录"), s.Padding(10, 14, 6, 14), func() {
 		ui.Show(func() bool { return rt.historyTotal.Get() > 0 }, func() {
 			ui.Text(func() string { return fmt.Sprintf("%d", rt.historyTotal.Get()) }).Style(
-				s.FontSize(11), s.SingleLine(true), s.NoShrink(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+				s.FontSize(11), s.SingleLine(true), s.NoShrink(true), browserTertiaryTextStyle())
 		})
 	}, func() { st.setShowHistory(false) }, func() {
 
@@ -9088,24 +9094,11 @@ func (rt *browserUI) renderHistoryDrawer() {
 					// without that ordering and could pause the wrong way.
 					rt.app.browserSetHistoryPaused(st, !rt.recordingOn.Peek())
 				})
-				ui.Text(tr("记录历史")).Style(s.FontSize(12), s.SingleLine(true), s.NoShrink(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
-				ui.Show(rt.w.browser.historyPaused, func() {
-					ui.Box().Style(s.Padding(1, 6), s.Radius(4), s.NoShrink(true), s.BorderWidth(1),
-						theme.Style(func(tk *theme.Tokens) s.Attr {
-							return s.Of(s.Background(tk.WarningBg), s.BorderColor(tk.WarningBorder))
-						}),
-					).Children(func() {
-						ui.Text(tr("已暂停")).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true),
-							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.WarningText) }))
-					})
-				})
+				ui.Text(tr("记录历史")).Style(s.FontSize(12), s.SingleLine(true), s.NoShrink(true), a9SecondaryTextStyle())
+				ui.Show(rt.w.browser.historyPaused, func() { browserBadgePill(tr("已暂停"), true) })
 				ui.Box().Style(s.Grow(1))
-				clearBtn := action.Button(tr("清空历史"), action.ButtonProps{
-					Variant: action.Text,
-					Size:    theme.Small,
-				})
-				clearBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+				clearBtn := action.Button(tr("清空历史"), action.ButtonProps{Variant: action.Text, Size: theme.Small})
+				clearBtn.Style(a9ErrorTextStyle())
 				clearBtn.Disabled(func() bool { return rt.historyTotal.Get() == 0 })
 				clearBtn.OnClick(func() {
 					if rt.historyTotal.Peek() > 0 {
@@ -9123,24 +9116,19 @@ func (rt *browserUI) renderHistoryDrawer() {
 				}, func(panel ui.Element) {
 					ui.Column().Style(s.Padding(10, 12), s.Gap(8), s.MinWidth(200)).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-							ui.Icon(lucide.TriangleAlert()).Style(s.FontSize(14), s.NoShrink(true),
-								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-							ui.Text(tr("确定清空全部浏览历史？")).Style(s.FontSize(12.5), s.FontWeight(600),
-								s.SingleLine(true),
-								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
+							ui.Icon(lucide.TriangleAlert()).Style(s.FontSize(14), s.NoShrink(true), a9ErrorTextStyle())
+							ui.Text(tr("确定清空全部浏览历史？")).Style(s.FontSize(12.5), s.FontWeight(600), s.SingleLine(true), a9HeadingTextStyle())
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(6)).Children(func() {
-							action.Button(tr("取消"), action.ButtonProps{
-								Variant: action.Default,
-								Size:    theme.Small,
-							}).KeepFocus().OnClick(func() {
+							action.Button(tr("取消"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+								KeepFocus().OnClick(func() {
 								rt.historyClearConfirm.Set(false)
 								st.mu.Lock()
 								st.historyClearConfirm = false
 								st.mu.Unlock()
 							})
 							confirm := ui.ButtonBase().Key("bw-history-clear-confirm").Style(
-								s.Height(24), s.Padding(0, 10), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
+								s.Height(24), s.Padding(0, 10), browserRadiusSMStyle(),
 								s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 								theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Error) }),
 							).KeepFocus().Label(tr("确认清空"))
@@ -9174,36 +9162,16 @@ func (rt *browserUI) renderHistoryDrawer() {
 		ui.Column().Key("bw-history-body").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Show(func() bool { return rt.historyErr.Get() != "" }, func() {
 				ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(8, 12, 0, 10)).Children(func() {
-					ui.Text(func() string { return rt.historyErr.Get() }).Style(s.FontSize(11.5),
-						s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-					ui.Show(func() bool { return rt.app.store != nil }, func() {
-						action.Button(tr("重试"), action.ButtonProps{
-							Variant: action.Text,
-							Size:    theme.Small,
-						}).OnClick(func() { rt.app.refreshBrowserHistory(st) })
-					})
+					rt.renderDrawerError(rt.historyErr, func() { rt.app.refreshBrowserHistory(st) })
 				})
 			})
 			ui.Show(func() bool {
 				return rt.historyTotal.Get() == 0 && rt.historyErr.Get() == ""
-			}, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(32, 18), s.Align(s.Center),
-					s.Justify(s.Center)).Children(func() {
-					ui.Text(tr("暂无历史记录")).Style(s.FontSize(12.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-				})
-			})
+			}, func() { renderBrowserDrawerEmpty(nil, tr("暂无历史记录")) })
 			ui.Show(func() bool {
 				return rt.historyTotal.Get() > 0 && len(rt.w.browser.history.Get()) == 0 &&
 					rt.historyErr.Get() == ""
-			}, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(32, 18), s.Align(s.Center),
-					s.Justify(s.Center)).Children(func() {
-					ui.Text(tr("没有匹配的历史记录")).Style(s.FontSize(12.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-				})
-			})
+			}, func() { renderBrowserDrawerEmpty(nil, tr("没有匹配的历史记录")) })
 			ui.Show(func() bool { return len(rt.w.browser.history.Get()) > 0 }, func() {
 				ui.List(rt.w.browser.history, func(item browserHistoryListItem) string {
 					if item.isHeader {
@@ -9227,15 +9195,11 @@ func (rt *browserUI) refreshHistoryItems() {
 
 func (rt *browserUI) renderHistoryListItem(item browserHistoryListItem) {
 	if item.isHeader {
-		ui.Text(func() string {
-			return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), item.headerKey)
-		}).Style(
-			s.FontSize(11), s.FontWeight(600), s.Padding(6, 8, 2, 8), s.SingleLine(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+		ui.Text(func() string { return rt.t(item.headerKey) }).Style(
+			s.FontSize(11), s.FontWeight(600), s.Padding(6, 8, 2, 8), s.SingleLine(true), browserTertiaryTextStyle())
 		return
 	}
-	lang := func() i18n.Lang { return rt.w.appearance.resolvedLang.Get() }
-	rt.app.renderBrowserHistoryRow(rt.st, item, lang)
+	rt.app.renderBrowserHistoryRow(rt.st, item, rt.w.appearance.resolvedLang.Get)
 }
 
 // renderBrowserHistoryRow draws one history entry with open and delete actions.
@@ -9253,54 +9217,26 @@ func (a *app) renderBrowserHistoryRow(st *browserWindowState, item browserHistor
 		}
 		return displayURL()
 	}
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
-	ui.Row().Key("bw-hist-row-"+entry.ID).Style(
-		s.Width(s.Fill), s.Align(s.Center), s.Gap(2),
-	).Children(func() {
-		open := ui.ButtonBase().Key("bw-hist-"+entry.ID).Style(
-			s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			s.Align(s.Center), s.Gap(8), s.Padding(6, 8), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
-			s.Cursor(s.CursorPointer),
-			theme.Style(func(tk *theme.Tokens) s.Attr {
-				switch {
-				case pressed.Get():
-					return s.Background(tk.FillSecondary)
-				case hovered.Get():
-					return s.Background(tk.FillQuaternary)
+	renderBrowserDrawerRow("bw-hist-row-"+entry.ID, "bw-hist-"+entry.ID, title, func() {
+		if ui.Current().Modifiers()&(ui.Cmd|ui.Shift) != 0 {
+			a.browserOpenLinkInTab(st, st.activeTab(), entry.URL)
+		} else if tab := st.activeTab(); tab != nil {
+			a.browserLoadURL(st, tab, entry.URL)
+		}
+		st.setShowHistory(false)
+	}, func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(500), s.Grow(1), s.SingleLine(true), a9PrimaryTextStyle())
+				if item.timeLabel != "" {
+					ui.Text(func() string { return i18n.IsolateDisplayLTR(lang(), item.timeLabel) }).Style(
+						s.FontSize(10.5), s.SingleLine(true), s.NoShrink(true), browserTertiaryTextStyle())
 				}
-				return s.Attr{}
-			}),
-		).Label(title)
-		open.OnHover(func(in bool) { hovered.Set(in) })
-		open.OnPress(func(down bool) { pressed.Set(down) })
-		open.Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(500), s.Grow(1), s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-					if item.timeLabel != "" {
-						ui.Text(func() string { return i18n.IsolateDisplayLTR(lang(), item.timeLabel) }).Style(
-							s.FontSize(10.5), s.SingleLine(true), s.NoShrink(true),
-							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
-					}
-				})
-				ui.Text(displayURL).Style(s.FontSize(10.5), s.SingleLine(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 			})
+			ui.Text(displayURL).Style(s.FontSize(10.5), s.SingleLine(true), a9DescriptionTextStyle())
 		})
-		open.OnClick(func() {
-			if ui.Current().Modifiers()&(ui.Cmd|ui.Shift) != 0 {
-				a.browserOpenLinkInTab(st, st.activeTab(), entry.URL)
-			} else if tab := st.activeTab(); tab != nil {
-				a.browserLoadURL(st, tab, entry.URL)
-			}
-			st.setShowHistory(false)
-		})
-		lobeStyledActionIcon(lucide.Trash2(), action.ActionIconProps{
-			Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 12,
-			TitleText: func() string { return i18n.TForLang(lang(), "删除历史记录") },
-		}, staticBool(false)).OnClick(func() { a.browserDeleteHistoryEntry(st, entry.ID) })
+	}, func() string { return i18n.TForLang(lang(), "删除历史记录") }, func() {
+		a.browserDeleteHistoryEntry(st, entry.ID)
 	})
 }
 
@@ -9308,11 +9244,6 @@ func (a *app) renderBrowserHistoryRow(st *browserWindowState, item browserHistor
 type browserSnifferFilterOption struct {
 	key   string
 	label string
-}
-
-// browserSnifferFilterPillKey is the stable UI key of one sniffed-stream filter pill.
-func browserSnifferFilterPillKey(key string) string {
-	return "bw" + "-sniff-filter-" + key
 }
 
 func browserSnifferFilterOptions(tr func(string) string) []browserSnifferFilterOption {
@@ -9411,30 +9342,8 @@ func (tab *browserTab) snifferDrawerEntries(filter string) []browserSnifferCard 
 	tab.drawerCacheTotal = total
 	tab.drawerCacheFilter = filter
 	tab.drawerCacheCards = cards
-	tab.drawerCacheChanKeys = nil
 	tab.drawerCacheOK = true
 	return cards
-}
-
-// snifferDrawerChannelKey lazily computes and caches the deduplication channel key for entry i
-// of the memoized sniffer drawer list so favorite status checks avoid allocating model.Channel
-// maps per stream per frame.
-func (tab *browserTab) snifferDrawerChannelKey(i int, lang i18n.Lang) string {
-	if tab == nil || i < 0 || i >= len(tab.drawerCacheCards) {
-		return ""
-	}
-	if tab.drawerCacheChanLang != lang || len(tab.drawerCacheChanKeys) != len(tab.drawerCacheCards) {
-		tab.drawerCacheChanKeys = make([]string, len(tab.drawerCacheCards))
-		tab.drawerCacheChanLang = lang
-	}
-	if key := tab.drawerCacheChanKeys[i]; key != "" {
-		return key
-	}
-	key := browserChannelForStream(tab.drawerCacheCards[i].stream, func(s string) string {
-		return i18n.TForLang(lang, s)
-	}).Key()
-	tab.drawerCacheChanKeys[i] = key
-	return key
 }
 
 // renderSnifferDrawer draws the sniffed-streams panel with filters and actions.
@@ -9501,19 +9410,12 @@ func (rt *browserUI) renderSnifferDrawer() {
 			})
 			ui.Text(func() string {
 				return i18n.Tf(string(rt.w.appearance.resolvedLang.Get()), "%d 个视频流", rt.snifferTotal.Get())
-			}).Style(s.FontSize(11), s.Grow(1), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			}).Style(s.FontSize(11), s.Grow(1), s.SingleLine(true), a9DescriptionTextStyle())
 		})
 		layout.Divider(layout.DividerProps{})
 		ui.Column().Key("bw-cards-body").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.Show(func() bool { return len(rt.sniffer.Get()) == 0 }, func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(32, 18), s.Align(s.Center),
-					s.Justify(s.Center), s.Gap(6)).Children(func() {
-					ui.Icon(lucide.Radar()).Style(s.FontSize(22),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }))
-					ui.Text(tr("暂无嗅探结果")).Style(s.FontSize(12.5),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-				})
+				renderBrowserDrawerEmpty(lucide.Radar(), tr("暂无嗅探结果"))
 			}, func() {
 				ui.List(rt.sniffer, func(card browserSnifferCard) string { return card.key },
 					func(card browserSnifferCard, row ui.ListRow) {
@@ -9560,16 +9462,14 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 		}
 	}
 	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key(card.key).Style(
-		s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
-		s.BorderWidth(1),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+		s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), a9RadiusStyle(), s.BorderWidth(1), browserBorderSecondaryStyle(),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
 			lobeTag(formatLabel, card.color, display.TagFilled)
 			lobeTag(kindLabel, kindColor, display.TagBorderless)
 			if stream.MediaMode == "vod" {
 				label := func() string {
-					text := i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "点播")
+					text := rt.t("点播")
 					if stream.DurationSec > 0 {
 						text += " · " + formatMediaDuration(time.Duration(stream.DurationSec*float64(time.Second)))
 					}
@@ -9582,35 +9482,22 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 			if stream.Quality != "" {
 				lobeTag(stream.Quality, card.color, display.TagBorderless)
 			}
-			ui.Text(card.time).Style(s.FontSize(10), s.Grow(1), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+			ui.Text(card.time).Style(s.FontSize(10), s.Grow(1), s.SingleLine(true), browserTertiaryTextStyle())
 		})
-		ui.Text(redactDisplayURL(stream.URL)).Style(s.FontSize(11), s.SingleLine(true),
-			s.MinWidth(0), s.Shrink(1),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+		ui.Text(redactDisplayURL(stream.URL)).Style(s.FontSize(11), s.SingleLine(true), s.MinWidth(0), s.Shrink(1), a9DescriptionTextStyle())
 		// Wrap keeps the actions of a narrow drawer readable: non-CJK labels run past a 366-DIP
 		// panel when they share one line, so the row flows onto a second line instead of clipping.
 		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-			action.Button(tr("用 饼干TV 播放"), action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).OnClick(func() { rt.app.browserPlayStream(stream) })
-			action.Button(tr("添加到配置"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).OnClick(func() {
-				if err := rt.app.browserAddStreamToConfig(stream); err != nil {
-					rt.app.setNotice(err.Error(), true)
-				}
-			})
-			action.Button(favoriteLabel, action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).OnClick(favorite)
-			lobeStyledActionIcon(lucide.Copy(), action.ActionIconProps{
-				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 13,
-				TitleText: tr("拷贝链接"),
-			}, staticBool(false)).OnClick(func() {
+			action.Button(tr("用 饼干TV 播放"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
+				OnClick(func() { rt.app.browserPlayStream(stream) })
+			action.Button(tr("添加到配置"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				OnClick(func() {
+					if err := rt.app.browserAddStreamToConfig(stream); err != nil {
+						rt.app.setNotice(err.Error(), true)
+					}
+				})
+			action.Button(favoriteLabel, action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(favorite)
+			browserBorderlessIcon(lucide.Copy(), 24, 13, tr("拷贝链接"), staticBool(false), func() {
 				rt.app.copyToClipboard(stream.URL, "已复制链接")
 			})
 		})
@@ -9631,10 +9518,7 @@ func (a *app) browserChannelKey(stream browser.SniffedStream, lang i18n.Lang) st
 func (rt *browserUI) renderStatusBar() {
 	st := rt.st
 	ui.Show(func() bool { return strings.TrimSpace(rt.w.browser.statusMsg.Get()) != "" }, func() {
-		ui.Column().Key("bw-status-bar").Style(
-			s.Width(s.Fill), s.NoShrink(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
-		).Children(func() {
+		ui.Column().Key("bw-status-bar").Style(s.Width(s.Fill), s.NoShrink(true), a9ContainerBgStyle()).Children(func() {
 			layout.Divider(layout.DividerProps{})
 			ui.Row().Style(s.Width(s.Fill), s.Padding(4, 12), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(func() string { return rt.w.browser.statusMsg.Get() }).Style(
@@ -9646,10 +9530,9 @@ func (rt *browserUI) renderStatusBar() {
 						return s.TextColor(tk.TextDescription)
 					}),
 				)
-				lobeStyledActionIcon(lucide.X(), action.ActionIconProps{
-					Variant: action.ActionIconBorderless, BlockSize: 20, GlyphSize: 11,
-					TitleText: rt.tr("关闭"),
-				}, staticBool(false)).OnClick(func() { st.dismissStatus() })
+				browserBorderlessIcon(lucide.X(), 20, 11, rt.tr("关闭"), staticBool(false), func() {
+					st.dismissStatus()
+				})
 			})
 		})
 	})
@@ -9707,14 +9590,7 @@ func (rt *browserUI) renderUASwitcher() {
 		ui.Icon(func() *ui.SVG {
 			rt.uaRev.Get()
 			preset, _ := rt.effectiveUAPreset()
-			switch preset {
-			case browser.UAPresetMobileIOS, browser.UAPresetMobileAndroid:
-				return lucide.Smartphone()
-			case browser.UAPresetCustom:
-				return lucide.SlidersHorizontal()
-			default:
-				return lucide.Monitor()
-			}
+			return browserUAPresetIcon(preset)
 		}).Style(s.FontSize(13), s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }))
 		ui.Show(func() bool {
@@ -9798,25 +9674,13 @@ func (rt *browserUI) renderUAPopoverBody() {
 	prefsReady := func() bool { return rt.prefsReady.Get() }
 	ui.Column().Key("bw-ua-popover-body").Style(s.Width(312), s.Padding(12), s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Icon(lucide.Globe()).Style(s.FontSize(14), s.NoShrink(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
-			ui.Text(tr("切换 User-Agent")).Style(s.FontSize(13), s.FontWeight(600), s.Grow(1),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
+			ui.Icon(lucide.Globe()).Style(s.FontSize(14), s.NoShrink(true), a9SecondaryTextStyle())
+			ui.Text(tr("切换 User-Agent")).Style(s.FontSize(13), s.FontWeight(600), s.Grow(1), s.SingleLine(true), a9HeadingTextStyle())
 			ui.Show(func() bool {
 				rt.uaRev.Get()
 				_, override := rt.effectiveUAPreset()
 				return override
-			}, func() {
-				ui.Box().Style(s.Padding(2, 6), s.Radius(4), s.NoShrink(true), s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.Background(tk.PrimaryBg), s.BorderColor(tk.PrimaryBorder))
-					}),
-				).Children(func() {
-					ui.Text(tr("当前标签")).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }))
-				})
-			})
+			}, func() { browserBadgePill(tr("当前标签"), false) })
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
@@ -9865,14 +9729,11 @@ func (rt *browserUI) renderUAPopoverBody() {
 					}
 				})
 				ui.Show(func() bool { return rt.uaDraftErr.Get() != "" }, func() {
-					ui.Text(func() string { return rt.uaDraftErr.Get() }).Style(s.FontSize(11),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+					ui.Text(func() string { return rt.uaDraftErr.Get() }).Style(s.FontSize(11), a9ErrorTextStyle())
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-					action.Button(tr("应用并刷新"), action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Small,
-					}).Disabled(func() bool { return !prefsReady() }).OnClick(func() {
+					action.Button(tr("应用并刷新"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
+						Disabled(func() bool { return !prefsReady() }).OnClick(func() {
 						tab := rt.currentActiveTab()
 						_ = rt.app.browserApplyUserAgent(st, tab, browser.UAPresetCustom,
 							rt.uaDraftCustom.Peek(), rt.uaDraftTabOnly.Peek())
@@ -9894,29 +9755,27 @@ func (rt *browserUI) renderUAPopoverBody() {
 			st.mu.Unlock()
 		})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Padding(6, 8),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
+		ui.Column().Style(
+			s.Width(s.Fill), s.Gap(2), s.Padding(6, 8), browserRadiusSMStyle(),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillQuaternary) }),
 		).Children(func() {
-			ui.Text(tr("当前生效 UA")).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
+			ui.Text(tr("当前生效 UA")).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true), browserTertiaryTextStyle())
 			ui.Text(func() string {
 				rt.uaRev.Get()
 				return browserDisplayUA(string(rt.w.appearance.resolvedLang.Get()), rt.effectiveUAString())
-			}).Style(s.FontSize(11), s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			}).Style(s.FontSize(11), s.SingleLine(true), a9DescriptionTextStyle())
 		})
 	})
 }
 
 func (rt *browserUI) renderUAOption(opt browser.UAPresetSpec, draftPreset func() string, prefsReady func() bool, tr func(string) func() string) {
 	st := rt.st
-	hovered := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
 	selected := func() bool { return draftPreset() == opt.ID }
-	row := ui.ButtonBase().Key("bw-ua-opt-"+opt.ID).Style(
+	row := ui.ButtonBase().Key("bw-ua-opt-" + opt.ID)
+	hovered, pressed := browserBindHoverPress(row)
+	row.Style(
 		s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(8),
-		s.Padding(6, 8), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }), s.Cursor(s.CursorPointer),
+		s.Padding(6, 8), a9RadiusStyle(), s.Cursor(s.CursorPointer),
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			switch {
 			case selected():
@@ -9929,19 +9788,8 @@ func (rt *browserUI) renderUAOption(opt browser.UAPresetSpec, draftPreset func()
 			return s.Attr{}
 		}),
 	).Label(tr(opt.LabelKey)).Disabled(func() bool { return !prefsReady() })
-	row.OnHover(func(in bool) { hovered.Set(in) })
-	row.OnPress(func(down bool) { pressed.Set(down) })
 	row.Children(func() {
-		var optIcon *ui.SVG
-		switch opt.ID {
-		case browser.UAPresetMobileIOS, browser.UAPresetMobileAndroid:
-			optIcon = lucide.Smartphone()
-		case browser.UAPresetCustom:
-			optIcon = lucide.SlidersHorizontal()
-		default:
-			optIcon = lucide.Monitor()
-		}
-		ui.Icon(optIcon).Style(s.FontSize(13), s.NoShrink(true),
+		ui.Icon(browserUAPresetIcon(opt.ID)).Style(s.FontSize(13), s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				if selected() {
 					return s.TextColor(tk.PrimaryText)

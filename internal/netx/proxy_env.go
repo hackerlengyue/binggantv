@@ -178,20 +178,10 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		// proxies through a local loopback HTTP proxy that speaks TLS upstream.
 		upstream := *pu
 		upstream.Host = proxyHostWithDefaultPort(upstream.Host, "443")
-		bridge := NewDynamicProxyBridge(func(*http.Request) (*url.URL, error) {
+		return StartLocalProxyBridgeEnv(baseEnv, func(*http.Request) (*url.URL, error) {
 			u := upstream
 			return &u, nil
-		})
-		bridge.SuppressInterimResponses = true
-		// The bridge is a local open relay unless it authenticates: any other
-		// process could otherwise ride the user's proxy through it.
-		bridge.EnableLocalAuth()
-		localProxy, bErr := bridge.Start()
-		if bErr != nil {
-			return nil, noop, fmt.Errorf("start local HTTPS proxy bridge: %w", bErr)
-		}
-		out := mediaProxyEnv(baseEnv, localProxy, noProxy)
-		return out, func() { _ = bridge.Close() }, nil
+		}, noProxy, "local HTTPS proxy bridge")
 	case "socks5", "socks5h":
 		port, present, valid := proxyPort(pu.Host)
 		if present && !valid {
@@ -219,6 +209,26 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 	default:
 		return nil, noop, fmt.Errorf("unsupported proxy scheme %q", pu.Scheme)
 	}
+}
+
+// StartLocalProxyBridgeEnv starts an authenticated local loopback dynamic HTTP
+// proxy bridge for media subprocesses (suppressing interim responses that confuse
+// FFmpeg/FFprobe) and returns the updated proxy environment and cleanup closure.
+func StartLocalProxyBridgeEnv(baseEnv []string, resolver func(*http.Request) (*url.URL, error), noProxy, errLabel string) ([]string, func(), error) {
+	noop := func() {}
+	if strings.IndexFunc(noProxy, unicode.IsControl) >= 0 {
+		return nil, noop, fmt.Errorf("invalid no_proxy list %q", noProxy)
+	}
+	bridge := NewDynamicProxyBridge(resolver)
+	bridge.SuppressInterimResponses = true
+	bridge.EnableLocalAuth()
+	localProxy, err := bridge.Start()
+	if err != nil {
+		return nil, noop, fmt.Errorf("start %s: %w", errLabel, err)
+	}
+	cleanup := func() { _ = bridge.Close() }
+	out := mediaProxyEnv(baseEnv, localProxy, noProxy)
+	return out, cleanup, nil
 }
 
 // Windows os/exec keeps only the last case-insensitive occurrence. Keep the

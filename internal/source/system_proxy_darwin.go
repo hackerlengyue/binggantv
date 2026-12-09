@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -26,15 +27,16 @@ import (
 )
 
 const (
-	darwinPACTimeout     = 5 * time.Second
-	darwinPACMaxBytes    = 1 << 20
-	darwinProxyCacheTTL  = 10 * time.Second
-	darwinProxyCacheMax  = 256
-	darwinPACScriptMax   = 16
-	cfStringEncodingUTF8 = 0x08000100
-	cfNumberSInt64Type   = 4
-	cfRunLoopRunFinished = 1
-	darwinPACHTTPSSuffix = ".pac-https.invalid"
+	darwinPACTimeout       = 5 * time.Second
+	darwinPACMaxBytes      = 1 << 20
+	darwinProxyCacheTTL    = 10 * time.Second
+	darwinSettingsCacheTTL = 2 * time.Second
+	darwinProxyCacheMax    = 1024
+	darwinPACScriptMax     = 16
+	cfStringEncodingUTF8   = 0x08000100
+	cfNumberSInt64Type     = 4
+	cfRunLoopRunFinished   = 1
+	darwinPACHTTPSSuffix   = ".pac-https.invalid"
 )
 
 var darwinPACTimeoutOverrideNs atomic.Int64
@@ -54,11 +56,14 @@ type darwinStreamClientContext struct {
 }
 
 type darwinCFAPI struct {
+	retain         func(cf uintptr) uintptr
 	release        func(cf uintptr)
 	typeID         func(cf uintptr) uint
 	equal          func(a, b uintptr) bool
 	stringTypeID   func() uint
 	numberTypeID   func() uint
+	boolTypeID     func() uint
+	boolGetValue   func(b uintptr) bool
 	dictTypeID     func() uint
 	urlTypeID      func() uint
 	stringCreate   func(alloc uintptr, s string, encoding uint32) uintptr
@@ -73,6 +78,8 @@ type darwinCFAPI struct {
 	arrayCount     func(a uintptr) int
 	arrayAt        func(a uintptr, i int) uintptr
 	dictGet        func(d, key uintptr) uintptr
+	dictCount      func(d uintptr) int
+	dictKeysValues func(d uintptr, keys, values *uintptr)
 	runLoopCurrent func() uintptr
 	addSource      func(rl, source, mode uintptr)
 	removeSource   func(rl, source, mode uintptr)
@@ -89,6 +96,8 @@ type darwinCFAPI struct {
 
 	keyType, keyHost, keyPort, keyPACURL, keyPACScript                  uintptr
 	typeNone, typeHTTP, typeHTTPS, typeSOCKS, typePACURL, typePACScript uintptr
+
+	keyPACEnable, keyPACURLString, keyPACJS, keyAutoDiscoveryEnable, keyScoped uintptr
 
 	mode, callback uintptr
 }
@@ -123,11 +132,14 @@ func loadDarwinCF() *darwinCFAPI {
 		fn   any
 		name string
 	}{
+		{core, &a.retain, "CFRetain"},
 		{core, &a.release, "CFRelease"},
 		{core, &a.typeID, "CFGetTypeID"},
 		{core, &a.equal, "CFEqual"},
 		{core, &a.stringTypeID, "CFStringGetTypeID"},
 		{core, &a.numberTypeID, "CFNumberGetTypeID"},
+		{core, &a.boolTypeID, "CFBooleanGetTypeID"},
+		{core, &a.boolGetValue, "CFBooleanGetValue"},
 		{core, &a.dictTypeID, "CFDictionaryGetTypeID"},
 		{core, &a.urlTypeID, "CFURLGetTypeID"},
 		{core, &a.stringCreate, "CFStringCreateWithCString"},
@@ -142,6 +154,8 @@ func loadDarwinCF() *darwinCFAPI {
 		{core, &a.arrayCount, "CFArrayGetCount"},
 		{core, &a.arrayAt, "CFArrayGetValueAtIndex"},
 		{core, &a.dictGet, "CFDictionaryGetValue"},
+		{core, &a.dictCount, "CFDictionaryGetCount"},
+		{core, &a.dictKeysValues, "CFDictionaryGetKeysAndValues"},
 		{core, &a.runLoopCurrent, "CFRunLoopGetCurrent"},
 		{core, &a.addSource, "CFRunLoopAddSource"},
 		{core, &a.removeSource, "CFRunLoopRemoveSource"},
@@ -188,6 +202,20 @@ func loadDarwinCF() *darwinCFAPI {
 		}
 		*c.v = **(**uintptr)(unsafe.Pointer(&p))
 	}
+	for _, sk := range []struct {
+		v    *uintptr
+		name string
+	}{
+		{&a.keyPACEnable, "ProxyAutoConfigEnable"},
+		{&a.keyPACURLString, "ProxyAutoConfigURLString"},
+		{&a.keyPACJS, "ProxyAutoConfigJavaScript"},
+		{&a.keyAutoDiscoveryEnable, "ProxyAutoDiscoveryEnable"},
+		{&a.keyScoped, "__SCOPED__"},
+	} {
+		if *sk.v = a.stringCreate(0, sk.name, cfStringEncodingUTF8); *sk.v == 0 {
+			return nil
+		}
+	}
 	if a.mode = a.stringCreate(0, "binggantv/internal/source.pac", cfStringEncodingUTF8); a.mode == 0 {
 		return nil
 	}
@@ -196,17 +224,34 @@ func loadDarwinCF() *darwinCFAPI {
 }
 
 type darwinProxyCacheEntry struct {
-	proxy *url.URL
-	until time.Time
+	key         string
+	proxy       *url.URL
+	resolvedAt  time.Time
+	seq         uint64
+	settingsGen uint64
+	until       time.Time
+	prev, next  *darwinProxyCacheEntry
 }
 
 type darwinProxyCache struct {
 	mu       sync.Mutex
-	entries  map[string]darwinProxyCacheEntry
+	entries  map[string]*darwinProxyCacheEntry
+	head     *darwinProxyCacheEntry // most recently used
+	tail     *darwinProxyCacheEntry // least recently used
+	gen      uint64
+	seq      uint64
 	ttl      time.Duration
 	maxItems int
 	now      func() time.Time
 	resolve  func(string) *url.URL
+}
+
+func cloneProxyURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	return &cp
 }
 
 func newDarwinProxyCache(ttl time.Duration, maxItems int, nowFn func() time.Time, resolveFn func(string) *url.URL) *darwinProxyCache {
@@ -227,62 +272,347 @@ func newDarwinProxyCache(ttl time.Duration, maxItems int, nowFn func() time.Time
 	}
 }
 
-func (c *darwinProxyCache) lookup(targetURL string) *url.URL {
-	t := c.now()
+func (c *darwinProxyCache) invalidate() {
 	c.mu.Lock()
-	e, ok := c.entries[targetURL]
+	c.gen++
+	c.entries = nil
+	c.head = nil
+	c.tail = nil
 	c.mu.Unlock()
-	if !ok || !t.Before(e.until) {
-		resolved := c.resolve(targetURL)
-		var stored *url.URL
-		if resolved != nil {
-			cp := *resolved
-			stored = &cp
-		}
-		t = c.now()
-		e = darwinProxyCacheEntry{
-			proxy: stored,
-			until: t.Add(c.ttl),
-		}
-		c.mu.Lock()
-		if c.entries == nil {
-			c.entries = make(map[string]darwinProxyCacheEntry, min(c.maxItems, 32))
-		}
-		if _, exists := c.entries[targetURL]; !exists && len(c.entries) >= c.maxItems {
-			var oldestKey string
-			var oldestUntil time.Time
-			for k, cur := range c.entries {
-				if !t.Before(cur.until) {
-					delete(c.entries, k)
-					continue
-				}
-				if oldestKey == "" || cur.until.Before(oldestUntil) {
-					oldestKey, oldestUntil = k, cur.until
-				}
-			}
-			if len(c.entries) >= c.maxItems && oldestKey != "" {
-				delete(c.entries, oldestKey)
-			}
-		}
-		c.entries[targetURL] = e
+}
+
+func (c *darwinProxyCache) pushFrontLocked(e *darwinProxyCacheEntry) {
+	e.prev = nil
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e
+	}
+	c.head = e
+}
+
+func (c *darwinProxyCache) unlinkLocked(e *darwinProxyCacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (c *darwinProxyCache) moveToFrontLocked(e *darwinProxyCacheEntry) {
+	if c.head == e {
+		return
+	}
+	c.unlinkLocked(e)
+	c.pushFrontLocked(e)
+}
+
+func (c *darwinProxyCache) removeEntryLocked(e *darwinProxyCacheEntry) {
+	c.unlinkLocked(e)
+	delete(c.entries, e.key)
+}
+
+// beginLookup checks the cache under lock. On hit, returns (proxy, true, 0, time.Time{}, 0).
+// On miss or expiry, returns (nil, false, startGen, startTime, startSeq) captured atomically
+// before unlocking so store() can reject stale ABA overwrites across invalidations or newer writes.
+func (c *darwinProxyCache) beginLookup(cacheKey string) (proxy *url.URL, hit bool, startGen uint64, startTime time.Time, startSeq uint64) {
+	return c.beginLookupForSettings(cacheKey, 0)
+}
+
+func (c *darwinProxyCache) beginLookupForSettings(cacheKey string, settingsGen uint64) (proxy *url.URL, hit bool, startGen uint64, startTime time.Time, startSeq uint64) {
+	c.mu.Lock()
+	startTime = c.now()
+	if e, ok := c.entries[cacheKey]; ok && startTime.Before(e.until) && e.settingsGen == settingsGen {
+		c.moveToFrontLocked(e)
+		proxy = cloneProxyURL(e.proxy)
 		c.mu.Unlock()
+		return proxy, true, 0, time.Time{}, 0
 	}
-	if e.proxy == nil {
-		return nil
+	startGen = c.gen
+	c.seq++
+	startSeq = c.seq
+	c.mu.Unlock()
+	return nil, false, startGen, startTime, startSeq
+}
+
+// lookupHitOnlyBytes checks for a fresh cached entry using a byte slice key
+// without heap-allocating a string (Go elides string(b) in map index expressions).
+func (c *darwinProxyCache) lookupHitOnlyBytes(cacheKey []byte, settingsGen uint64) (*url.URL, bool) {
+	c.mu.Lock()
+	now := c.now()
+	if e, ok := c.entries[string(cacheKey)]; ok && now.Before(e.until) && e.settingsGen == settingsGen {
+		c.moveToFrontLocked(e)
+		proxy := cloneProxyURL(e.proxy)
+		c.mu.Unlock()
+		return proxy, true
 	}
-	cp := *e.proxy
-	return &cp
+	c.mu.Unlock()
+	return nil, false
+}
+
+// store records a resolved proxy iff the cache generation has not changed since
+// beginLookup, the entry has not already expired, and no newer resolution has
+// already populated cacheKey. Returns true if stored.
+func (c *darwinProxyCache) store(cacheKey string, stored *url.URL, startGen uint64, startTime time.Time, startSeq uint64) bool {
+	return c.storeForSettings(cacheKey, stored, startGen, startTime, startSeq, 0, nil, nil)
+}
+
+func (c *darwinProxyCache) storeForSettings(cacheKey string, stored *url.URL, startGen uint64, startTime time.Time, startSeq uint64, settingsGen uint64, settingsMu *sync.Mutex, currentSettingsGen func() uint64) bool {
+	if settingsMu != nil {
+		settingsMu.Lock()
+		defer settingsMu.Unlock()
+	}
+	if currentSettingsGen != nil && currentSettingsGen() != settingsGen {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != startGen {
+		return false
+	}
+	storeNow := c.now()
+	until := startTime.Add(c.ttl)
+	if !storeNow.Before(until) {
+		return false
+	}
+	if cur, exists := c.entries[cacheKey]; exists {
+		if cur.resolvedAt.After(startTime) || (cur.resolvedAt.Equal(startTime) && cur.seq > startSeq) {
+			return false
+		}
+		cur.proxy = stored
+		cur.resolvedAt = startTime
+		cur.seq = startSeq
+		cur.settingsGen = settingsGen
+		cur.until = until
+		c.moveToFrontLocked(cur)
+		return true
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*darwinProxyCacheEntry, min(c.maxItems, 64))
+	}
+	for len(c.entries) >= c.maxItems && c.tail != nil {
+		c.removeEntryLocked(c.tail)
+	}
+	e := &darwinProxyCacheEntry{
+		key:         cacheKey,
+		proxy:       stored,
+		resolvedAt:  startTime,
+		seq:         startSeq,
+		settingsGen: settingsGen,
+		until:       until,
+	}
+	c.entries[cacheKey] = e
+	c.pushFrontLocked(e)
+	return true
+}
+
+func (c *darwinProxyCache) lookup(targetURL string) *url.URL {
+	if proxy, hit, startGen, startTime, startSeq := c.beginLookup(targetURL); hit {
+		return proxy
+	} else {
+		stored := cloneProxyURL(c.resolve(targetURL))
+		c.store(targetURL, stored, startGen, startTime, startSeq)
+		return cloneProxyURL(stored)
+	}
 }
 
 var darwinSystemProxyCache = newDarwinProxyCache(
 	darwinProxyCacheTTL,
 	darwinProxyCacheMax,
 	time.Now,
-	darwinResolveSystemProxyForTarget,
+	nil,
 )
 
-// defaultNativeSystemProxy resolves macOS system proxy settings (including PAC scripts)
-// against the exact sanitized target URL rather than collapsing requests to scheme://host/.
+func init() {
+	darwinSystemProxyCache.resolve = darwinResolveSystemProxyForTarget
+}
+
+var darwinSystemSettingsCache = struct {
+	mu     sync.Mutex
+	dict   uintptr
+	hasPAC bool
+	until  time.Time
+	gen    uint64
+}{
+	gen: 1,
+}
+
+var darwinSystemSettingsGen atomic.Uint64
+
+func init() {
+	darwinSystemSettingsGen.Store(1)
+}
+
+func currentDarwinSettingsGen() uint64 {
+	return darwinSystemSettingsGen.Load()
+}
+
+// InvalidateSystemProxyCaches clears macOS system proxy settings, resolved target
+// proxy decisions, and cached PAC scripts, incrementing monotonic invalidation
+// generations so any in-flight resolution cannot repopulate stale entries.
+func InvalidateSystemProxyCaches() {
+	var oldDict uintptr
+	darwinSystemSettingsCache.mu.Lock()
+	darwinSystemSettingsCache.gen++
+	darwinSystemSettingsGen.Store(darwinSystemSettingsCache.gen)
+	oldDict = darwinSystemSettingsCache.dict
+	darwinSystemSettingsCache.dict = 0
+	darwinSystemSettingsCache.hasPAC = false
+	darwinSystemSettingsCache.until = time.Time{}
+	darwinSystemProxyCache.invalidate()
+	darwinSystemSettingsCache.mu.Unlock()
+	if oldDict != 0 {
+		if a := darwinCF(); a != nil {
+			a.release(oldDict)
+		}
+	}
+
+	darwinPACScriptStore.mu.Lock()
+	darwinPACScriptStore.gen++
+	darwinPACScriptStore.entries = nil
+	darwinPACScriptStore.mu.Unlock()
+}
+
+func (a *darwinCFAPI) cfTruthy(v uintptr) bool {
+	if v == 0 {
+		return false
+	}
+	tid := a.typeID(v)
+	if tid == a.numberTypeID() {
+		var n int64
+		if a.numberGet(v, cfNumberSInt64Type, &n) {
+			return n != 0
+		}
+		return true
+	}
+	if tid == a.boolTypeID() {
+		return a.boolGetValue(v)
+	}
+	return true
+}
+
+func (a *darwinCFAPI) darwinSettingsHasPAC(dict uintptr, depth int) bool {
+	if dict == 0 || depth > 2 || a.typeID(dict) != a.dictTypeID() {
+		return false
+	}
+	if pacEnable := a.dictGet(dict, a.keyPACEnable); pacEnable != 0 {
+		if a.cfTruthy(pacEnable) {
+			return true
+		}
+	} else if pacURL := a.dictGet(dict, a.keyPACURLString); pacURL != 0 && a.urlString(pacURL) != "" {
+		return true
+	}
+	if a.cfTruthy(a.dictGet(dict, a.keyAutoDiscoveryEnable)) {
+		return true
+	}
+	if pacJS := a.dictGet(dict, a.keyPACJS); pacJS != 0 && a.goString(pacJS) != "" {
+		return true
+	}
+	if scoped := a.dictGet(dict, a.keyScoped); scoped != 0 && a.typeID(scoped) == a.dictTypeID() {
+		n := a.dictCount(scoped)
+		if n > 0 && n <= 256 {
+			vals := make([]uintptr, n)
+			a.dictKeysValues(scoped, nil, &vals[0])
+			for _, v := range vals {
+				if v != 0 && a.typeID(v) == a.dictTypeID() && a.darwinSettingsHasPAC(v, depth+1) {
+					return true
+				}
+			}
+		} else if n > 256 {
+			return true
+		}
+	}
+	return false
+}
+
+func cachedDarwinSettingsHasPAC() (hasPAC bool, ready bool, settingsGen uint64) {
+	now := time.Now()
+	darwinSystemSettingsCache.mu.Lock()
+	if darwinSystemSettingsCache.dict != 0 && now.Before(darwinSystemSettingsCache.until) {
+		hasPAC = darwinSystemSettingsCache.hasPAC
+		settingsGen = darwinSystemSettingsCache.gen
+		ready = true
+	}
+	darwinSystemSettingsCache.mu.Unlock()
+	return hasPAC, ready, settingsGen
+}
+
+func (a *darwinCFAPI) getCachedSettings() (dict uintptr, hasPAC bool, settingsGen uint64, cacheable bool) {
+	now := time.Now()
+	darwinSystemSettingsCache.mu.Lock()
+	if darwinSystemSettingsCache.dict != 0 && now.Before(darwinSystemSettingsCache.until) {
+		dict = darwinSystemSettingsCache.dict
+		hasPAC = darwinSystemSettingsCache.hasPAC
+		settingsGen = darwinSystemSettingsCache.gen
+		a.retain(dict)
+		darwinSystemSettingsCache.mu.Unlock()
+		return dict, hasPAC, settingsGen, true
+	}
+	startGen := darwinSystemSettingsCache.gen
+	darwinSystemSettingsCache.mu.Unlock()
+
+	fresh := a.copySettings()
+	if fresh == 0 {
+		return 0, false, 0, false
+	}
+	freshPAC := a.darwinSettingsHasPAC(fresh, 0)
+
+	darwinSystemSettingsCache.mu.Lock()
+	if darwinSystemSettingsCache.gen != startGen {
+		darwinSystemSettingsCache.mu.Unlock()
+		return fresh, freshPAC, 0, false
+	}
+	old := darwinSystemSettingsCache.dict
+	changed := old != 0 && !a.equal(old, fresh)
+	if changed {
+		darwinSystemSettingsCache.gen++
+		darwinSystemSettingsGen.Store(darwinSystemSettingsCache.gen)
+		darwinSystemProxyCache.invalidate()
+	}
+	settingsGen = darwinSystemSettingsCache.gen
+	darwinSystemSettingsCache.dict = fresh
+	darwinSystemSettingsCache.hasPAC = freshPAC
+	darwinSystemSettingsCache.until = time.Now().Add(darwinSettingsCacheTTL)
+	a.retain(fresh)
+	darwinSystemSettingsCache.mu.Unlock()
+
+	if old != 0 {
+		a.release(old)
+	}
+	return fresh, freshPAC, settingsGen, true
+}
+
+func darwinSettingsGenMatches(settingsGen uint64) bool {
+	darwinSystemSettingsCache.mu.Lock()
+	ok := darwinSystemSettingsCache.gen == settingsGen
+	darwinSystemSettingsCache.mu.Unlock()
+	return ok
+}
+
+func markDarwinSettingsHasPAC() {
+	darwinSystemSettingsCache.mu.Lock()
+	if darwinSystemSettingsCache.dict != 0 {
+		darwinSystemSettingsCache.hasPAC = true
+		darwinSystemSettingsCache.gen++
+		darwinSystemSettingsGen.Store(darwinSystemSettingsCache.gen)
+	}
+	darwinSystemProxyCache.invalidate()
+	darwinSystemSettingsCache.mu.Unlock()
+}
+
+// defaultNativeSystemProxy resolves macOS system proxy settings (including PAC scripts).
+// When no PAC / AutoProxy URL or script is enabled, lookups key by canonical (scheme, host, port)
+// origin so repeated HLS segment and logo fetches on the same origin stay on a fast Go cache path.
+// Whenever PAC / AutoProxy is enabled, lookups ALWAYS key by the exact sanitized full URL
+// (including path, query, explicit port, and RFC 6874 IPv6 zone).
 func defaultNativeSystemProxy(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
@@ -293,16 +623,197 @@ func defaultNativeSystemProxy(req *http.Request) (*url.URL, error) {
 	if noProxy, found := systemNoProxyEnvGetenv(os.Getenv); found || hasStandardProxyEnv() {
 		return proxyFromEnvironmentWithFallback(req, os.Getenv, noProxy, "")
 	}
+	// Pure-Go fast hit path when system settings are already cached and PAC is disabled.
+	if hasPAC, ready, settingsGen := cachedDarwinSettingsHasPAC(); ready && !hasPAC {
+		var originBuf [128]byte
+		if originBytes, ok := appendCanonicalDarwinProxyOrigin(originBuf[:0], req.URL); ok {
+			if proxy, hit := darwinSystemProxyCache.lookupHitOnlyBytes(originBytes, settingsGen); hit {
+				return proxy, nil
+			}
+		}
+	}
+	a := darwinCF()
+	if a == nil {
+		return nil, nil
+	}
+	settings, hasPAC, settingsGen, cacheable := a.getCachedSettings()
+	if settings == 0 {
+		return nil, nil
+	}
+	defer a.release(settings)
+
+	if !hasPAC {
+		var originBuf [128]byte
+		originBytes, ok := appendCanonicalDarwinProxyOrigin(originBuf[:0], req.URL)
+		if !ok {
+			return nil, nil
+		}
+		originKey := string(originBytes)
+		var (
+			startGen  uint64
+			startTime time.Time
+			startSeq  uint64
+		)
+		if cacheable {
+			proxy, hit, gen, ts, seq := darwinSystemProxyCache.beginLookupForSettings(originKey, settingsGen)
+			if hit {
+				return proxy, nil
+			}
+			startGen, startTime, startSeq = gen, ts, seq
+		}
+		targetURL, tok := sanitizeDarwinProxyTargetURL(req.URL)
+		if !tok {
+			return nil, nil
+		}
+		resolved, sawPAC := a.resolveWithSettings(targetURL, settings)
+		stored := cloneProxyURL(resolved)
+		if cacheable {
+			if sawPAC {
+				// Defensive PAC safety invariant: never cache a PAC decision under an origin key.
+				if darwinSettingsGenMatches(settingsGen) {
+					markDarwinSettingsHasPAC()
+				}
+			} else {
+				darwinSystemProxyCache.storeForSettings(originKey, stored, startGen, startTime, startSeq, settingsGen, &darwinSystemSettingsCache.mu, currentDarwinSettingsGen)
+			}
+		}
+		return cloneProxyURL(stored), nil
+	}
+
 	targetURL, ok := sanitizeDarwinProxyTargetURL(req.URL)
 	if !ok {
 		return nil, nil
 	}
-	return darwinSystemProxyCache.lookup(targetURL), nil
+	var (
+		startGen  uint64
+		startTime time.Time
+		startSeq  uint64
+	)
+	if cacheable {
+		proxy, hit, gen, ts, seq := darwinSystemProxyCache.beginLookupForSettings(targetURL, settingsGen)
+		if hit {
+			return proxy, nil
+		}
+		startGen, startTime, startSeq = gen, ts, seq
+	}
+	resolved, _ := a.resolveWithSettings(targetURL, settings)
+	stored := cloneProxyURL(resolved)
+	if cacheable {
+		darwinSystemProxyCache.storeForSettings(targetURL, stored, startGen, startTime, startSeq, settingsGen, &darwinSystemSettingsCache.mu, currentDarwinSettingsGen)
+	}
+	return cloneProxyURL(stored), nil
+}
+
+// appendCanonicalDarwinProxyOrigin writes canonical "scheme://host[:port]" into dst
+// without heap allocation for common ASCII URLs.
+func appendCanonicalDarwinProxyOrigin(dst []byte, u *url.URL) ([]byte, bool) {
+	if u == nil || u.Host == "" {
+		return nil, false
+	}
+	scheme := strings.TrimSpace(u.Scheme)
+	if scheme == "" {
+		return nil, false
+	}
+	for i := 0; i < len(scheme); i++ {
+		c := scheme[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return nil, false
+		}
+		dst = append(dst, c)
+	}
+	dst = append(dst, ':', '/', '/')
+	rawHost := strings.TrimSpace(u.Host)
+	if rawHost == "" {
+		return nil, false
+	}
+	// Fast path for plain ASCII host[:port] without IPv6 brackets, percent, or non-ASCII.
+	if rawHost[0] != '[' {
+		colon := -1
+		fastOK := true
+		for i := 0; i < len(rawHost); i++ {
+			c := rawHost[i]
+			if c <= 0x20 || c >= 0x7f || c == '%' || c == '[' || c == ']' || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+				fastOK = false
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false
+				}
+				colon = i
+			}
+		}
+		if fastOK {
+			hostPart := rawHost
+			var portPart string
+			if colon >= 0 {
+				hostPart = rawHost[:colon]
+				portPart = rawHost[colon+1:]
+			}
+			if hostPart == "" {
+				return nil, false
+			}
+			if portPart != "" {
+				n, ok := parseDarwinPort(portPart)
+				if !ok {
+					return nil, false
+				}
+				for i := 0; i < len(hostPart); i++ {
+					c := hostPart[i]
+					if c >= 'A' && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					dst = append(dst, c)
+				}
+				dst = append(dst, ':')
+				dst = strconv.AppendInt(dst, int64(n), 10)
+				return dst, true
+			}
+			for i := 0; i < len(hostPart); i++ {
+				c := hostPart[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				dst = append(dst, c)
+			}
+			return dst, true
+		}
+	}
+	host := canonicalDarwinProxyHost(rawHost)
+	if host == "" {
+		return nil, false
+	}
+	dst = append(dst, host...)
+	return dst, true
+}
+
+func parseDarwinPort(portStr string) (int, bool) {
+	if portStr == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(portStr); i++ {
+		c := portStr[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+		if n > 65535 {
+			return 0, false
+		}
+	}
+	if n < 1 {
+		return 0, false
+	}
+	return n, true
 }
 
 // sanitizeDarwinProxyTargetURL strips userinfo and fragment while preserving scheme,
-// canonical lowercased host, port, EscapedPath() verbatim (never coercing "" to "/"),
-// ForceQuery, and RawQuery.
+// canonical lowercased host, explicit port (stripping bare trailing colon), EscapedPath()
+// verbatim (never coercing "" to "/"), ForceQuery, and RawQuery.
 func sanitizeDarwinProxyTargetURL(u *url.URL) (string, bool) {
 	if u == nil {
 		return "", false
@@ -342,30 +853,75 @@ func canonicalDarwinProxyHost(rawHost string) string {
 	if rawHost == "" {
 		return ""
 	}
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return ""
+		}
+	}
 	if strings.HasPrefix(rawHost, "[") {
 		end := strings.LastIndexByte(rawHost, ']')
-		if end < 0 {
+		if end <= 1 {
 			return ""
 		}
 		inside := rawHost[1:end]
 		rest := rawHost[end+1:]
+		portSuffix := ""
+		if rest != "" {
+			if rest[0] != ':' {
+				return ""
+			}
+			portPart := rest[1:]
+			if portPart != "" {
+				n, ok := parseDarwinPort(portPart)
+				if !ok {
+					return ""
+				}
+				portSuffix = ":" + strconv.Itoa(n)
+			}
+		}
 		if zoneIdx := strings.IndexByte(inside, '%'); zoneIdx >= 0 {
 			addrPart := strings.ToLower(inside[:zoneIdx])
+			if addrPart == "" {
+				return ""
+			}
 			// rawHost comes from url.URL.Host where net/url has already unescaped
 			// the RFC 6874 "%25" zone separator to "%" (e.g. "[fe80::1%2525en0]" ->
 			// "[fe80::1%25en0]" for zone "25en0") and decoded any percent-encoded
 			// zone bytes such as "%5D" -> "]". Re-encode strictly per RFC 6874.
-			return "[" + addrPart + "%25" + encodeDarwinRFC6874Zone(inside[zoneIdx+1:]) + "]" + rest
+			return "[" + addrPart + "%25" + encodeDarwinRFC6874Zone(inside[zoneIdx+1:]) + "]" + portSuffix
 		}
-		return "[" + strings.ToLower(inside) + "]" + rest
+		return "[" + strings.ToLower(inside) + "]" + portSuffix
 	}
-	lower := strings.ToLower(rawHost)
+	if strings.ContainsAny(rawHost, "[]") {
+		return ""
+	}
+	hostPart := rawHost
+	portSuffix := ""
+	if colon := strings.IndexByte(rawHost, ':'); colon >= 0 {
+		if strings.IndexByte(rawHost[colon+1:], ':') >= 0 {
+			return ""
+		}
+		hostPart = rawHost[:colon]
+		portPart := rawHost[colon+1:]
+		if hostPart == "" {
+			return ""
+		}
+		if portPart != "" {
+			n, ok := parseDarwinPort(portPart)
+			if !ok {
+				return ""
+			}
+			portSuffix = ":" + strconv.Itoa(n)
+		}
+	}
+	lower := strings.ToLower(hostPart)
 	for i := 0; i < len(lower); i++ {
-		if lower[i] >= 0x80 || lower[i] == '%' || lower[i] == ' ' {
-			return strings.TrimPrefix((&url.URL{Host: lower}).String(), "//")
+		if lower[i] >= 0x80 || lower[i] == '%' {
+			return strings.TrimPrefix((&url.URL{Host: lower}).String(), "//") + portSuffix
 		}
 	}
-	return lower
+	return lower + portSuffix
 }
 
 func encodeDarwinRFC6874Zone(zone string) string {
@@ -389,12 +945,14 @@ func encodeDarwinRFC6874Zone(zone string) string {
 // wrapDarwinPACScriptForTarget preserves full-URL PAC evaluation on modern macOS.
 // Modern CFNetwork strips path and query from target CFURLRef internally (reducing
 // even http://host/path?query and empty-path http://host to http://host/) before
-// calling FindProxyForURL(url, host). Rebinding FindProxyForURL/FindProxyForURLEx
-// inside CFNetwork's own JavaScriptCore PAC sandbox supplies the exact sanitized
-// targetURL while keeping CFNetwork's native host extraction and PAC helpers.
-// It also encodes PAC `HTTPS host[:port]` directives into synthetic `.pac-https.invalid`
-// PROXY tokens so CFNetwork preserves their position in the returned proxy list instead
-// of dropping `HTTPS` entries, and drops directives with out-of-range ports.
+// calling FindProxyForURL(url, host). Evaluating the original script inside an inner
+// IIFE safely supports function, var, let, const, and global-this declarations of
+// FindProxyForURL/FindProxyForURLEx without throwing TypeError on readonly ES6 const
+// bindings, while keeping CFNetwork's native host extraction and PAC helpers.
+// It also encodes PAC `HTTPS host[:port]` directives into RFC 1035-safe (<=63 byte
+// label, <=253 byte total) single- or multi-chunk `.pac-https.invalid` PROXY tokens
+// so CFNetwork preserves their position in the returned proxy list for any valid
+// hostname length, and drops directives with out-of-range ports.
 func wrapDarwinPACScriptForTarget(pacScript, targetURL string) string {
 	pacScript = strings.TrimPrefix(pacScript, "\xef\xbb\xbf")
 	if targetURL == "" {
@@ -404,25 +962,31 @@ func wrapDarwinPACScriptForTarget(pacScript, targetURL string) string {
 	if err != nil {
 		return pacScript
 	}
-	return pacScript + "\n;\n(function(__fullURL){\n" +
-		"function __hexHost(h){var u=unescape(encodeURIComponent(h)),x=\"\",i,b,o=[];for(i=0;i<u.length;i++){b=u.charCodeAt(i).toString(16);x+=b.length<2?\"0\"+b:b;}if(!x)return \"\";for(i=0;i<x.length;i+=32){o.push(x.slice(i,i+32));}o.push(\"pac-https\",\"invalid\");return o.join(\".\");}\n" +
-		"function __validPort(p){if(!/^\\d+$/.test(p))return 0;var n=Number(p);return(n>=1&&n<=65535)?n:0;}\n" +
-		"function __splitHP(a){a=a.replace(/^\\s+|\\s+$/g,\"\");if(!a)return null;var h=\"\",p=\"\",r=\"\",i;if(a.charAt(0)===\"[\"){i=a.indexOf(\"]\");if(i<=1)return null;h=a.slice(1,i);r=a.slice(i+1);if(r!==\"\"){if(r.charAt(0)!==\":\")return null;p=r.slice(1);if(p===\"\")return null;}}else{i=a.indexOf(\":\");if(i!==-1){if(a.indexOf(\":\",i+1)!==-1)return null;h=a.slice(0,i);p=a.slice(i+1);if(p===\"\")return null;}else{h=a;}}if(!h||/[\\s\\/\\\\@]/.test(h))return null;return{h:h,p:p,b:a.charAt(0)===\"[\"};}\n" +
-		"function __encHTTPS(a){var sp=__splitHP(a);if(!sp)return \"\";var pn=sp.p===\"\"?443:__validPort(sp.p);if(!pn)return \"\";var eh=__hexHost(sp.h);return eh?(\"PROXY \"+eh+\":\"+String(pn)):\"\";}\n" +
-		"function __checkDir(kw,a){var sp=__splitHP(a);if(!sp)return \"\";if(sp.p!==\"\"){var pn=__validPort(sp.p);if(!pn)return \"\";return kw+\" \"+(sp.b?(\"[\"+sp.h+\"]\"):sp.h)+\":\"+String(pn);}return kw+\" \"+(sp.b?(\"[\"+sp.h+\"]\"):sp.h);}\n" +
-		"function __norm(r){if(typeof r!==\"string\")return r;var ps=r.split(\";\"),o=[],i,s,m,e;for(i=0;i<ps.length;i++){s=ps[i].replace(/^\\s+|\\s+$/g,\"\");if(!s)continue;if((m=/^SOCKS5H?\\s+(.+)$/i.exec(s))){e=__checkDir(\"SOCKS\",m[1]);if(e)o.push(e);}else if((m=/^SOCKS\\s+(.+)$/i.exec(s))){e=__checkDir(\"SOCKS\",m[1]);if(e)o.push(e);}else if((m=/^(?:PROXY|HTTP)\\s+(.+)$/i.exec(s))){e=__checkDir(\"PROXY\",m[1]);if(e)o.push(e);}else if((m=/^HTTPS\\s+(.+)$/i.exec(s))){e=__encHTTPS(m[1]);if(e)o.push(e);}else{o.push(s);}}return o.join(\"; \");}\n" +
-		"if(typeof FindProxyForURL===\"function\"){var __orig=FindProxyForURL;FindProxyForURL=function(u,h){return __norm(__orig(__fullURL,h));};}\n" +
-		"if(typeof FindProxyForURLEx===\"function\"){var __origEx=FindProxyForURLEx;FindProxyForURLEx=function(u,h){return __norm(__origEx(__fullURL,h));};}\n" +
-		"})(" + string(quotedURL) + ");\n"
+	return "(function(__kankan_url,__kankan_global){\n" +
+		"function __kankan_hexLabels(x){var o=[],i;for(i=0;i<x.length;i+=62){o.push(x.slice(i,i+62));}return o;}\n" +
+		"function __kankan_validPort(p){if(!/^\\d+$/.test(p))return 0;var n=Number(p);return(n>=1&&n<=65535)?n:0;}\n" +
+		"function __kankan_splitHP(a){a=a.replace(/^\\s+|\\s+$/g,\"\");if(!a)return null;var h=\"\",p=\"\",r=\"\",i;if(a.charAt(0)===\"[\"){i=a.indexOf(\"]\");if(i<=1)return null;h=a.slice(1,i);r=a.slice(i+1);if(r!==\"\"){if(r.charAt(0)!==\":\")return null;p=r.slice(1);if(p===\"\")return null;}}else{i=a.indexOf(\":\");if(i!==-1){if(a.indexOf(\":\",i+1)!==-1)return null;h=a.slice(0,i);p=a.slice(i+1);if(p===\"\")return null;}else{h=a;}}if(!h||/[\\s\\/\\\\@]/.test(h))return null;return{h:h,p:p,b:a.charAt(0)===\"[\"};}\n" +
+		"function __kankan_encHTTPS(a){var sp=__kankan_splitHP(a);if(!sp)return \"\";var pn=sp.p===\"\"?443:__kankan_validPort(sp.p);if(!pn)return \"\";var u=unescape(encodeURIComponent(sp.h)),x=\"\",i,b;for(i=0;i<u.length;i++){b=u.charCodeAt(i).toString(16);x+=b.length<2?\"0\"+b:b;}if(!x)return \"\";var single=__kankan_hexLabels(x).join(\".\")+\".pac-https.invalid\";if(single.length<=253){return \"PROXY \"+single+\":\"+String(pn);}var chunks=[],step=186;for(i=0;i<x.length;i+=step){chunks.push(x.slice(i,i+step));}if(chunks.length>8)return \"\";var out=[];for(i=0;i<chunks.length;i++){out.push(\"PROXY c\"+String(i)+\"-\"+String(chunks.length)+\".\"+__kankan_hexLabels(chunks[i]).join(\".\")+\".pac-https.invalid:\"+String(pn));}return out.join(\"; \");}\n" +
+		"function __kankan_checkDir(kw,a){var sp=__kankan_splitHP(a);if(!sp)return \"\";if(sp.p!==\"\"){var pn=__kankan_validPort(sp.p);if(!pn)return \"\";return kw+\" \"+(sp.b?(\"[\"+sp.h+\"]\"):sp.h)+\":\"+String(pn);}return kw+\" \"+(sp.b?(\"[\"+sp.h+\"]\"):sp.h);}\n" +
+		"function __kankan_norm(r){if(typeof r!==\"string\")return r;var ps=r.split(\";\"),o=[],i,s,m,e;for(i=0;i<ps.length;i++){s=ps[i].replace(/^\\s+|\\s+$/g,\"\");if(!s)continue;if((m=/^SOCKS5H?\\s+(.+)$/i.exec(s))){e=__kankan_checkDir(\"SOCKS\",m[1]);if(e)o.push(e);}else if((m=/^SOCKS\\s+(.+)$/i.exec(s))){e=__kankan_checkDir(\"SOCKS\",m[1]);if(e)o.push(e);}else if((m=/^(?:PROXY|HTTP)\\s+(.+)$/i.exec(s))){e=__kankan_checkDir(\"PROXY\",m[1]);if(e)o.push(e);}else if((m=/^HTTPS\\s+(.+)$/i.exec(s))){e=__kankan_encHTTPS(m[1]);if(e)o.push(e);}else{o.push(s);}}return o.join(\"; \");}\n" +
+		"var __kankan_exp=(function(){\n" +
+		pacScript + "\n;\n" +
+		"return{fn:typeof FindProxyForURL===\"function\"?FindProxyForURL:null,fnEx:typeof FindProxyForURLEx===\"function\"?FindProxyForURLEx:null};\n" +
+		"}).call(__kankan_global);\n" +
+		"if(__kankan_exp.fn){__kankan_global.FindProxyForURL=function(u,h){return __kankan_norm(__kankan_exp.fn(__kankan_url,h));};}\n" +
+		"if(__kankan_exp.fnEx){__kankan_global.FindProxyForURLEx=function(u,h){return __kankan_norm(__kankan_exp.fnEx(__kankan_url,h));};if(!__kankan_exp.fn){__kankan_global.FindProxyForURL=__kankan_global.FindProxyForURLEx;}}\n" +
+		"})(" + string(quotedURL) + ",this);\n"
 }
 
 type darwinPACScriptCacheEntry struct {
-	script string
-	until  time.Time
+	script    string
+	fetchedAt time.Time
+	until     time.Time
 }
 
 var darwinPACScriptStore struct {
 	mu        sync.Mutex
+	gen       uint64
 	entries   map[string]darwinPACScriptCacheEntry
 	transport *http.Transport
 	client    *http.Client
@@ -595,6 +1159,62 @@ func fetchDarwinPACScriptViaNSURLSession(pacURL string, deadline time.Time) ([]b
 	}
 }
 
+func isFilePACURL(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "file:")
+}
+
+func readDarwinRegularPACFile(filePath string, deadline time.Time) ([]byte, bool) {
+	if !deadline.IsZero() && time.Until(deadline) <= 0 {
+		return nil, false
+	}
+	// Open non-blocking without following a trailing symlink so a FIFO, pipe,
+	// socket, device, or symlink-to-FIFO can never block or bypass regular-file checks.
+	fd, err := syscall.Open(filePath, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false
+	}
+	f := os.NewFile(uintptr(fd), filePath)
+	if f == nil {
+		_ = syscall.Close(fd)
+		return nil, false
+	}
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > darwinPACMaxBytes {
+		_ = f.Close()
+		return nil, false
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(effectiveDarwinPACTimeout())
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		_ = f.Close()
+		return nil, false
+	}
+	type fileReadResult struct {
+		data []byte
+		err  error
+	}
+	done := make(chan fileReadResult, 1)
+	go func() {
+		data, rErr := io.ReadAll(io.LimitReader(f, darwinPACMaxBytes+1))
+		_ = f.Close()
+		done <- fileReadResult{data: data, err: rErr}
+	}()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		if res.err != nil || len(res.data) == 0 || len(res.data) > darwinPACMaxBytes {
+			return nil, false
+		}
+		return res.data, true
+	case <-timer.C:
+		_ = f.Close()
+		return nil, false
+	}
+}
+
 func fetchDarwinPACScript(pacURL string, deadline time.Time) (string, bool) {
 	pacURL = strings.TrimSpace(pacURL)
 	if pacURL == "" {
@@ -606,6 +1226,7 @@ func fetchDarwinPACScript(pacURL string, deadline time.Time) (string, bool) {
 		darwinPACScriptStore.mu.Unlock()
 		return e.script, true
 	}
+	startGen := darwinPACScriptStore.gen
 	tr := darwinPACScriptStore.transport
 	client := darwinPACScriptStore.client
 	if client == nil || tr == nil {
@@ -643,13 +1264,8 @@ func fetchDarwinPACScript(pacURL string, deadline time.Time) (string, bool) {
 		if filePath == "" {
 			return "", false
 		}
-		f, fErr := os.Open(filePath)
-		if fErr != nil {
-			return "", false
-		}
-		data, rErr := io.ReadAll(io.LimitReader(f, darwinPACMaxBytes+1))
-		_ = f.Close()
-		if rErr != nil || len(data) == 0 || len(data) > darwinPACMaxBytes {
+		data, ok := readDarwinRegularPACFile(filePath, deadline)
+		if !ok {
 			return "", false
 		}
 		body = data
@@ -696,29 +1312,35 @@ func fetchDarwinPACScript(pacURL string, deadline time.Time) (string, bool) {
 
 	script := string(body)
 	storeNow := time.Now()
+	until := now.Add(darwinProxyCacheTTL)
 	darwinPACScriptStore.mu.Lock()
-	if darwinPACScriptStore.entries == nil {
-		darwinPACScriptStore.entries = make(map[string]darwinPACScriptCacheEntry, min(darwinPACScriptMax, 8))
-	}
-	if _, exists := darwinPACScriptStore.entries[pacURL]; !exists && len(darwinPACScriptStore.entries) >= darwinPACScriptMax {
-		var oldestKey string
-		var oldestUntil time.Time
-		for k, cur := range darwinPACScriptStore.entries {
-			if !storeNow.Before(cur.until) {
-				delete(darwinPACScriptStore.entries, k)
-				continue
+	if darwinPACScriptStore.gen == startGen && storeNow.Before(until) {
+		if existing, exists := darwinPACScriptStore.entries[pacURL]; !exists || !existing.fetchedAt.After(now) {
+			if darwinPACScriptStore.entries == nil {
+				darwinPACScriptStore.entries = make(map[string]darwinPACScriptCacheEntry, min(darwinPACScriptMax, 8))
 			}
-			if oldestKey == "" || cur.until.Before(oldestUntil) {
-				oldestKey, oldestUntil = k, cur.until
+			if !exists && len(darwinPACScriptStore.entries) >= darwinPACScriptMax {
+				var oldestKey string
+				var oldestUntil time.Time
+				for k, cur := range darwinPACScriptStore.entries {
+					if !storeNow.Before(cur.until) {
+						delete(darwinPACScriptStore.entries, k)
+						continue
+					}
+					if oldestKey == "" || cur.until.Before(oldestUntil) {
+						oldestKey, oldestUntil = k, cur.until
+					}
+				}
+				if len(darwinPACScriptStore.entries) >= darwinPACScriptMax && oldestKey != "" {
+					delete(darwinPACScriptStore.entries, oldestKey)
+				}
+			}
+			darwinPACScriptStore.entries[pacURL] = darwinPACScriptCacheEntry{
+				script:    script,
+				fetchedAt: now,
+				until:     until,
 			}
 		}
-		if len(darwinPACScriptStore.entries) >= darwinPACScriptMax && oldestKey != "" {
-			delete(darwinPACScriptStore.entries, oldestKey)
-		}
-	}
-	darwinPACScriptStore.entries[pacURL] = darwinPACScriptCacheEntry{
-		script: script,
-		until:  storeNow.Add(darwinProxyCacheTTL),
 	}
 	darwinPACScriptStore.mu.Unlock()
 	return script, true
@@ -841,10 +1463,9 @@ func isRFC3986QueryChar(c byte) bool {
 	}
 }
 
-func darwinResolveSystemProxyForTarget(targetURL string) *url.URL {
-	a := darwinCF()
-	if a == nil {
-		return nil
+func (a *darwinCFAPI) resolveWithSettings(targetURL string, settings uintptr) (*url.URL, bool) {
+	if a == nil || settings == 0 {
+		return nil, false
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -853,24 +1474,33 @@ func darwinResolveSystemProxyForTarget(targetURL string) *url.URL {
 
 	u := a.createCFURL(targetURL)
 	if u == 0 {
-		return nil
+		return nil, false
 	}
 	defer a.release(u)
 
-	settings := a.copySettings()
-	if settings == 0 {
-		return nil
-	}
-	defer a.release(settings)
-
 	list := a.copyProxies(u, settings)
 	if list == 0 {
-		return nil
+		return nil, false
 	}
 	defer a.release(list)
 
 	deadline := time.Now().Add(effectiveDarwinPACTimeout())
-	return firstSupportedDarwinProxy(a.proxies(list, u, targetURL, deadline))
+	entries, sawPAC := a.proxiesWithPACFlag(list, u, targetURL, deadline)
+	return firstSupportedDarwinProxy(entries), sawPAC
+}
+
+func darwinResolveSystemProxyForTarget(targetURL string) *url.URL {
+	a := darwinCF()
+	if a == nil {
+		return nil
+	}
+	settings, _, _, _ := a.getCachedSettings()
+	if settings == 0 {
+		return nil
+	}
+	defer a.release(settings)
+	proxy, _ := a.resolveWithSettings(targetURL, settings)
+	return proxy
 }
 
 // darwinEvalPACScript evaluates an inline PAC JavaScript string against rawTargetURL
@@ -899,7 +1529,7 @@ func darwinEvalPAC(pacSource, rawTargetURL string, isScript bool) (*url.URL, err
 		if fetched, ok := fetchDarwinPACScript(pacSource, deadline); ok {
 			pacSource = fetched
 			isScript = true
-		} else if time.Until(deadline) <= 0 {
+		} else if isFilePACURL(pacSource) || time.Until(deadline) <= 0 {
 			return nil, nil
 		}
 	}
@@ -948,53 +1578,156 @@ func (a *darwinCFAPI) runWrappedPACScript(rawScript string, target uintptr, targ
 }
 
 func (a *darwinCFAPI) proxies(list, target uintptr, targetURL string, deadline time.Time) []string {
+	entries, _ := a.proxiesWithPACFlag(list, target, targetURL, deadline)
+	return entries
+}
+
+func (a *darwinCFAPI) proxiesWithPACFlag(list, target uintptr, targetURL string, deadline time.Time) ([]string, bool) {
 	var out []string
+	var sawPAC bool
+	var (
+		chunkTotal   int
+		chunkNextIdx int
+		chunkPort    int64
+		chunkHex     strings.Builder
+	)
+	resetChunks := func() {
+		chunkTotal = 0
+		chunkNextIdx = 0
+		chunkPort = 0
+		chunkHex.Reset()
+	}
+
 	count := a.arrayCount(list)
 	for i := range count {
 		d := a.arrayAt(list, i)
 		if d == 0 || a.typeID(d) != a.dictTypeID() {
+			resetChunks()
 			continue
 		}
 		typ := a.dictGet(d, a.keyType)
 		switch {
 		case typ == 0:
+			resetChunks()
 		case a.equal(typ, a.typeNone):
+			resetChunks()
 			out = append(out, "direct://")
 		case a.equal(typ, a.typeHTTP), a.equal(typ, a.typeHTTPS):
+			// Check for multi-chunk encoded PAC HTTPS hostnames before single-entry decoding.
+			rawHost := strings.TrimSpace(a.goString(a.dictGet(d, a.keyHost)))
+			if idx, total, hexPart, isChunk := parseDarwinPACHTTPSChunk(rawHost); isChunk {
+				port, portOK := a.dictPort(d)
+				if !portOK {
+					resetChunks()
+					continue
+				}
+				if idx == 0 {
+					resetChunks()
+					chunkTotal = total
+					chunkNextIdx = 1
+					chunkPort = port
+					chunkHex.WriteString(hexPart)
+				} else if chunkTotal > 0 && total == chunkTotal && idx == chunkNextIdx && port == chunkPort {
+					chunkHex.WriteString(hexPart)
+					chunkNextIdx++
+					if chunkNextIdx == chunkTotal {
+						decodedHost, ok := decodeDarwinPACHTTPSHex(chunkHex.String())
+						p := chunkPort
+						resetChunks()
+						if ok {
+							out = append(out, "https://"+net.JoinHostPort(decodedHost, strconv.FormatInt(p, 10)))
+						}
+					}
+				} else {
+					resetChunks()
+				}
+				continue
+			}
+			resetChunks()
 			// macOS CFNetwork reports Secure Web Proxy (HTTPS) as kCFProxyTypeHTTPS;
 			// it is spoken to over HTTP CONNECT. PAC `HTTPS host[:port]` directives
 			// encoded with darwinPACHTTPSSuffix are decoded back to "https://" in server().
 			out = append(out, a.server("http", d))
 		case a.equal(typ, a.typeSOCKS):
+			resetChunks()
 			out = append(out, a.server("socks5", d))
 		case target != 0 && a.equal(typ, a.typePACURL):
+			resetChunks()
+			sawPAC = true
 			if !deadline.IsZero() && time.Until(deadline) <= 0 {
 				continue
 			}
 			pacURLRef := a.dictGet(d, a.keyPACURL)
-			if rawScript, ok := fetchDarwinPACScript(a.urlString(pacURLRef), deadline); ok {
+			pacURLStr := a.urlString(pacURLRef)
+			if rawScript, ok := fetchDarwinPACScript(pacURLStr, deadline); ok {
 				out = append(out, a.runWrappedPACScript(rawScript, target, targetURL, deadline)...)
-			} else if deadline.IsZero() || time.Until(deadline) > 0 {
+			} else if !isFilePACURL(pacURLStr) && (deadline.IsZero() || time.Until(deadline) > 0) {
 				out = append(out, a.runPAC(pacURLRef, target, false, deadline)...)
 			}
 		case target != 0 && a.equal(typ, a.typePACScript):
+			resetChunks()
+			sawPAC = true
 			if !deadline.IsZero() && time.Until(deadline) <= 0 {
 				continue
 			}
 			rawScript := a.goString(a.dictGet(d, a.keyPACScript))
 			out = append(out, a.runWrappedPACScript(rawScript, target, targetURL, deadline)...)
+		default:
+			resetChunks()
 		}
 	}
-	return out
+	return out, sawPAC
 }
 
-func decodeDarwinPACHTTPSHost(host string) (string, bool) {
+func (a *darwinCFAPI) dictPort(d uintptr) (int64, bool) {
+	n := a.dictGet(d, a.keyPort)
+	if n == 0 || a.typeID(n) != a.numberTypeID() {
+		return 0, false
+	}
+	var port int64
+	if !a.numberGet(n, cfNumberSInt64Type, &port) || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+// parseDarwinPACHTTPSChunk parses multi-chunk synthetic HTTPS proxy hosts of the form
+// "c<idx>-<total>.<hex-labels>.pac-https.invalid".
+func parseDarwinPACHTTPSChunk(host string) (idx, total int, hexPart string, ok bool) {
 	lower := strings.ToLower(host)
 	if !strings.HasSuffix(lower, darwinPACHTTPSSuffix) {
-		return "", false
+		return 0, 0, "", false
 	}
-	hexPart := strings.ReplaceAll(lower[:len(lower)-len(darwinPACHTTPSSuffix)], ".", "")
+	body := lower[:len(lower)-len(darwinPACHTTPSSuffix)]
+	dot := strings.IndexByte(body, '.')
+	if dot <= 3 || body[0] != 'c' {
+		return 0, 0, "", false
+	}
+	meta := body[1:dot]
+	dash := strings.IndexByte(meta, '-')
+	if dash <= 0 || dash >= len(meta)-1 {
+		return 0, 0, "", false
+	}
+	idx, err1 := strconv.Atoi(meta[:dash])
+	total, err2 := strconv.Atoi(meta[dash+1:])
+	if err1 != nil || err2 != nil || total < 2 || total > 8 || idx < 0 || idx >= total {
+		return 0, 0, "", false
+	}
+	hexPart = strings.ReplaceAll(body[dot+1:], ".", "")
 	if hexPart == "" || len(hexPart)%2 != 0 {
+		return 0, 0, "", false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return 0, 0, "", false
+		}
+	}
+	return idx, total, hexPart, true
+}
+
+func decodeDarwinPACHTTPSHex(hexPart string) (string, bool) {
+	if hexPart == "" || len(hexPart)%2 != 0 || len(hexPart) > 2048 {
 		return "", false
 	}
 	raw, err := hex.DecodeString(hexPart)
@@ -1011,6 +1744,15 @@ func decodeDarwinPACHTTPSHost(host string) (string, bool) {
 		return "", false
 	}
 	return decoded, true
+}
+
+func decodeDarwinPACHTTPSHost(host string) (string, bool) {
+	lower := strings.ToLower(host)
+	if !strings.HasSuffix(lower, darwinPACHTTPSSuffix) {
+		return "", false
+	}
+	hexPart := strings.ReplaceAll(lower[:len(lower)-len(darwinPACHTTPSSuffix)], ".", "")
+	return decodeDarwinPACHTTPSHex(hexPart)
 }
 
 func (a *darwinCFAPI) server(scheme string, d uintptr) string {

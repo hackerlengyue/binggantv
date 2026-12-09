@@ -384,11 +384,7 @@ extension MTLDevice {
             return (1 ... 32_768).contains(width) && (1 ... 32_768).contains(height)
         }
         #endif
-        #if os(macOS)
         let limit = 16_384
-        #else
-        let limit = supportsFamily(.apple3) ? 16_384 : 8_192
-        #endif
         return (1 ... limit).contains(width) && (1 ... limit).contains(height)
     }
 }

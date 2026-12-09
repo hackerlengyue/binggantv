@@ -167,20 +167,20 @@ func classifyXtreamTransportError(err error) XtreamReason {
 	if err == nil {
 		return XtreamReasonRequestFailed
 	}
-	if errors.Is(err, context.DeadlineExceeded) || matchesSocketError(err, syscall.ETIMEDOUT) {
+	if errors.Is(err, context.DeadlineExceeded) || netx.MatchesSocketError(err, syscall.ETIMEDOUT) {
 		return XtreamReasonTimeout
 	}
 	if errors.Is(err, context.Canceled) {
 		return XtreamReasonRequestFailed
 	}
-	if matchesSocketError(err, syscall.ECONNREFUSED) {
+	if netx.MatchesSocketError(err, syscall.ECONNREFUSED) {
 		return XtreamReasonOffline
 	}
-	if matchesSocketError(err, syscall.ENETUNREACH) || matchesSocketError(err, syscall.EHOSTUNREACH) {
+	if netx.MatchesSocketError(err, syscall.ENETUNREACH) || netx.MatchesSocketError(err, syscall.EHOSTUNREACH) {
 		return XtreamReasonUnreachable
 	}
-	if matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
-		matchesSocketError(err, syscall.ECONNABORTED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if netx.MatchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		netx.MatchesSocketError(err, syscall.ECONNABORTED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return XtreamReasonConnectionLost
 	}
 	var dnsErr *net.DNSError
@@ -635,7 +635,9 @@ func readCatalogPositiveIntField(dec *jsontext.Decoder) (int64, error) {
 			return 0, nil
 		}
 		if f, err := tok.Float(); err == nil {
-			if f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f <= float64(math.MaxInt64) {
+			// float64(math.MaxInt64) rounds up to 2^63 (9223372036854775808.0), which
+			// overflows int64(f) to math.MinInt64 on amd64. Require strict < 2^63.
+			if f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) && f < math.Ldexp(1, 63) && math.Trunc(f) == f {
 				return int64(f), nil
 			}
 		}
@@ -675,7 +677,7 @@ func readCatalogArchiveField(dec *jsontext.Decoder) (bool, error) {
 			return n > 0, nil
 		}
 		if f, err := tok.Float(); err == nil {
-			return int64(f) > 0, nil
+			return !math.IsNaN(f) && f >= 1, nil
 		}
 		return false, nil
 	case '"':
@@ -1307,11 +1309,11 @@ func xtreamCatchupZoneName(name string) bool {
 func xtreamCatchupZone(serverInfo ojson.Result) string {
 	timestamp, timestampErr := strconv.ParseInt(xtreamText(serverInfo.Get("timestamp_now")), 10, 64)
 	name := xtreamText(serverInfo.Get("timezone"))
-	if offset, ok := parseXtreamFixedZone(name); ok {
+	if offset, ok := ParseXtreamTimezoneOffset(name); ok {
 		if offset == 0 {
 			return "|+00:00"
 		}
-		return xtreamOffsetSuffix(offset)
+		return xtreamOffsetSuffix(int64(offset))
 	}
 	if xtreamCatchupZoneName(name) {
 		if _, err := time.LoadLocation(name); err == nil {
@@ -1353,7 +1355,9 @@ func xtreamCatchupZone(serverInfo ojson.Result) string {
 	return ""
 }
 
-func parseXtreamFixedZone(name string) (int64, bool) {
+// ParseXtreamTimezoneOffset parses an Xtream fixed timezone offset descriptor
+// (e.g. "UTC", "GMT+08:00", "+0800", "-05:30") into seconds east of UTC within [-14h, +14h].
+func ParseXtreamTimezoneOffset(name string) (int, bool) {
 	prefixed := len(name) >= 3 && (strings.EqualFold(name[:3], "UTC") || strings.EqualFold(name[:3], "GMT"))
 	if prefixed {
 		name = name[3:]
@@ -1364,6 +1368,7 @@ func parseXtreamFixedZone(name string) (int64, bool) {
 	if len(name) < 2 || (name[0] != '+' && name[0] != '-') {
 		return 0, false
 	}
+	sign := name[0]
 	hours, minutes, hasColon := strings.Cut(name[1:], ":")
 	if !prefixed && !hasColon {
 		if len(hours) != 4 {
@@ -1375,13 +1380,20 @@ func parseXtreamFixedZone(name string) (int64, bool) {
 		(hasColon && len(minutes) != 2) || strings.Trim(hours+minutes, "0123456789") != "" {
 		return 0, false
 	}
-	h, _ := strconv.ParseInt(hours, 10, 64)
-	m, _ := strconv.ParseInt(minutes, 10, 64)
-	if m >= 60 || h > 14 || (h == 14 && m != 0) {
+	h, errH := strconv.Atoi(hours)
+	m := 0
+	if minutes != "" {
+		var errM error
+		m, errM = strconv.Atoi(minutes)
+		if errM != nil {
+			return 0, false
+		}
+	}
+	if errH != nil || m >= 60 || h > 14 || (h == 14 && m != 0) {
 		return 0, false
 	}
 	offset := h*3600 + m*60
-	if name[0] == '-' {
+	if sign == '-' {
 		offset = -offset
 	}
 	return offset, true

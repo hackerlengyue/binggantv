@@ -3,6 +3,7 @@
 package fileops
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"time"
@@ -12,6 +13,17 @@ import (
 
 func renameNoReplaceNative(src, dst string) error {
 	return syscall.ENOSYS
+}
+
+// RenameNoReplace is the checked fallback on Unix targets without an atomic
+// no-replace rename syscall.
+func RenameNoReplace(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: os.ErrExist}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 func setFileModTimeByDescriptor(f *os.File, modTime time.Time) error {

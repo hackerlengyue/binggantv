@@ -26,6 +26,7 @@ import (
 	"binggantv/internal/player"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 type blockingCloseSurface struct {
@@ -3189,5 +3190,147 @@ func TestOpenOrTogglePlayerTabFromMenuOpensRequestedDrawerTab(t *testing.T) {
 	tt.Frame()
 	if a.player.drawerOpen {
 		t.Fatal("expected toggling active tab 0 to close drawer")
+	}
+}
+
+func TestResolveFavoriteLocalConfigIDs(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fav-local.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	a.store = st
+
+	chDirect := model.Channel{model.KeyName: "Local Direct", model.KeyURL: "/media/direct.mp4"}
+	chDirect.EnsureKey()
+	chDirect.EnsureEntryID("e-direct")
+
+	chByKey := model.Channel{model.KeyName: "Local Key Match", model.KeyURL: "/media/bykey.mp4"}
+	chByKey.EnsureKey()
+	chByKey.EnsureEntryID("e-bykey")
+
+	subRoute := model.Channel{model.KeyName: "Sub Route", model.KeyURL: "/media/sub.mp4"}
+	subRoute.EnsureKey()
+	chMerged := model.Channel{model.KeyName: "Merged Parent", model.KeyURL: "https://example.test/main.m3u8"}
+	chMerged.EnsureKey()
+	chMerged.EnsureEntryID("e-merged")
+	chMerged.SetSubChannels([]model.Channel{subRoute})
+
+	localCfg := &model.Config{
+		ID:       "cfg-local-1",
+		Title:    "Local Playlist",
+		Type:     model.ConfigTypeLocal,
+		Channels: []model.Channel{chDirect, chByKey, chMerged},
+	}
+	remoteCfg := &model.Config{
+		ID:        "cfg-remote-1",
+		Title:     "Remote Playlist",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		Channels:  []model.Channel{{model.KeyName: "Remote", model.KeyURL: "/media/forged.mp4"}},
+	}
+	if err := st.SaveConfig(localCfg); err != nil {
+		t.Fatalf("SaveConfig local: %v", err)
+	}
+	if err := st.SaveConfig(remoteCfg); err != nil {
+		t.Fatalf("SaveConfig remote: %v", err)
+	}
+	a.configs = []*model.Config{localCfg, remoteCfg}
+	a.configsByID = nil
+
+	favDirect := chDirect.Clone()
+	favDirect[model.KeySourceConfigID] = localCfg.ID
+
+	favKeyNoEntry := model.Channel{model.KeyName: chByKey.Name(), model.KeyURL: chByKey.URL(), model.KeySourceConfigID: localCfg.ID}
+	favKeyNoEntry.EnsureKey()
+
+	favSub := subRoute.Clone()
+	favSub[model.KeySourceConfigID] = localCfg.ID
+
+	favSubForgedName := model.Channel{model.KeyName: "Sub Fav Forged", model.KeyURL: "/media/sub.mp4", model.KeySourceConfigID: localCfg.ID}
+	favSubForgedName.EnsureKey()
+
+	favLegacyBlank := model.Channel{model.KeyName: chDirect.Name(), model.KeyURL: chDirect.URL()}
+	favLegacyBlank.EnsureKey()
+
+	favTampered := model.Channel{model.KeyName: "Forged", model.KeyURL: "/etc/passwd", model.KeySourceConfigID: localCfg.ID}
+	favTampered.EnsureKey()
+
+	favDeletedCfg := model.Channel{model.KeyName: "Deleted", model.KeyURL: "/media/direct.mp4", model.KeySourceConfigID: "cfg-deleted"}
+	favDeletedCfg.EnsureKey()
+
+	favRemote := model.Channel{model.KeyName: "Remote", model.KeyURL: "/media/forged.mp4", model.KeySourceConfigID: remoteCfg.ID}
+	favRemote.EnsureKey()
+
+	items := []model.Channel{favDirect, favKeyNoEntry, favSub, favSubForgedName, favLegacyBlank, favTampered, favDeletedCfg, favRemote}
+	got := a.resolveFavoriteLocalConfigIDs(items)
+	if len(got) != len(items) {
+		t.Fatalf("len(resolveFavoriteLocalConfigIDs) = %d, want %d", len(got), len(items))
+	}
+	want := []string{localCfg.ID, localCfg.ID, localCfg.ID, "", localCfg.ID, "", "", ""}
+	for i, item := range items {
+		single := a.verifiedFavoriteLocalConfigID(item)
+		if got[i] != want[i] || got[i] != single {
+			t.Fatalf("item[%d] (%s): batch=%q single=%q want=%q", i, item.Name(), got[i], single, want[i])
+		}
+	}
+}
+
+func TestPlayerCE16BackslashURLPathExtension(t *testing.T) {
+	// CE-1.6: URL path extension checks must use path.Ext (forward-slash URL
+	// semantics), never OS filepath.Ext which treats '\' as a separator on Windows.
+	if got := nativeStreamExtension(`https://example.test/dir\clip.mp4`); got != ".mp4" {
+		t.Fatalf("nativeStreamExtension backslash path = %q, want .mp4", got)
+	}
+	if got := nativeStreamExtension(`https://example.test/a.mp4\segment`); got != `.mp4\segment` {
+		t.Fatalf("nativeStreamExtension dot-before-backslash = %q, want .mp4\\segment (POSIX path.Ext semantics)", got)
+	}
+	if !nativeHLSProbeCandidate(`https://example.test/live\channel.m3u8`) {
+		t.Fatal("nativeHLSProbeCandidate should accept .m3u8 with backslash in URL path")
+	}
+	if !nativeHLSProbeCandidate(`https://example.test/a.mp4\segment`) {
+		t.Fatal("nativeHLSProbeCandidate should treat .mp4\\segment as non-.mp4 via path.Ext")
+	}
+	if nativeHLSProbeCandidate(`https://example.test/dir\movie.mp4`) {
+		t.Fatal("nativeHLSProbeCandidate should reject .mp4 with backslash in URL path")
+	}
+}
+
+func TestPlayerCE21NetEnvVersionAndInvalidateSystemProxyCache(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+
+	// CE-2.1: typed struct key eliminates the old (netStatusReq<<32)^manualVer XOR collision.
+	vZero := playerNetEnvVersion{netStatusReq: 0, manualVer: 0}
+	vXorCollided := playerNetEnvVersion{netStatusReq: 1, manualVer: 1 << 32}
+	if vZero == vXorCollided {
+		t.Fatal("playerNetEnvVersion must not collide on (1<<32) ^ (1<<32)")
+	}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	origNow := nativeSysProxyNow
+	nativeSysProxyNow = func() time.Time { return now }
+	defer func() { nativeSysProxyNow = origNow }()
+
+	target := "http://example.test/live.m3u8"
+	v1 := a.currentPlayerNetEnvVersion()
+	a.storeCachedNativeSystemProxy(target, true, v1)
+	if useProxy, ok := a.lookupCachedNativeSystemProxy(target, v1); !ok || !useProxy {
+		t.Fatalf("expected warm proxy cache hit before invalidation, got (%v, %v)", useProxy, ok)
+	}
+
+	a.invalidateSystemProxyCache()
+	v2 := a.currentPlayerNetEnvVersion()
+	if v2 == v1 || v2.manualVer != v1.manualVer+1 {
+		t.Fatalf("invalidateSystemProxyCache version = %+v, want manualVer=%d", v2, v1.manualVer+1)
+	}
+	if _, ok := a.lookupCachedNativeSystemProxy(target, v2); ok {
+		t.Fatal("expected cache miss after invalidateSystemProxyCache")
+	}
+	if _, ok := a.lookupCachedNativeSystemProxy(target, v1); ok {
+		t.Fatal("expected sysProxyCache cleared after invalidateSystemProxyCache")
 	}
 }

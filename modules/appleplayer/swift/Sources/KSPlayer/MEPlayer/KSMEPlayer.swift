@@ -5,13 +5,9 @@
 //  Created by kintan on 2018/3/9.
 //
 
+import AppKit
 import AVFoundation
 import AVKit
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-#endif
 
 public class KSMEPlayer: NSObject {
     private var loopCount = 1
@@ -54,27 +50,11 @@ public class KSMEPlayer: NSObject {
         }
     }
 
-    #if !os(macOS)
-    private lazy var _pipController: Any? = {
-        if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *), let videoOutput {
-            let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: videoOutput.displayLayer, playbackDelegate: self)
-            let pip = KSPictureInPictureController(contentSource: contentSource)
-            return pip
-        } else {
-            return nil
-        }
-    }()
-    #endif
-
     @available(tvOS 14.0, *)
     public var pipController: KSPictureInPictureController? {
-        #if os(macOS)
         // AVKit's sample-buffer host keeps the inline geometry during PiP.
         // The macOS player bridge moves this engine's renderer to an AppKit panel.
         nil
-        #else
-        _pipController as? KSPictureInPictureController
-        #endif
     }
 
     private lazy var _playbackCoordinator: Any? = {
@@ -195,12 +175,6 @@ public class KSMEPlayer: NSObject {
         audioOutput.renderSource = playerItem
         videoOutput?.renderSource = playerItem
         videoOutput?.displayLayerDelegate = self
-        #if !os(macOS)
-        NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChange), name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance())
-        if #available(tvOS 15.0, iOS 15.0, *) {
-            NotificationCenter.default.addObserver(self, selector: #selector(spatialCapabilityChange), name: AVAudioSession.spatialPlaybackCapabilitiesChangedNotification, object: nil)
-        }
-        #endif
     }
 
     deinit {
@@ -210,9 +184,6 @@ public class KSMEPlayer: NSObject {
             runOnMainThread { output.invalidate() }
         }
         finishBufferingCountdown()
-        #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(2)
-        #endif
         NotificationCenter.default.removeObserver(self)
         stopAudioOutput()
         playerItem.shutdown()
@@ -254,23 +225,6 @@ private extension KSMEPlayer {
             (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
         }
     }
-
-    #if !os(macOS)
-    @objc private func audioRouteChange(notification: Notification) {
-        KSLog("[audio] audioRouteChange")
-        guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else {
-            return
-        }
-//        let routeChangeReason = AVAudioSession.RouteChangeReason(rawValue: reason)
-//        guard [AVAudioSession.RouteChangeReason.newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange].contains(routeChangeReason) else {
-//            return
-//        }
-        for track in tracks(mediaType: .audio) {
-            (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
-        }
-        audioOutput.flush()
-    }
-    #endif
 }
 
 extension KSMEPlayer: MEPlayerDelegate {
@@ -405,9 +359,16 @@ extension KSMEPlayer: MEPlayerDelegate {
             // Render the very first decoded video frame immediately for both
             // VOD and live streams so channel zapping shows the first IDR frame
             // without holding a black screen while the forward buffer fills.
+            // Use non-destructive peek preload on MetalPlayView so displaying
+            // the initial frame never pops outputRenderQueue and starves
+            // frameCount below 2 on low-fps or 2-frame streams (CE-8.3).
             if loadingState.isFirst, playbackState != .seeking, !hasPendingPreview {
                 if videoOutput?.pixelBuffer == nil {
-                    videoOutput?.readNextFrame()
+                    if let metalOutput = videoOutput as? MetalPlayView {
+                        metalOutput.readInitialPreviewFrame()
+                    } else {
+                        videoOutput?.readNextFrame()
+                    }
                 }
             }
             var progress = 100
@@ -1017,23 +978,7 @@ extension KSMEPlayer {
 }
 
 extension KSMEPlayer: DisplayLayerDelegate {
-    public func change(displayLayer: AVSampleBufferDisplayLayer) {
-        #if !os(macOS)
-        if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
-            // A mid-stream format change rebuilds the display layer and with it
-            // the PiP content source. Stop an active PiP session first: the
-            // floating window would otherwise keep a layer that is no longer
-            // attached to the view.
-            if let existing = pipController, existing.isPictureInPictureActive {
-                existing.stop(restoreUserInterface: false)
-            }
-            let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
-            _pipController = KSPictureInPictureController(contentSource: contentSource)
-            // 更改contentSource会直接crash
-//            pipController?.contentSource = contentSource
-        }
-        #endif
-    }
+    public func change(displayLayer _: AVSampleBufferDisplayLayer) {}
 }
 
 public extension KSMEPlayer {

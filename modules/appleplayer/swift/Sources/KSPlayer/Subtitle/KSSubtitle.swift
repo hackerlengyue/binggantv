@@ -94,9 +94,13 @@ public struct TextPosition: Equatable {
         if width > 0, height > 0 {
             return CGSize(width: width, height: height)
         } else if height > 0 {
-            return CGSize(width: height * 4.0 / 3.0, height: height)
+            let derivedWidth = height * 4.0 / 3.0
+            guard derivedWidth.isFinite, derivedWidth > 0 else { return defaultASSPlayRes }
+            return CGSize(width: derivedWidth, height: height)
         } else if width > 0 {
-            return CGSize(width: width, height: width * 3.0 / 4.0)
+            let derivedHeight = width * 3.0 / 4.0
+            guard derivedHeight.isFinite, derivedHeight > 0 else { return defaultASSPlayRes }
+            return CGSize(width: width, height: derivedHeight)
         }
         return defaultASSPlayRes
     }
@@ -243,13 +247,61 @@ public extension SubtitleInfo {
 }
 
 public class KSSubtitle {
-    public var parts: [SubtitlePart] = []
-    public init() {}
-}
+    public var parts: [SubtitlePart] = [] {
+        didSet {
+            rebuildSearchIndex()
+        }
+    }
 
-extension KSSubtitle: KSSubtitleProtocol {
-    /// Search for target group for time
-    public func search(for time: TimeInterval) -> [SubtitlePart] {
+    private var prefixMaxEnd: [TimeInterval] = []
+    private var blockMaxEnd: [TimeInterval] = []
+    private var isSearchIndexValid = true
+
+    public init() {}
+
+    private func rebuildSearchIndex() {
+        let count = parts.count
+        prefixMaxEnd.removeAll(keepingCapacity: true)
+        blockMaxEnd.removeAll(keepingCapacity: true)
+        guard count > 0 else {
+            isSearchIndexValid = true
+            return
+        }
+        prefixMaxEnd.reserveCapacity(count)
+        let blockCount = (count + 63) >> 6
+        blockMaxEnd.reserveCapacity(blockCount)
+
+        var previousStart = -TimeInterval.infinity
+        var runningMaxEnd = -TimeInterval.infinity
+        var currentBlockMax = -TimeInterval.infinity
+        for i in 0 ..< count {
+            let part = parts[i]
+            let s = part.start
+            let e = part.end
+            if s.isNaN || e.isNaN || s < previousStart {
+                isSearchIndexValid = false
+                prefixMaxEnd.removeAll(keepingCapacity: false)
+                blockMaxEnd.removeAll(keepingCapacity: false)
+                return
+            }
+            previousStart = s
+            if e > runningMaxEnd {
+                runningMaxEnd = e
+            }
+            prefixMaxEnd.append(runningMaxEnd)
+            if (i & 63) == 0 {
+                currentBlockMax = e
+            } else if e > currentBlockMax {
+                currentBlockMax = e
+            }
+            if (i & 63) == 63 || i == count - 1 {
+                blockMaxEnd.append(currentBlockMax)
+            }
+        }
+        isSearchIndexValid = true
+    }
+
+    private func linearSearch(for time: TimeInterval) -> [SubtitlePart] {
         var result = [SubtitlePart]()
         for part in parts {
             if part == time {
@@ -257,6 +309,59 @@ extension KSSubtitle: KSSubtitleProtocol {
             } else if part.start > time {
                 break
             }
+        }
+        return result
+    }
+}
+
+extension KSSubtitle: KSSubtitleProtocol {
+    /// Search for target group for time in O(log N + K) via start-sorted upper
+    /// bound and monotonic prefixMaxEnd lower bound + 64-cue block skip index.
+    public func search(for time: TimeInterval) -> [SubtitlePart] {
+        if time.isNaN || parts.isEmpty {
+            return []
+        }
+        guard isSearchIndexValid, prefixMaxEnd.count == parts.count else {
+            return linearSearch(for: time)
+        }
+        // Upper bound: first index where parts[i].start > time.
+        var lo = 0
+        var hi = parts.count
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if parts[mid].start <= time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let upper = lo
+        guard upper > 0, prefixMaxEnd[upper - 1] >= time else {
+            return []
+        }
+        // Lower bound: first index in 0..<upper where prefixMaxEnd[i] >= time.
+        lo = 0
+        hi = upper
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if prefixMaxEnd[mid] < time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var result = [SubtitlePart]()
+        var i = lo
+        while i < upper {
+            if (i & 63) == 0, i + 64 <= upper, blockMaxEnd[i >> 6] < time {
+                i += 64
+                continue
+            }
+            let part = parts[i]
+            if part.end >= time {
+                result.append(part)
+            }
+            i += 1
         }
         return result
     }
@@ -329,160 +434,5 @@ extension Collection where Element: NumericComparable {
             }
         }
         return nil
-    }
-}
-
-open class SubtitleModel: ObservableObject {
-    public enum Size {
-        case smaller
-        case standard
-        case large
-        public var rawValue: CGFloat {
-            switch self {
-            case .smaller:
-                #if os(tvOS) || os(xrOS)
-                return 48
-                #elseif os(macOS) || os(xrOS)
-                return 20
-                #else
-                if UI_USER_INTERFACE_IDIOM() == .phone {
-                    return 12
-                } else {
-                    return 20
-                }
-                #endif
-            case .standard:
-                #if os(tvOS) || os(xrOS)
-                return 58
-                #elseif os(macOS) || os(xrOS)
-                return 26
-                #else
-                if UI_USER_INTERFACE_IDIOM() == .phone {
-                    return 16
-                } else {
-                    return 26
-                }
-                #endif
-            case .large:
-                #if os(tvOS) || os(xrOS)
-                return 68
-                #elseif os(macOS) || os(xrOS)
-                return 32
-                #else
-                if UI_USER_INTERFACE_IDIOM() == .phone {
-                    return 20
-                } else {
-                    return 32
-                }
-                #endif
-            }
-        }
-    }
-
-    public static var textColor: Color = .white
-    public static var textBackgroundColor: Color = .clear
-    public static var textFont: UIFont {
-        textBold ? .boldSystemFont(ofSize: textFontSize) : .systemFont(ofSize: textFontSize)
-    }
-
-    public static var textFontSize = SubtitleModel.Size.standard.rawValue
-    public static var textBold = false
-    public static var textItalic = false
-    public static var textPosition = TextPosition()
-    public static var audioRecognizes = [any AudioRecognize]()
-    private var subtitleDataSouces: [SubtitleDataSouce] = KSOptions.subtitleDataSouces
-    @Published
-    public private(set) var subtitleInfos = [any SubtitleInfo]()
-    @Published
-    public private(set) var parts = [SubtitlePart]()
-    public var subtitleDelay = 0.0 // s
-    public var url: URL? {
-        didSet {
-            subtitleInfos.removeAll()
-            searchSubtitle(query: nil, languages: [])
-            if url != nil {
-                subtitleInfos.append(contentsOf: SubtitleModel.audioRecognizes)
-            }
-            for datasouce in subtitleDataSouces {
-                addSubtitle(dataSouce: datasouce)
-            }
-            // 要用async，不能在更新UI的时候，修改Publishe变量
-            DispatchQueue.main.async { [weak self] in
-                self?.parts = []
-                self?.selectedSubtitleInfo = nil
-            }
-        }
-    }
-
-    @Published
-    public var selectedSubtitleInfo: (any SubtitleInfo)? {
-        didSet {
-            oldValue?.isEnabled = false
-            selectedSubtitleInfo?.isEnabled = true
-            if let url, let info = selectedSubtitleInfo as? URLSubtitleInfo, !info.downloadURL.isFileURL, let cache = subtitleDataSouces.first(where: { $0 is CacheSubtitleDataSouce }) as? CacheSubtitleDataSouce {
-                cache.addCache(fileURL: url, downloadURL: info.downloadURL)
-            }
-        }
-    }
-
-    public init() {}
-
-    public func addSubtitle(info: any SubtitleInfo) {
-        if subtitleInfos.first(where: { $0.subtitleID == info.subtitleID }) == nil {
-            subtitleInfos.append(info)
-        }
-    }
-
-    public func subtitle(currentTime: TimeInterval) -> Bool {
-        var newParts = [SubtitlePart]()
-        if let subtile = selectedSubtitleInfo {
-            let currentTime = currentTime - subtile.delay - subtitleDelay
-            newParts = subtile.search(for: currentTime)
-            if newParts.isEmpty {
-                newParts = parts.filter { part in
-                    part == currentTime
-                }
-            }
-        }
-        // swiftUI不会判断是否相等。所以需要这边判断下。
-        if newParts != parts {
-            for part in newParts {
-                if let text = part.text as? NSMutableAttributedString {
-                    text.addAttributes([.font: SubtitleModel.textFont],
-                                       range: NSRange(location: 0, length: text.length))
-                }
-            }
-            parts = newParts
-            return true
-        } else {
-            return false
-        }
-    }
-
-    public func searchSubtitle(query: String?, languages: [String]) {
-        for dataSouce in subtitleDataSouces {
-            if let dataSouce = dataSouce as? SearchSubtitleDataSouce {
-                subtitleInfos.removeAll { info in
-                    dataSouce.infos.contains {
-                        $0 === info
-                    }
-                }
-                Task { @MainActor in
-                    try? await dataSouce.searchSubtitle(query: query, languages: languages)
-                    subtitleInfos.append(contentsOf: dataSouce.infos)
-                }
-            }
-        }
-    }
-
-    public func addSubtitle(dataSouce: SubtitleDataSouce) {
-        if let dataSouce = dataSouce as? FileURLSubtitleDataSouce {
-            Task { @MainActor in
-                try? await dataSouce.searchSubtitle(fileURL: url)
-                subtitleInfos.append(contentsOf: dataSouce.infos)
-            }
-        } else {
-            subtitleInfos.append(contentsOf: dataSouce.infos)
-        }
     }
 }

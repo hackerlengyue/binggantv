@@ -106,6 +106,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     private var isPreloadingFrame = false {
         didSet { displayLink.isPaused = !isPlaying && !isPreloadingFrame }
     }
+    private var isInitialPeekPreload = false
     private var submittingPlaybackGeneration: Int?
     private var playbackDrawGeneration = 0
     private var previewDrawGeneration = 0
@@ -135,6 +136,10 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func play() {
         guard !isInvalidated else { return }
+        if isInitialPeekPreload {
+            isInitialPeekPreload = false
+            discardPendingPlaybackFrame()
+        }
         isPlaying = true
         displayLink.isPaused = false
     }
@@ -154,26 +159,13 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     override public func didAddSubview(_ subview: UIView) {
         super.didAddSubview(subview)
-        #if os(macOS)
         subview.translatesAutoresizingMaskIntoConstraints = true
         subview.autoresizingMask = [.width, .height]
         subview.frame = bounds
-        #else
-        subview.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            subview.leftAnchor.constraint(equalTo: leftAnchor),
-            subview.topAnchor.constraint(equalTo: topAnchor),
-            subview.bottomAnchor.constraint(equalTo: bottomAnchor),
-            subview.rightAnchor.constraint(equalTo: rightAnchor),
-        ])
-        #endif
     }
 
     override public var contentMode: UIViewContentMode {
         get {
-            #if canImport(UIKit)
-            return super.contentMode
-            #else
             // Mirror the layer that actually presents the picture. The
             // inherited AppKit getter inspects `backingLayer`, which this
             // container does not use, so it reported `.scaleToFill` for a
@@ -188,7 +180,6 @@ public final class MetalPlayView: UIView, VideoOutput {
             default:
                 return .scaleAspectFit
             }
-            #endif
         }
         set {
             super.contentMode = newValue
@@ -209,29 +200,12 @@ public final class MetalPlayView: UIView, VideoOutput {
         }
     }
 
-    #if canImport(UIKit)
-    override public func touchesMoved(_ touches: Set<UITouch>, with: UIEvent?) {
-        if options.display == .plane {
-            super.touchesMoved(touches, with: with)
-        } else if let touch = touches.first {
-            options.display.touchesMoved(touch: touch)
-        }
-    }
-    #else
-    override public func touchesMoved(with event: NSEvent) {
-        if options.display == .plane {
-            super.touchesMoved(with: event)
-        } else if let touch = event.allTouches().first {
-            options.display.touchesMoved(touch: touch)
-        }
-    }
-    #endif
-
     func discardPendingPlaybackFrame() {
         playbackDrawGeneration &+= 1
         pendingPlaybackFrame = nil
         submittingPlaybackGeneration = nil
         isPreloadingFrame = false
+        isInitialPeekPreload = false
     }
 
     public func flush() {
@@ -271,6 +245,12 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func readNextFrame() {
+        isInitialPeekPreload = false
+        draw(force: true)
+    }
+
+    func readInitialPreviewFrame() {
+        isInitialPeekPreload = true
         draw(force: true)
     }
 
@@ -317,7 +297,17 @@ extension MetalPlayView {
         autoreleasepool {
             guard !isInvalidated, submittingPlaybackGeneration == nil, let renderSource else { return }
             let generation = playbackDrawGeneration
-            let frame = pendingPlaybackFrame ?? renderSource.getVideoOutputRender(force: force)
+            let frame: VideoVTBFrame?
+            if let pending = pendingPlaybackFrame {
+                frame = pending
+            } else if force, isInitialPeekPreload, let item = renderSource as? MEPlayerItem {
+                // Non-destructive peek: render the first IDR preview frame without
+                // popping outputRenderQueue so frameCount is never starved below 2
+                // on low-fps or 2-frame streams (CE-8.3).
+                frame = item.nextVideoPreviewFrame
+            } else {
+                frame = renderSource.getVideoOutputRender(force: force)
+            }
             guard playbackDrawGeneration == generation else { return }
             if force {
                 // An empty decode queue can refill while paused. Keep the
@@ -337,6 +327,7 @@ extension MetalPlayView {
                 self.pendingPlaybackFrame = nil
                 guard result == .presented else { return }
                 self.isPreloadingFrame = false
+                self.isInitialPeekPreload = false
                 renderSource?.setVideo(time: frame.presentationTime, position: frame.position)
             })
         }
@@ -448,27 +439,19 @@ class MetalView: UIView {
         guard let pendingClearLayer else { return false }
         return pendingClearLayer === metalLayer
     }
-    #if canImport(UIKit)
-    override public class var layerClass: AnyClass { CAMetalLayer.self }
-    #else
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         configure(layer)
         return layer
     }
-    #endif
     var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
 
     init(invalidation: OSAllocatedUnfairLock<Bool> = OSAllocatedUnfairLock(initialState: false)) {
         self.invalidation = invalidation
         render = MetalRender(invalidation: invalidation)
         super.init(frame: .zero)
-        #if canImport(UIKit)
-        if let metalLayer { configure(metalLayer) }
-        #else
         wantsLayer = true
         syncBackingScale()
-        #endif
     }
 
     private func configure(_ layer: CAMetalLayer) {
@@ -478,7 +461,6 @@ class MetalView: UIView {
         layer.framebufferOnly = true
     }
 
-    #if !canImport(UIKit)
     private func syncBackingScale() {
         metalLayer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     }
@@ -492,7 +474,6 @@ class MetalView: UIView {
         super.viewDidChangeBackingProperties()
         syncBackingScale()
     }
-    #endif
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
@@ -541,21 +522,17 @@ class MetalView: UIView {
             metalLayer.colorspace = colorspace
             KSLog("[video] CAMetalLayer colorspace \(String(describing: colorspace))")
         }
-        #if !os(tvOS)
-        if #available(iOS 16.0, *) {
-            let name = colorspace?.name
-            let wantsEDR = name == CGColorSpace.itur_2100_PQ || name == CGColorSpace.itur_2100_HLG ||
-                name == CGColorSpace.displayP3_PQ || name == CGColorSpace.displayP3_HLG
-            if metalLayer.wantsExtendedDynamicRangeContent != wantsEDR {
-                metalLayer.wantsExtendedDynamicRangeContent = wantsEDR
-                KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(wantsEDR)")
-            }
-            let metadata = wantsEDR ? frame.edrMetadata : nil
-            if metalLayer.edrMetadata != metadata {
-                metalLayer.edrMetadata = metadata
-            }
+        let name = colorspace?.name
+        let wantsEDR = name == CGColorSpace.itur_2100_PQ || name == CGColorSpace.itur_2100_HLG ||
+            name == CGColorSpace.displayP3_PQ || name == CGColorSpace.displayP3_HLG
+        if metalLayer.wantsExtendedDynamicRangeContent != wantsEDR {
+            metalLayer.wantsExtendedDynamicRangeContent = wantsEDR
+            KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(wantsEDR)")
         }
-        #endif
+        let metadata = wantsEDR ? frame.edrMetadata : nil
+        if metalLayer.edrMetadata != metadata {
+            metalLayer.edrMetadata = metadata
+        }
         requestDrawable(from: metalLayer, acquire: acquire) { [weak self] drawable in
             guard let self, isCurrent() else {
                 completion(.discarded)
@@ -609,7 +586,6 @@ class MetalView: UIView {
     }
 }
 
-#if !canImport(UIKit)
 /// macOS AVSampleBufferDisplayLayer creates internal sublayers
 /// (AVSampleBufferDisplayLayerVideoContainerLayer / FigVideoLayer) whose
 /// initial bounds/sublayerTransform animate from the top-right corner into the
@@ -687,24 +663,13 @@ final class NonAnimatingSampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
         CATransaction.commit()
     }
 }
-#endif
 
 class AVSampleBufferDisplayView: UIView {
-    #if canImport(UIKit)
-    override public class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
-    var displayLayer: AVSampleBufferDisplayLayer {
-        // swiftlint:disable force_cast
-        layer as! AVSampleBufferDisplayLayer
-        // swiftlint:enable force_cast
-    }
-    #else
     private let nonAnimatingDisplayLayer = NonAnimatingSampleBufferDisplayLayer()
     var displayLayer: AVSampleBufferDisplayLayer { nonAnimatingDisplayLayer }
-    #endif
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        #if !canImport(UIKit)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
@@ -718,7 +683,6 @@ class AVSampleBufferDisplayView: UIView {
         nonAnimatingDisplayLayer.suppressSublayerAnimations()
         CATransaction.commit()
         layer?.addSublayer(displayLayer)
-        #endif
         var controlTimebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &controlTimebase)
         if let controlTimebase {
@@ -728,7 +692,6 @@ class AVSampleBufferDisplayView: UIView {
         }
     }
 
-    #if !canImport(UIKit)
     private func syncDisplayLayerScale() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         if displayLayer.contentsScale != scale {
@@ -756,7 +719,6 @@ class AVSampleBufferDisplayView: UIView {
             CATransaction.commit()
         }
     }
-    #endif
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
@@ -812,7 +774,6 @@ class AVSampleBufferDisplayView: UIView {
     }
 }
 
-#if os(macOS)
 import CoreVideo
 
 class CADisplayLink {
@@ -962,4 +923,3 @@ class CADisplayLink {
         }
     }
 }
-#endif

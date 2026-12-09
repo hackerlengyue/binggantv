@@ -337,6 +337,11 @@ type playerExtraState struct {
 
 	epgFilterKey                              playerEPGFilterKey
 	epgFilteredIndices                        []int
+	epgLowerResult                            *epg.LookupResult
+	epgLowerLen                               int
+	epgLowerCombined                          []string
+	epgLowerTitles                            []string
+	epgLowerDescs                             []string
 	epgCacheResult, liveEPGResult             *epg.LookupResult
 	epgCacheLen                               int
 	epgCacheLang                              i18n.Lang
@@ -348,6 +353,9 @@ type playerExtraState struct {
 	epgEffStops                               []time.Time
 	epgDayBuckets                             map[string][]int
 	epgSourcesDIYPAvailable, epgRouteUsedDIYP bool
+
+	configIndexMu        sync.RWMutex
+	configChannelIndexes map[string]*playerConfigChannelIndex
 
 	playlistRev        uint64
 	projectedPlaylists [8]playerProjectedPlaylistSlot
@@ -540,11 +548,15 @@ func (ex *playerExtraState) resetPlayerSessionState() {
 	ex.fusionCalOpen, ex.fusionCalDraftMs, ex.fusionCalOrigMs, ex.fusionCalHoldDir = false, 0, 0, 0
 	ex.fusionCalSaveErr, ex.fusionCalHoldAt, ex.fusionCalHoldLast = "", time.Time{}, time.Time{}
 	ex.epgFilterKey, ex.epgFilteredIndices = playerEPGFilterKey{}, nil
+	ex.epgLowerResult, ex.epgLowerLen, ex.epgLowerCombined, ex.epgLowerTitles, ex.epgLowerDescs = nil, 0, nil, nil, nil
 	ex.epgCacheResult, ex.epgCacheLen, ex.epgCacheLang, ex.epgCacheZone = nil, 0, "", nil
 	ex.epgRowTimes, ex.epgCacheToday, ex.lastLiveEPGRequest = nil, "", time.Time{}
 	ex.epgDays, ex.epgEffStops, ex.epgDayBuckets = nil, nil, nil
 	ex.liveEPGResult, ex.epgLiveDay, ex.epgFetchedDay, ex.epgSelectedDate = nil, "", "", time.Time{}
 	ex.epgSourcesDIYPAvailable, ex.epgRouteUsedDIYP = false, false
+	ex.configIndexMu.Lock()
+	clear(ex.configChannelIndexes)
+	ex.configIndexMu.Unlock()
 	ex.invalidateChannelList()
 	ex.subAdjustMode, ex.subAdjustDraftFullScreen = false, false
 	ex.subAdjustDraftX, ex.subAdjustDraftY, ex.subTransError = 0, 0, ""
@@ -1115,23 +1127,173 @@ func (a *app) isQuickPlayLocalVideoPath(localPath string) bool {
 	return false
 }
 
+type playerConfigChannelIndexKey struct {
+	cfgPtr *model.Config
+	rev    int64
+	memRev uint64
+	length int
+	first  *model.Channel
+}
+
+type mergeRouteLookupKey struct {
+	url    string
+	tvgID  string
+	fusion string
+}
+
+type playerConfigChannelIndex struct {
+	key        playerConfigChannelIndexKey
+	basicMu    sync.Once
+	routeMu    sync.Once
+	byEntryID  map[string]int
+	byTrimURL  map[string]struct{}
+	byKey      map[string]int
+	byKeyExtra map[string][]int
+	byRoute    map[mergeRouteLookupKey]struct{}
+}
+
+func (idx *playerConfigChannelIndex) ensureBasic(channels []model.Channel) {
+	idx.basicMu.Do(func() {
+		n := len(channels)
+		idx.byEntryID = make(map[string]int, n)
+		idx.byTrimURL = make(map[string]struct{}, n)
+		idx.byKey = make(map[string]int, n)
+		for i, ch := range channels {
+			if id := ch.EntryID(); id != "" {
+				if _, exists := idx.byEntryID[id]; !exists {
+					idx.byEntryID[id] = i
+				}
+			}
+			if u := strings.TrimSpace(ch.URL()); u != "" {
+				idx.byTrimURL[u] = struct{}{}
+			}
+			if k := ch.Key(); k != "" {
+				if first, exists := idx.byKey[k]; !exists {
+					idx.byKey[k] = i
+				} else if first != i {
+					if idx.byKeyExtra == nil {
+						idx.byKeyExtra = make(map[string][]int)
+					}
+					idx.byKeyExtra[k] = append(idx.byKeyExtra[k], i)
+				}
+			}
+		}
+	})
+}
+
+func (idx *playerConfigChannelIndex) ensureMergeRoutes(channels []model.Channel) {
+	idx.routeMu.Do(func() {
+		idx.byRoute = make(map[mergeRouteLookupKey]struct{}, len(channels))
+		for _, candidate := range channels {
+			if u := candidate.URL(); u != "" {
+				idx.byRoute[mergeRouteLookupKey{url: u, tvgID: candidate.TvgID(), fusion: candidate.FusionIdentity()}] = struct{}{}
+			}
+			if candidate[model.KeySubChannels] != "" {
+				for _, sub := range candidate.SubChannels() {
+					if su := sub.URL(); su != "" {
+						idx.byRoute[mergeRouteLookupKey{url: su, tvgID: sub.TvgID(), fusion: sub.FusionIdentity()}] = struct{}{}
+					}
+				}
+			}
+		}
+	})
+}
+
+func (idx *playerConfigChannelIndex) hasTrimURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	_, ok := idx.byTrimURL[rawURL]
+	return ok
+}
+
+func (idx *playerConfigChannelIndex) hasKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	_, ok := idx.byKey[key]
+	return ok
+}
+
+func (idx *playerConfigChannelIndex) hasStreamKey(channels []model.Channel, streamID, key string) bool {
+	if streamID == "" || key == "" {
+		return false
+	}
+	first, ok := idx.byKey[key]
+	if !ok {
+		return false
+	}
+	if first >= 0 && first < len(channels) && strings.TrimSpace(channels[first][model.KeyStreamID]) == streamID {
+		return true
+	}
+	for _, extra := range idx.byKeyExtra[key] {
+		if extra >= 0 && extra < len(channels) && strings.TrimSpace(channels[extra][model.KeyStreamID]) == streamID {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *playerConfigChannelIndex) hasMergeRoute(routeURL, tvgID, fusion string) bool {
+	if routeURL == "" {
+		return false
+	}
+	_, ok := idx.byRoute[mergeRouteLookupKey{url: routeURL, tvgID: tvgID, fusion: fusion}]
+	return ok
+}
+
+func (a *app) configChannelIndex(cfg *model.Config) *playerConfigChannelIndex {
+	if a == nil || cfg == nil {
+		return nil
+	}
+	key := playerConfigChannelIndexKey{
+		cfgPtr: cfg,
+		rev:    cfg.Rev,
+		memRev: a.configRevs[cfg.ID],
+		length: len(cfg.Channels),
+	}
+	if len(cfg.Channels) > 0 {
+		key.first = &cfg.Channels[0]
+	}
+	ex := a.playerExtra()
+	ex.configIndexMu.RLock()
+	idx := ex.configChannelIndexes[cfg.ID]
+	ex.configIndexMu.RUnlock()
+	if idx != nil && idx.key == key {
+		return idx
+	}
+	ex.configIndexMu.Lock()
+	defer ex.configIndexMu.Unlock()
+	if cur := ex.configChannelIndexes[cfg.ID]; cur != nil && cur.key == key {
+		return cur
+	}
+	if ex.configChannelIndexes == nil {
+		ex.configChannelIndexes = make(map[string]*playerConfigChannelIndex, 8)
+	} else if len(ex.configChannelIndexes) >= 64 {
+		clear(ex.configChannelIndexes)
+	}
+	fresh := &playerConfigChannelIndex{key: key}
+	ex.configChannelIndexes[cfg.ID] = fresh
+	return fresh
+}
+
 func (a *app) isChannelInNonLocalConfig(ch model.Channel) bool {
 	if ch == nil {
 		return false
 	}
 	rawURL := strings.TrimSpace(ch.URL())
 	key := ch.Key()
+	if rawURL == "" && key == "" {
+		return false
+	}
 	for _, cfg := range a.configs {
-		if cfg == nil || cfg.Type == model.ConfigTypeLocal || cfg.Type == model.ConfigTypeBlank {
+		if cfg == nil || cfg.Type == model.ConfigTypeLocal || cfg.Type == model.ConfigTypeBlank || len(cfg.Channels) == 0 {
 			continue
 		}
-		for _, item := range cfg.Channels {
-			if rawURL != "" && strings.TrimSpace(item.URL()) == rawURL {
-				return true
-			}
-			if key != "" && item.Key() == key {
-				return true
-			}
+		idx := a.configChannelIndex(cfg)
+		idx.ensureBasic(cfg.Channels)
+		if idx.hasTrimURL(rawURL) || idx.hasKey(key) {
+			return true
 		}
 	}
 	return false
@@ -1251,14 +1413,16 @@ func localConfigChannelOwnsTarget(entry model.Channel, rawURL string) bool {
 			return true
 		}
 	}
-	for _, sub := range entry.SubChannels() {
-		if localPlaybackTargetMatches(channelRawURL(sub), rawURL) {
-			return true
-		}
-		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
-			if localPlaybackTargetMatches(fv, rawURL) ||
-				localPlaybackTargetMatches(fa, rawURL) {
+	if entry[model.KeySubChannels] != "" {
+		for _, sub := range entry.SubChannels() {
+			if localPlaybackTargetMatches(channelRawURL(sub), rawURL) {
 				return true
+			}
+			if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+				if localPlaybackTargetMatches(fv, rawURL) ||
+					localPlaybackTargetMatches(fa, rawURL) {
+					return true
+				}
 			}
 		}
 	}
@@ -1283,16 +1447,18 @@ func favoriteCheckTarget(ch model.Channel, rawURL string) string {
 			return fa
 		}
 	}
-	for _, sub := range ch.SubChannels() {
-		if u := channelRawURL(sub); u != "" && !isBuiltInNetworkStreamURL(u) {
-			return u
-		}
-		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
-			if fv != "" && !isBuiltInNetworkStreamURL(fv) {
-				return fv
+	if ch[model.KeySubChannels] != "" {
+		for _, sub := range ch.SubChannels() {
+			if u := channelRawURL(sub); u != "" && !isBuiltInNetworkStreamURL(u) {
+				return u
 			}
-			if fa != "" && !isBuiltInNetworkStreamURL(fa) {
-				return fa
+			if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+				if fv != "" && !isBuiltInNetworkStreamURL(fv) {
+					return fv
+				}
+				if fa != "" && !isBuiltInNetworkStreamURL(fa) {
+					return fa
+				}
 			}
 		}
 	}
@@ -1324,16 +1490,18 @@ func channelHasLocalTarget(ch model.Channel, rawURL string) bool {
 			return true
 		}
 	}
-	for _, sub := range ch.SubChannels() {
-		if _, ok := exactLocalPlaybackPath(channelRawURL(sub)); ok {
-			return true
-		}
-		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
-			if _, ok := exactLocalPlaybackPath(fv); ok {
+	if ch[model.KeySubChannels] != "" {
+		for _, sub := range ch.SubChannels() {
+			if _, ok := exactLocalPlaybackPath(channelRawURL(sub)); ok {
 				return true
 			}
-			if _, ok := exactLocalPlaybackPath(fa); ok {
-				return true
+			if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+				if _, ok := exactLocalPlaybackPath(fv); ok {
+					return true
+				}
+				if _, ok := exactLocalPlaybackPath(fa); ok {
+					return true
+				}
 			}
 		}
 	}
@@ -1387,31 +1555,206 @@ func verifyLocalConfigChannelsOwnFavorite(ownerCfg *model.Config, ch model.Chann
 	}
 	srcEntryID := strings.TrimSpace(ch[model.KeySourceEntryID])
 	chKey := ch.Key()
+	var sctx *source.MergeSourceContext
 	for _, entry := range ownerCfg.Channels {
-		matched := false
-		if srcEntryID != "" && entry.EntryID() == srcEntryID {
-			matched = true
+		// Fast filter: an entry can only authorize this favorite if it owns
+		// the exact local target; checking ownership first skips expensive
+		// key recomputation and SubChannels unmarshaling on non-matches.
+		if !localConfigChannelOwnsTarget(entry, checkTarget) {
+			continue
 		}
-		if !matched && chKey != "" {
-			if entry.Key() == chKey || source.SnapshotChannelWithSource(entry, ownerCfg).RecomputeKey() == chKey {
-				matched = true
-			} else {
+		if srcEntryID != "" && entry.EntryID() == srcEntryID {
+			return true
+		}
+		if chKey != "" {
+			if entry.Key() == chKey {
+				return true
+			}
+			if sctx == nil {
+				sctx = source.NewMergeSourceContext(ownerCfg)
+			}
+			if source.SnapshotChannelKeyWithContext(entry, ownerCfg, sctx) == chKey {
+				return true
+			}
+			if entry[model.KeySubChannels] != "" {
 				for _, sub := range entry.SubChannels() {
-					if sub.Key() == chKey || source.SnapshotChannelWithSource(sub, ownerCfg).RecomputeKey() == chKey {
-						matched = true
-						break
+					if sub.Key() == chKey || source.SnapshotChannelKeyWithContext(sub, ownerCfg, sctx) == chKey {
+						return true
 					}
 				}
 			}
 		}
-		if !matched {
-			continue
+	}
+	return false
+}
+
+type localConfigFavoriteIndex struct {
+	cfg            *model.Config
+	byEntryID      map[string]int
+	byEntryIDExtra map[string][]int
+	byFastKey      map[string]int
+	byFastKeyExtra map[string][]int
+	bySnapKey      map[string]int
+	bySnapKeyExtra map[string][]int
+	snapKeyBuilt   bool
+}
+
+func addFavIndexSlot(primary map[string]int, extra *map[string][]int, key string, chIdx int) {
+	if key == "" {
+		return
+	}
+	if first, exists := primary[key]; !exists {
+		primary[key] = chIdx
+	} else if first != chIdx {
+		if *extra == nil {
+			*extra = make(map[string][]int)
 		}
-		if localConfigChannelOwnsTarget(entry, checkTarget) {
+		list := (*extra)[key]
+		if len(list) == 0 || list[len(list)-1] != chIdx {
+			(*extra)[key] = append(list, chIdx)
+		}
+	}
+}
+
+func newLocalConfigFavoriteIndex(cfg *model.Config) *localConfigFavoriteIndex {
+	n := len(cfg.Channels)
+	idx := &localConfigFavoriteIndex{
+		cfg:       cfg,
+		byEntryID: make(map[string]int, n),
+		byFastKey: make(map[string]int, n),
+	}
+	for i, entry := range cfg.Channels {
+		addFavIndexSlot(idx.byEntryID, &idx.byEntryIDExtra, entry.EntryID(), i)
+		addFavIndexSlot(idx.byFastKey, &idx.byFastKeyExtra, entry.Key(), i)
+	}
+	return idx
+}
+
+func (idx *localConfigFavoriteIndex) ensureSnapKeyIndex() {
+	if idx.snapKeyBuilt {
+		return
+	}
+	idx.snapKeyBuilt = true
+	idx.bySnapKey = make(map[string]int, len(idx.cfg.Channels))
+	sctx := source.NewMergeSourceContext(idx.cfg)
+	for i, entry := range idx.cfg.Channels {
+		k1 := entry.Key()
+		if k2 := source.SnapshotChannelKeyWithContext(entry, idx.cfg, sctx); k2 != "" && k2 != k1 {
+			addFavIndexSlot(idx.bySnapKey, &idx.bySnapKeyExtra, k2, i)
+		}
+		if entry[model.KeySubChannels] != "" {
+			for _, sub := range entry.SubChannels() {
+				sk1 := sub.Key()
+				addFavIndexSlot(idx.bySnapKey, &idx.bySnapKeyExtra, sk1, i)
+				if sk2 := source.SnapshotChannelKeyWithContext(sub, idx.cfg, sctx); sk2 != "" && sk2 != sk1 {
+					addFavIndexSlot(idx.bySnapKey, &idx.bySnapKeyExtra, sk2, i)
+				}
+			}
+		}
+	}
+}
+
+func (idx *localConfigFavoriteIndex) matchBucket(primary map[string]int, extra map[string][]int, key, checkTarget string) bool {
+	ci, ok := primary[key]
+	if !ok {
+		return false
+	}
+	if localConfigChannelOwnsTarget(idx.cfg.Channels[ci], checkTarget) {
+		return true
+	}
+	for _, exIdx := range extra[key] {
+		if localConfigChannelOwnsTarget(idx.cfg.Channels[exIdx], checkTarget) {
 			return true
 		}
 	}
 	return false
+}
+
+func (idx *localConfigFavoriteIndex) ownsFavorite(ch model.Channel, rawURL string) bool {
+	if idx == nil || idx.cfg == nil || ch == nil {
+		return false
+	}
+	if idx.cfg.Type != model.ConfigTypeLocal && idx.cfg.Type != model.ConfigTypeBlank {
+		return false
+	}
+	if strings.TrimSpace(ch[model.KeyMergeSourceID]) != "" {
+		return false
+	}
+	if source.IsDetachedSourceSnapshot(idx.cfg, ch) {
+		return false
+	}
+	checkTarget := favoriteCheckTarget(ch, rawURL)
+	if checkTarget == "" {
+		return false
+	}
+	if srcEntryID := strings.TrimSpace(ch[model.KeySourceEntryID]); srcEntryID != "" {
+		if idx.matchBucket(idx.byEntryID, idx.byEntryIDExtra, srcEntryID, checkTarget) {
+			return true
+		}
+	}
+	if chKey := ch.Key(); chKey != "" {
+		if idx.matchBucket(idx.byFastKey, idx.byFastKeyExtra, chKey, checkTarget) {
+			return true
+		}
+		idx.ensureSnapKeyIndex()
+		if idx.matchBucket(idx.bySnapKey, idx.bySnapKeyExtra, chKey, checkTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveFavoriteLocalConfigIDs resolves owning local/blank config IDs across a
+// slice of favorites in one batch, loading each distinct live local/blank config
+// snapshot from SQLite at most once and indexing its entries once.
+func (a *app) resolveFavoriteLocalConfigIDs(items []model.Channel) []string {
+	out := make([]string, len(items))
+	if a == nil || len(items) == 0 {
+		return out
+	}
+	var indexes map[string]*localConfigFavoriteIndex
+	loadIndex := func(cfg *model.Config) *localConfigFavoriteIndex {
+		if cfg == nil || (cfg.Type != model.ConfigTypeLocal && cfg.Type != model.ConfigTypeBlank) {
+			return nil
+		}
+		if indexes != nil {
+			if idx, seen := indexes[cfg.ID]; seen {
+				return idx
+			}
+		} else {
+			indexes = make(map[string]*localConfigFavoriteIndex, 4)
+		}
+		liveCfg, ok := a.liveLocalConfigSnapshot(cfg)
+		if !ok {
+			indexes[cfg.ID] = nil
+			return nil
+		}
+		idx := newLocalConfigFavoriteIndex(liveCfg)
+		indexes[cfg.ID] = idx
+		return idx
+	}
+	for i, ch := range items {
+		if ch == nil || !channelHasLocalTarget(ch, "") {
+			continue
+		}
+		if srcCfgID := strings.TrimSpace(ch[model.KeySourceConfigID]); srcCfgID != "" {
+			ownerCfg := a.findConfigByID(srcCfgID)
+			if idx := loadIndex(ownerCfg); idx != nil && idx.ownsFavorite(ch, "") {
+				out[i] = ownerCfg.ID
+			}
+			continue
+		}
+		if strings.TrimSpace(ch[model.KeyMergeSourceID]) != "" {
+			continue
+		}
+		for _, cfg := range a.configs {
+			if idx := loadIndex(cfg); idx != nil && idx.ownsFavorite(ch, "") {
+				out[i] = cfg.ID
+				break
+			}
+		}
+	}
+	return out
 }
 
 // verifyLocalConfigOwnsFavorite verifies against the live store that ownerCfg
@@ -2051,9 +2394,118 @@ type playerStartPoint struct {
 	replayFromBeginning bool
 }
 
-// openPlayerChannelBuiltin opens ch in the in-process player, replacing whatever
-// session was active. It is the fallback shared by the synchronous IINA decision
-// and by an offloaded IINA handoff that failed after the UI thread moved on.
+func setSigIfChanged[T comparable](sig *ui.Signal[T], v T) bool {
+	if sig == nil || sig.Peek() == v {
+		return false
+	}
+	sig.Set(v)
+	return true
+}
+
+func (a *app) clearIdleDLNAStatus() {
+	a.player.dlnaScanErr = ""
+	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
+		a.player.dlnaStatus.Error = ""
+		a.player.dlnaStatus.Warning = ""
+		a.clearDLNACastSeekMetadata()
+	}
+}
+
+func (a *app) resetPlayerVideoEnhanceIfNotKept() {
+	if !a.settings.videoEnhanceKeep {
+		a.player.qualityEnhance = false
+		a.player.frameInterp = false
+	}
+}
+
+func (a *app) resetPlayerForChannelTransition(resetAutoNext bool) {
+	a.player.dlnaModalOpen = false
+	a.player.channelFilter = ""
+	a.clearIdleDLNAStatus()
+	a.player.epgDiagOpen = false
+	a.player.epgSelectedDay = ""
+	a.resetPlayerEPGDateSelection()
+	a.resetPlayerRouteControls()
+	a.resetPlayerSessionVideoControls()
+	a.player.rateIdx = playerDefaultRateIdx
+	a.restorePersistedChannelAudioTrack()
+	a.playerExtra().seekDragging = false
+	a.invalidateFusionOffsetCache()
+	a.syncActiveRouteFusionOffset()
+	a.resetPlaybackFallbackState()
+	a.player.connectLatencyMs = 0
+	a.player.volumePopoverOpen = false
+	if resetAutoNext {
+		a.player.autoNextHops = 0
+	}
+	a.player.applyPreferences(a.settings)
+	a.resetPlayerVideoEnhanceIfNotKept()
+	if a.settings.autoRealtimeSubtitle && a.player.subtitleMode < 2 {
+		if a.settings.enableSubTranslation {
+			a.player.subtitleMode = 3
+		} else {
+			a.player.subtitleMode = 2
+		}
+	}
+}
+
+func (a *app) cancelPlayerProbe() {
+	if a.player.probeCancel != nil {
+		a.player.probeCancel()
+		a.player.probeCancel = nil
+	}
+}
+
+func (a *app) recordPlayerConnectLatency() {
+	if !a.player.loadStartedAt.IsZero() {
+		a.player.connectLatencyMs = max(int64(1), time.Since(a.player.loadStartedAt).Milliseconds())
+	}
+}
+
+func (a *app) applyAttachedPlaybackStart(liveDur time.Duration) time.Duration {
+	if liveDur > 0 {
+		a.player.knownDuration = liveDur
+	}
+	effDur := a.effectivePlayerDuration()
+	var startOffset time.Duration
+	if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
+		a.applyPlayerSeek(seek, effDur)
+		startOffset = seek.target
+	}
+	pos := a.currentPlayerPosition()
+	if effDur > 0 {
+		a.player.seekPos = min(1, max(0, pos.Seconds()/effDur.Seconds()))
+	}
+	if a.isCurrentDLNAReceivedMedia() {
+		a.clearDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen)
+		a.reportDLNAReceivedPosition(pos, effDur)
+	}
+	return startOffset
+}
+
+func (a *app) resolveStalkerMediaLink(ctx context.Context, portal, mac, endpoint, token, cmd, mediaType, series string, hdrs map[string]string, client *http.Client) (resolvedURL, refreshedEndpoint, refreshedToken string, err error) {
+	sc := &source.StalkerClient{
+		PortalURL: portal,
+		MAC:       mac,
+		Headers:   hdrs,
+		Client:    client,
+	}
+	if endpoint != "" && token != "" {
+		sc.SeedSession(endpoint, token)
+	}
+	resolvedURL, err = sc.CreateLinkForMedia(ctx, cmd, mediaType, series)
+	refreshedEndpoint, refreshedToken = sc.SessionMeta()
+	return resolvedURL, refreshedEndpoint, refreshedToken, err
+}
+
+func scopeStalkerResolvedHeaders(portal, resolvedURL string, hdrs map[string]string, ref string) (map[string]string, string) {
+	portalOrigin := source.CanonicalOrigin(portal)
+	if portalOrigin == "" || source.CanonicalOrigin(resolvedURL) != portalOrigin {
+		return source.StripCredentialHeaders(hdrs), ""
+	}
+	return hdrs, ref
+}
+
 func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, initial playerStartPoint, playlistTrustedLocal ...bool) {
 	if ch == nil {
 		return
@@ -2107,29 +2559,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	if a.player.dlnaMediaGen != previousMediaGen && !a.hasDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen) {
 		a.resetDLNAReceivedPosition()
 	}
-	a.player.dlnaModalOpen = false
-	a.player.channelFilter = ""
-	a.player.dlnaScanErr = ""
-	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
-		a.player.dlnaStatus.Error = ""
-		a.player.dlnaStatus.Warning = ""
-		a.clearDLNACastSeekMetadata()
-	}
-	a.player.epgDiagOpen = false
-	a.player.epgSelectedDay = ""
-	a.resetPlayerEPGDateSelection()
-	a.resetPlayerRouteControls()
-	a.resetPlayerSessionVideoControls()
-	a.player.rateIdx = playerDefaultRateIdx
-	a.restorePersistedChannelAudioTrack()
-	a.playerExtra().seekDragging = false
-	a.invalidateFusionOffsetCache()
-	a.syncActiveRouteFusionOffset()
-	a.resetPlaybackFallbackState()
-	a.player.connectLatencyMs = 0
-	a.player.volumePopoverOpen = false
-	a.player.autoNextHops = 0
-	a.player.applyPreferences(a.settings)
+	a.resetPlayerForChannelTransition(true)
 	if received != nil {
 		a.player.volume = clampPlaybackVolume(a.player.volume, false)
 	}
@@ -2145,17 +2575,6 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	}
 	if a.settings.floatPlayer {
 		a.player.pinned = true
-	}
-	if !a.settings.videoEnhanceKeep {
-		a.player.qualityEnhance = false
-		a.player.frameInterp = false
-	}
-	if a.settings.autoRealtimeSubtitle && a.player.subtitleMode < 2 {
-		if a.settings.enableSubTranslation {
-			a.player.subtitleMode = 3
-		} else {
-			a.player.subtitleMode = 2
-		}
 	}
 	a.recordPlayerChannelVisit(cfgID, ch)
 
@@ -2331,16 +2750,24 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 	}
 	allowHostOverride := hasURLCredentials && !hasSavedServer
 	mediaOrigin, mediaPrefix := canonicalURLPrefix(mediaBase)
-	mediaURL, _ := url.Parse(mediaBase)
+	var mediaURL *url.URL
+	var mediaURLParsed bool
 
 	var byCredMatch, byHostMatch, byPrefixMatch, byKeyMatch *model.Config
 	var credMatches, hostMatches, prefixMatches int
-	seen := make(map[string]bool)
-	for _, srcID := range mergeCfg.MergeSourceIDs {
-		if seen[srcID] {
+	var seen map[string]bool
+	if len(mergeCfg.MergeSourceIDs) > 8 {
+		seen = make(map[string]bool, len(mergeCfg.MergeSourceIDs))
+	}
+	for srcPos, srcID := range mergeCfg.MergeSourceIDs {
+		if seen != nil {
+			if seen[srcID] {
+				continue
+			}
+			seen[srcID] = true
+		} else if slices.Contains(mergeCfg.MergeSourceIDs[:srcPos], srcID) {
 			continue
 		}
-		seen[srcID] = true
 		src := a.findConfigByID(srcID)
 		if src == nil || src.Type != model.ConfigTypeXtream {
 			continue
@@ -2357,12 +2784,13 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 		if len(src.Channels) == 0 && src.ChannelCount > 0 {
 			a.ensureConfigChannelsLoaded(srcID)
 		}
-		for _, candidate := range src.Channels {
-			if chURL != "" && strings.TrimSpace(candidate.URL()) == chURL {
+		if len(src.Channels) > 0 {
+			idx := a.configChannelIndex(src)
+			idx.ensureBasic(src.Channels)
+			if chURL != "" && idx.hasTrimURL(chURL) {
 				return src
 			}
-			if !hasCreds && byKeyMatch == nil && chStreamID != "" && chKey != "" &&
-				strings.TrimSpace(candidate[model.KeyStreamID]) == chStreamID && candidate.Key() == chKey {
+			if !hasCreds && byKeyMatch == nil && idx.hasStreamKey(src.Channels, chStreamID, chKey) {
 				byKeyMatch = src
 			}
 		}
@@ -2385,8 +2813,12 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 		}
 		credMatches++
 		byCredMatch = src
+		if !mediaURLParsed {
+			mediaURL, _ = url.Parse(mediaBase)
+			mediaURLParsed = true
+		}
 		serverURL, _ := url.Parse(server)
-		if strings.EqualFold(serverURL.Hostname(), mediaURL.Hostname()) {
+		if serverURL != nil && mediaURL != nil && strings.EqualFold(serverURL.Hostname(), mediaURL.Hostname()) {
 			hostMatches++
 			byHostMatch = src
 		}
@@ -2467,21 +2899,10 @@ func (a *app) closePlayerSession() {
 	a.player.subOffsetMs = 0
 	a.player.channelFilter = ""
 	a.player.epgDiagOpen = false
-	a.player.dlnaScanErr = ""
-	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
-		a.player.dlnaStatus.Error = ""
-		a.player.dlnaStatus.Warning = ""
-		a.clearDLNACastSeekMetadata()
-	}
+	a.clearIdleDLNAStatus()
 	a.clearLivePlayerEPG()
 	a.cancelDLNADiscovery()
-	// APTV Ch. 7.6: picture enhancement is a per-session choice unless the user
-	// asked to keep it, so closing the player never leaks filters into the next
-	// channel's decoder plan.
-	if !a.settings.videoEnhanceKeep {
-		a.player.qualityEnhance = false
-		a.player.frameInterp = false
-	}
+	a.resetPlayerVideoEnhanceIfNotKept()
 	// A debounced volume change still waiting for its quiet period must reach
 	// SQLite before the extra state (and its dirty flag) is discarded.
 	if ex := a.playerExtra(); ex.volumePersistDirty {
@@ -2584,10 +3005,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 		a.player.loadCancel()
 		a.player.loadCancel = nil
 	}
-	if a.player.probeCancel != nil {
-		a.player.probeCancel()
-		a.player.probeCancel = nil
-	}
+	a.cancelPlayerProbe()
 	a.resetNativePlayback(!closeVideo)
 	a.stopPlayerSubtitles()
 	a.resetDLNAReceivedPosition()
@@ -2595,30 +3013,10 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	if closeVideo {
 		a.closeActiveVideosAndRelays()
 	} else {
-		ex.relayChrome.restore(a.player.fullScreen)
 		if a.player.video != nil {
 			a.player.video.Pause()
 		}
-		if a.player.fusionAudioVideo != nil {
-			a.player.fusionAudioVideo.Pause()
-			a.player.fusionAudioVideo.Close()
-			a.player.fusionAudioVideo = nil
-		}
-		a.player.fusionAudioMounted = false
-		a.player.fusionEngine = nil
-		ex.fusionAudioPausedAtVideoEOF = false
-		ex.fusionAudioStoppedAtEOF = false
-		if a.player.relaySess != nil {
-			// StopAsync detaches the old relay in under a millisecond and reaps its
-			// FFmpeg process/temp dir off the UI thread; the synchronous Stop would
-			// freeze channel switching for up to the relay's teardown timeout.
-			stopPlayerRelaySession(a.player.relaySess)
-			a.player.relaySess = nil
-		}
-		if a.player.fusionAudioRelaySess != nil {
-			stopPlayerRelaySession(a.player.fusionAudioRelaySess)
-			a.player.fusionAudioRelaySess = nil
-		}
+		a.closeFusionAndRelayHandles(true)
 	}
 	a.player.loading = false
 	a.player.loadErr = ""
@@ -2633,26 +3031,21 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	}
 }
 
-func (a *app) closeActiveVideosAndRelays() {
-	a.playerExtra().relayChrome.restore(a.player.fullScreen)
-	if a.player.video != nil {
-		a.player.video.Close()
-		a.player.video = nil
-	}
-	a.player.videoReqID = 0
-	a.player.videoAttachedURL = ""
-	a.player.activeProbeURL = ""
+func (a *app) closeFusionAndRelayHandles(pauseAudio bool) {
+	ex := a.playerExtra()
+	ex.relayChrome.restore(a.player.fullScreen)
 	if a.player.fusionAudioVideo != nil {
+		if pauseAudio {
+			a.player.fusionAudioVideo.Pause()
+		}
 		a.player.fusionAudioVideo.Close()
 		a.player.fusionAudioVideo = nil
 	}
 	a.player.fusionAudioMounted = false
 	a.player.fusionEngine = nil
-	a.playerExtra().fusionAudioPausedAtVideoEOF = false
-	a.playerExtra().fusionAudioStoppedAtEOF = false
+	ex.fusionAudioPausedAtVideoEOF = false
+	ex.fusionAudioStoppedAtEOF = false
 	if a.player.relaySess != nil {
-		// UI-thread teardown must never block on FFmpeg shutdown: StopAsync cancels
-		// the session synchronously and reaps its process/temp dir in the background.
 		stopPlayerRelaySession(a.player.relaySess)
 		a.player.relaySess = nil
 	}
@@ -2660,6 +3053,17 @@ func (a *app) closeActiveVideosAndRelays() {
 		stopPlayerRelaySession(a.player.fusionAudioRelaySess)
 		a.player.fusionAudioRelaySess = nil
 	}
+}
+
+func (a *app) closeActiveVideosAndRelays() {
+	if a.player.video != nil {
+		a.player.video.Close()
+		a.player.video = nil
+	}
+	a.player.videoReqID = 0
+	a.player.videoAttachedURL = ""
+	a.player.activeProbeURL = ""
+	a.closeFusionAndRelayHandles(false)
 }
 
 // activeNativeSurface returns the in-process surface only while it is attached
@@ -3733,6 +4137,21 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 
 	stalkerOwnerID, stalkerSnap := a.stalkerSessionPersistenceTarget(cfg, activeCh, stalkerPortal, stalkerMAC)
 
+	failStalker := func(reqID uint64, autoplay bool, cErr error) {
+		a.player.loadCancel, a.player.loading = nil, false
+		if a.deferPausedStartupFailure(autoplay) {
+			return
+		}
+		a.player.loadErr = cErr.Error()
+		a.player.statusHint = trHint("Stalker 解析播放地址失败：") + cErr.Error()
+		a.handlePlaybackFailure(reqID)
+	}
+	persistStalker := func(endpoint, token string) {
+		if stalkerSnap.valid() && (endpoint != "" || token != "") {
+			a.persistRefreshedStalkerSession(stalkerOwnerID, stalkerSnap, map[string]string{"endpoint": endpoint, "token": token})
+		}
+	}
+
 	startFallback := func(loadCtx context.Context, cancel context.CancelFunc, opts player.StreamOptions, audioClient *http.Client, audioTrackIndex int, explicitAudioTrack, restoredAudioTrack, stalkerResolved bool) {
 		client := opts.HTTPClient
 		cleanup := func() {
@@ -3766,57 +4185,33 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		if isFile {
 			opts.ForceTransmux = true
 		}
-		relaySrv := a.relaySrv
-		openVideoURL := video.OpenURL
+		relaySrv, openVideoURL := a.relaySrv, video.OpenURL
 		if a.testOpenVideoURL != nil {
 			openVideoURL = a.testOpenVideoURL
 		}
-		autoplay := a.player.playing
-		lang := a.settings.language
+		autoplay, lang := a.player.playing, a.settings.language
 
 		go func() {
 			defer cancel()
 			defer cleanup()
-			resolvedProbeTarget := opts.URL
-			mediaHdrs := opts.Headers
+			resolvedProbeTarget, mediaHdrs := opts.URL, opts.Headers
 			var refreshedEndpoint, refreshedToken string
 			if !stalkerResolved && stalkerCmd != "" && stalkerPortal != "" && stalkerMAC != "" {
-				sc := &source.StalkerClient{
-					PortalURL: stalkerPortal,
-					MAC:       stalkerMAC,
-					Headers:   hdrs,
-					Client:    client,
-				}
-				if stalkerEndpoint != "" && stalkerToken != "" {
-					sc.SeedSession(stalkerEndpoint, stalkerToken)
-				}
-				resolvedURL, cErr := sc.CreateLinkForMedia(loadCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
+				var resolvedURL string
+				var cErr error
+				resolvedURL, refreshedEndpoint, refreshedToken, cErr = a.resolveStalkerMediaLink(
+					loadCtx, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken, stalkerCmd, stalkerMediaType, stalkerSeries, hdrs, client,
+				)
 				if cErr != nil {
 					a.dispatchUI(changePlayerChrome, func() {
-						if a.player.loadReqID != reqID {
-							return
+						if a.player.loadReqID == reqID {
+							failStalker(reqID, autoplay, cErr)
 						}
-						a.player.loadCancel = nil
-						a.player.loading = false
-						if a.deferPausedStartupFailure(autoplay) {
-							return
-						}
-						a.player.loadErr = cErr.Error()
-						a.player.statusHint = trHint("Stalker 解析播放地址失败：") + cErr.Error()
-						a.handlePlaybackFailure(reqID)
 					})
 					return
 				}
-				refreshedEndpoint, refreshedToken = sc.SessionMeta()
-				portalOrigin := source.CanonicalOrigin(stalkerPortal)
-				resolvedOrigin := source.CanonicalOrigin(resolvedURL)
-				if portalOrigin == "" || resolvedOrigin != portalOrigin {
-					mediaHdrs = source.StripCredentialHeaders(hdrs)
-					opts.Headers = mediaHdrs
-					opts.Referer = ""
-				}
-				opts.URL = resolvedURL
-				opts.AllowLocalFile = false
+				mediaHdrs, opts.Referer = scopeStalkerResolvedHeaders(stalkerPortal, resolvedURL, hdrs, opts.Referer)
+				opts.Headers, opts.URL, opts.AllowLocalFile = mediaHdrs, resolvedURL, false
 				resolvedProbeTarget = resolvedURL
 			}
 
@@ -3827,87 +4222,45 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				companionAudioProbeHdrs = relayAudioProbeHeaders(aOpts.Headers, aOpts.Referer)
 			}
 
-			// A restored per-channel preference is not an in-session choice:
-			// FFmpeg's optional `-map 0:a:<idx>?` silently drops the audio output
-			// when the ordinal does not exist, so confirm the track through the
-			// stream's own track list before the relay maps it. HLS variant
-			// preselection changes the input FFmpeg opens (the chosen variant or
-			// a mini-master instead of the master playlist), so the probe must
-			// follow that selection too: the master's aggregate list can confirm
-			// an ordinal the chosen variant lacks, muting the stream (Codex 6.2
-			// Lane 5 #1). Probe failures fall back to default audio instead of
-			// risking a muted stream (Codex Lane 5 #2). The UI state follows the
-			// track actually played.
+			// Confirm restored audio track against the effective relay input before `-map 0:a:<idx>?`.
 			relayAudioFellBack := false
-			probeUA := opts.UserAgent
-			probeHdrs := relayAudioProbeHeaders(opts.Headers, opts.Referer)
-			probeRelayAudio := func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
-				// Preselection can hand us a variant on another origin; the
-				// master playlist's origin-scoped headers must not follow it
-				// there (Codex 6.2 Lane 5 #1).
-				hdrs := relayAudioProbeHeadersForTarget(probeHdrs, opts.URL, target)
-				return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, hdrs, proxyURL, disableSysProxy, rtspTCP)
+			probeUA, probeHdrs := opts.UserAgent, relayAudioProbeHeaders(opts.Headers, opts.Referer)
+			probeAudioLeg := func(baseHdrs map[string]string, originURL string) func(context.Context, string) (*player.StreamMetrics, error) {
+				return func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
+					return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, relayAudioProbeHeadersForTarget(baseHdrs, originURL, target), proxyURL, disableSysProxy, rtspTCP)
+				}
 			}
-			// The video leg of a fusion channel intentionally maps audio track 0
-			// because the companion leg carries the audio; only the companion's
-			// own validation may report the saved target as fallen back, or a
-			// track the companion confirms would be shown as the video leg's 0
-			// (Codex 6.2 Lane 5 #3).
 			if restoredAudioTrack {
 				relayAudioFellBack = validateRelayVideoAudioLeg(loadCtx, &opts, audioTrackIndex, fusionAudioURL, func(resolveCtx context.Context) (*player.HLSResolution, error) {
 					return player.ResolveHLSPreselect(resolveCtx, client, opts.URL, opts.PreferredDPI, probeHdrs, probeUA)
-				}, probeRelayAudio)
+				}, probeAudioLeg(probeHdrs, opts.URL))
 			}
 
 			sess, err := relaySrv.StartSession(loadCtx, opts)
 			var audioSess *player.Session
 			var audioErr error
 			if err == nil && fusionAudioURL != "" {
-				// The companion is a different stream with its own track list:
-				// a restored preference must be confirmed against it separately.
-				// This is also the only leg whose outcome may mark the shared
-				// target as fallen back.
-				if restoredAudioTrack {
-					if validateRestoredRelayAudioTrack(loadCtx, &aOpts, func(resolveCtx context.Context) (*player.HLSResolution, error) {
-						return player.ResolveHLSPreselect(resolveCtx, aOpts.HTTPClient, aOpts.URL, opts.PreferredDPI, companionAudioProbeHdrs, probeUA)
-					}, func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
-						// The companion is its own origin: scope its probe
-						// headers the same way as the primary leg.
-						hdrs := relayAudioProbeHeadersForTarget(companionAudioProbeHdrs, aOpts.URL, target)
-						return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, hdrs, proxyURL, disableSysProxy, rtspTCP)
-					}) {
-						relayAudioFellBack = true
-					}
+				if restoredAudioTrack && validateRestoredRelayAudioTrack(loadCtx, &aOpts, func(resolveCtx context.Context) (*player.HLSResolution, error) {
+					return player.ResolveHLSPreselect(resolveCtx, aOpts.HTTPClient, aOpts.URL, opts.PreferredDPI, companionAudioProbeHdrs, probeUA)
+				}, probeAudioLeg(companionAudioProbeHdrs, aOpts.URL)) {
+					relayAudioFellBack = true
 				}
 				audioSess, audioErr = relaySrv.StartSession(loadCtx, aOpts)
 				if audioErr == nil && audioSess.RelayMode == "hls-proxy" {
 					audioErr = probeFusionAudioRelay(loadCtx, audioSess, lang)
 				}
 			}
-			// Runs on the UI thread when playback was superseded or failed to start:
-			// StopAsync keeps a slow FFmpeg teardown off the frame that is switching.
 			stopSessions := func() {
-				if sess != nil {
-					stopPlayerRelaySession(sess)
-				}
-				if audioSess != nil {
-					stopPlayerRelaySession(audioSess)
-				}
+				stopPlayerRelaySession(sess)
+				stopPlayerRelaySession(audioSess)
 			}
 			a.dispatchUI(changePlayerChrome, func() {
-				if stalkerSnap.valid() && (refreshedEndpoint != "" || refreshedToken != "") {
-					a.persistRefreshedStalkerSession(stalkerOwnerID, stalkerSnap, map[string]string{
-						"endpoint": refreshedEndpoint,
-						"token":    refreshedToken,
-					})
-				}
+				persistStalker(refreshedEndpoint, refreshedToken)
 				if a.player.loadReqID != reqID {
 					stopSessions()
 					return
 				}
 				a.player.loadCancel = nil
-				// Wake owns the next attempt for this parked live load. Drop any
-				// queued startup result, including one that completed during sleep.
 				if a.playerWakeReconnectPending() {
 					stopSessions()
 					a.player.loading = false
@@ -3921,15 +4274,10 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 					}
 					a.player.loadErr = err.Error()
 					a.player.statusHint = trHint("播放启动失败：") + err.Error()
-					// StartSession can escalate to FFmpeg after probing the media even
-					// when ForceTransmux is false; record the engine it actually
-					// attempted so the fallback never re-runs it as the "other" one.
 					a.playerExtra().lastRelayMode = player.FailedRelayMode(err)
 					a.handlePlaybackFailure(reqID)
 					return
 				}
-				// StartSession succeeded: record the running engine before a later
-				// audio-track or native-player failure can trigger a fallback.
 				a.playerExtra().lastRelayMode = sess.RelayMode
 				if audioErr != nil {
 					stopSessions()
@@ -3937,8 +4285,6 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 						a.player.loading = false
 						return
 					}
-					// The fusion track failed during its own startup; the mode it
-					// attempted is the engine evidence for the fallback.
 					a.playerExtra().lastRelayMode = player.FailedRelayMode(audioErr)
 					a.failFusionAudioPlayback(reqID, "融合音轨启动失败", audioErr)
 					return
@@ -3980,8 +4326,6 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
 		a.player.loadCancel = cancel
 
-		// Cookie scoping travels with each leg's transport. Create the guarded
-		// pools after resume lookup and apply each leg's own origin policy.
 		client := browserHandoffCookieTransportWithJar(baseClient, handoffJar, playTarget)
 		var audioClient *http.Client
 		if fusionAudioURL != "" {
@@ -3989,33 +4333,14 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		}
 		audioTrackIndex, explicitAudioTrack, restoredAudioTrack := a.relayAudioTargetOrdinal()
 		opts := player.StreamOptions{
-			URL:                   playTarget,
-			Headers:               hdrs,
-			UserAgent:             ua,
-			Referer:               ref,
-			ProxyURL:              proxyURL,
-			DisableSystemProxy:    disableSysProxy,
-			AllowLocalFile:        isFile,
-			PreferredDPI:          a.preferredDPIEnum(),
-			HLSPreselect:          a.settings.hlsVariantPreselect,
-			HardwareDecode:        hwDecode,
-			AutoDeinterlace:       a.settings.autoDeinterlace,
-			ForceAVSync:           a.settings.forceAVSync,
-			QualityEnhance:        a.player.qualityEnhance,
-			FrameInterp:           a.player.frameInterp,
-			TranscodeVideo:        transcodeVideo,
-			DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
-			RTSPRedirect:          a.settings.rtspRedirect,
-			RTSPOverTCP:           rtspTCP,
-			AudioDelayMs:          effectiveAudioDelay,
-			AudioTrackIndex:       audioTrackIndex,
-			ExplicitAudioTrack:    explicitAudioTrack,
-			IsFinite:              isFinite,
-			ForceTransmux:         forceTransmux,
-			SecondOpen:            secondOpen,
-			// A "自动 2" system-fallback retry must stay on the System engine's
-			// HTTP-proxy path: the probe would otherwise escalate an extensionless
-			// HTTP stream straight back into the FFmpeg engine that just failed.
+			URL: playTarget, Headers: hdrs, UserAgent: ua, Referer: ref,
+			ProxyURL: proxyURL, DisableSystemProxy: disableSysProxy, AllowLocalFile: isFile,
+			PreferredDPI: a.preferredDPIEnum(), HLSPreselect: a.settings.hlsVariantPreselect,
+			HardwareDecode: hwDecode, AutoDeinterlace: a.settings.autoDeinterlace, ForceAVSync: a.settings.forceAVSync,
+			QualityEnhance: a.player.qualityEnhance, FrameInterp: a.player.frameInterp, TranscodeVideo: transcodeVideo,
+			DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate, RTSPRedirect: a.settings.rtspRedirect, RTSPOverTCP: rtspTCP,
+			AudioDelayMs: effectiveAudioDelay, AudioTrackIndex: audioTrackIndex, ExplicitAudioTrack: explicitAudioTrack,
+			IsFinite: isFinite, ForceTransmux: forceTransmux, SecondOpen: secondOpen,
 			DisableProbeEscalation: engine.DisableProbeEscalation,
 			MiniBufferTimeSec:      max(1, int(a.settings.miniBufferTime)),
 			OptimizeMulticast:      a.settings.optimizeMulticast,
@@ -4024,14 +4349,11 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		}
 		opts.ProxyURL, opts.DisableSystemProxy = browserHandoffRelayProxyOptions(client, opts.ProxyURL, opts.DisableSystemProxy)
 		if fusionAudioURL != "" {
-			opts.AudioTrackIndex = 0
-			opts.ExplicitAudioTrack = false
+			opts.AudioTrackIndex, opts.ExplicitAudioTrack = 0, false
 		}
 		fallback := func() {
 			startFallback(loadCtx, cancel, opts, audioClient, audioTrackIndex, explicitAudioTrack, restoredAudioTrack, false)
 		}
-		// The in-process engine gets the first attempt when it can carry this
-		// request. ForceTransmux still selects the downstream relay's engine.
 		if a.nativePlaybackEligible(isFile, splitFusion, stalkerCmd, fusionAudioURL, engine, opts) &&
 			a.startNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, fallback) {
 			closeBrowserHandoffIdleConnections(client)
@@ -4042,61 +4364,33 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			a.hasDispatcher() {
 			autoplay := a.player.playing
 			go func() {
-				sc := &source.StalkerClient{
-					PortalURL: stalkerPortal,
-					MAC:       stalkerMAC,
-					Headers:   hdrs,
-					Client:    client,
-				}
-				if stalkerEndpoint != "" && stalkerToken != "" {
-					sc.SeedSession(stalkerEndpoint, stalkerToken)
-				}
-				resolvedURL, cErr := sc.CreateLinkForMedia(loadCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
-				refreshedEndpoint, refreshedToken := sc.SessionMeta()
+				resolvedURL, refreshedEndpoint, refreshedToken, cErr := a.resolveStalkerMediaLink(
+					loadCtx, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken, stalkerCmd, stalkerMediaType, stalkerSeries, hdrs, client,
+				)
 				a.dispatchUI(changePlayerChrome, func() {
-					if stalkerSnap.valid() && (refreshedEndpoint != "" || refreshedToken != "") {
-						a.persistRefreshedStalkerSession(stalkerOwnerID, stalkerSnap, map[string]string{
-							"endpoint": refreshedEndpoint,
-							"token":    refreshedToken,
-						})
-					}
-					if loadCtx.Err() == context.Canceled || a.player.loadReqID != reqID || a.isShuttingDown() {
+					persistStalker(refreshedEndpoint, refreshedToken)
+					closeClients := func() {
 						closeBrowserHandoffIdleConnections(client)
 						closeBrowserHandoffIdleConnections(audioClient)
 						cancel()
+					}
+					if loadCtx.Err() == context.Canceled || a.player.loadReqID != reqID || a.isShuttingDown() {
+						closeClients()
 						return
 					}
 					if a.playerWakeReconnectPending() {
-						closeBrowserHandoffIdleConnections(client)
-						closeBrowserHandoffIdleConnections(audioClient)
-						a.player.loadCancel = nil
-						a.player.loading = false
-						cancel()
+						closeClients()
+						a.player.loadCancel, a.player.loading = nil, false
 						return
 					}
 					if cErr != nil {
-						closeBrowserHandoffIdleConnections(client)
-						closeBrowserHandoffIdleConnections(audioClient)
-						cancel()
-						a.player.loadCancel = nil
-						a.player.loading = false
-						if a.deferPausedStartupFailure(autoplay) {
-							return
-						}
-						a.player.loadErr = cErr.Error()
-						a.player.statusHint = trHint("Stalker 解析播放地址失败：") + cErr.Error()
-						a.handlePlaybackFailure(reqID)
+						closeClients()
+						failStalker(reqID, autoplay, cErr)
 						return
 					}
 					resolvedOpts := opts
-					portalOrigin := source.CanonicalOrigin(stalkerPortal)
-					resolvedOrigin := source.CanonicalOrigin(resolvedURL)
-					if portalOrigin == "" || resolvedOrigin != portalOrigin {
-						resolvedOpts.Headers = source.StripCredentialHeaders(hdrs)
-						resolvedOpts.Referer = ""
-					}
-					resolvedOpts.URL = resolvedURL
-					resolvedOpts.AllowLocalFile = false
+					resolvedOpts.Headers, resolvedOpts.Referer = scopeStalkerResolvedHeaders(stalkerPortal, resolvedURL, hdrs, resolvedOpts.Referer)
+					resolvedOpts.URL, resolvedOpts.AllowLocalFile = resolvedURL, false
 					resolvedClient := client
 					if handoffJar != nil {
 						closeBrowserHandoffIdleConnections(client)
@@ -4327,10 +4621,6 @@ func probeFusionAudioRelay(ctx context.Context, audioSess *player.Session, lang 
 }
 
 // A passthrough session starts before it connects to its origin.
-func checkFusionAudioRelay(ctx context.Context, localURL string) error {
-	return checkFusionAudioRelayLang(ctx, localURL, "简体中文")
-}
-
 func checkFusionAudioRelayLang(ctx context.Context, localURL, lang string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, localURL, nil)
 	if err != nil {
@@ -4588,10 +4878,36 @@ func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel,
 	return "", source.StripCredentialHeaders(hdrs)
 }
 
+func parseValidOriginPort(port string) (int, bool) {
+	if port == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+		if n > 65535 {
+			return 0, false
+		}
+	}
+	if n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
+func isRFC6874UnreservedByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		c == '-' || c == '.' || c == '_' || c == '~'
+}
+
 // validCompanionAudioOriginHeader validates a browser-sniffer-verified Origin
 // value for a companion audio leg, preserving trailing dots per HTML origin
 // serialization while rejecting non-HTTP(S) schemes, credentials, paths,
-// queries, fragments, and control/whitespace characters.
+// queries, fragments, percent-encoded host bypasses, and control/whitespace characters.
 func validCompanionAudioOriginHeader(raw string) (string, bool) {
 	if raw == "" {
 		return "", false
@@ -4623,17 +4939,69 @@ func validCompanionAudioOriginHeader(raw string) (string, bool) {
 	if scheme != "http" && scheme != "https" {
 		return "", false
 	}
-	host := u.Hostname()
-	if host == "" || strings.Trim(host, ".") == "" {
-		return "", false
-	}
-	if port := u.Port(); port != "" {
-		p, pErr := strconv.Atoi(port)
-		if pErr != nil || p < 1 || p > 65535 {
+	var canonicalHost string
+	if strings.HasPrefix(u.Host, "[") {
+		end := strings.LastIndexByte(u.Host, ']')
+		if end <= 1 {
 			return "", false
 		}
+		inside := u.Host[1:end]
+		portPart := u.Host[end+1:]
+		if portPart != "" {
+			if portPart[0] != ':' || len(portPart) == 1 {
+				return "", false
+			}
+			p, ok := parseValidOriginPort(portPart[1:])
+			if !ok {
+				return "", false
+			}
+			portPart = ":" + strconv.Itoa(p)
+		}
+		if zoneIdx := strings.IndexByte(inside, '%'); zoneIdx >= 0 {
+			addrPart := strings.ToLower(inside[:zoneIdx])
+			zonePart := inside[zoneIdx+1:]
+			addr, aErr := netip.ParseAddr(addrPart)
+			if aErr != nil || !addr.Is6() || addr.Zone() != "" || zonePart == "" {
+				return "", false
+			}
+			for i := 0; i < len(zonePart); i++ {
+				if !isRFC6874UnreservedByte(zonePart[i]) {
+					return "", false
+				}
+			}
+			canonicalHost = "[" + addrPart + "%25" + zonePart + "]" + portPart
+		} else {
+			addr, aErr := netip.ParseAddr(inside)
+			if aErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return "", false
+			}
+			canonicalHost = "[" + strings.ToLower(inside) + "]" + portPart
+		}
+	} else {
+		if strings.ContainsAny(rest, "%[]") || strings.ContainsAny(u.Host, "%[]") {
+			return "", false
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" || strings.Trim(host, ".") == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+			return "", false
+		}
+		for i := 0; i < len(host); i++ {
+			c := host[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_') {
+				return "", false
+			}
+		}
+		portSuffix := ""
+		if port := u.Port(); port != "" {
+			p, ok := parseValidOriginPort(port)
+			if !ok {
+				return "", false
+			}
+			portSuffix = ":" + strconv.Itoa(p)
+		}
+		canonicalHost = host + portSuffix
 	}
-	return scheme + "://" + u.Host, true
+	return scheme + "://" + canonicalHost, true
 }
 
 // scopeCompanionAudioHeaders derives the Referer and headers a FusionSync
@@ -4789,22 +5157,9 @@ func (a *app) ownsLocalRelayURL(rawURL string) bool {
 	return a.ownsDLNAGuardProxyURL(trimmed)
 }
 
-// nativeProxyPolicyNeedsRelay reports whether opening playTarget on backendKind
-// with plannedEngine requires routing through Go's zero-FFmpeg loopback proxy:
-//
-//   - Any condition already required by player.NeedsNativeProxyRelay (custom
-//     ProxyURL, DisableSystemProxy, URL userinfo, credentialed headers,
-//     malformed HTTP(S) URLs).
-//   - Windows: every HTTP(S) target not already owned by an active app relay
-//     session, rather than exempting arbitrary loopback URLs merely shaped like
-//     /proxy/ or /hls/.
-//   - macOS KSPlayer: when KSPlayer can run (any engine other than forced
-//     AVPlayer), FFmpeg's HLS demuxer drops tls_verify=1 on child playlist /
-//     segment HTTPS fetches and KSPlayer's setHttpProxy() only mirrors the
-//     macOS HTTP proxy / inherited http_proxy env instead of Go's netx proxy
-//     policy (HTTPS/SOCKS/PAC/NO_PROXY). Routing HTTPS streams and any HTTP(S)
-//     stream affected by system/env proxy policy through StartNativeProxySession
-//     enforces strict TLS verification and Go proxy policy on every child request.
+// nativeProxyPolicyNeedsRelay reports whether opening playTarget requires Go's
+// zero-FFmpeg loopback proxy (custom/system proxy, credentials, Windows/Linux
+// HTTP(S), or macOS KSPlayer HTTPS/proxy policy enforcement).
 func nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, playTarget, proxyURL string, disableSysProxy bool, hdrs map[string]string, ownedRelay, hasProxyPolicy bool) bool {
 	if player.NeedsNativeProxyRelayForOS(goos, playTarget, proxyURL, disableSysProxy, hdrs) {
 		return true
@@ -4936,18 +5291,26 @@ const (
 
 var nativeSysProxyNow = time.Now
 
+type playerNetEnvVersion struct {
+	netStatusReq uint64
+	manualVer    uint64
+}
+
 type nativeSysProxyCacheEntry struct {
 	useProxy  bool
 	expiresAt time.Time
-	envVer    uint64
+	envVer    playerNetEnvVersion
 	seq       uint64
 }
 
-func (a *app) currentPlayerNetEnvVersion() uint64 {
+func (a *app) currentPlayerNetEnvVersion() playerNetEnvVersion {
 	if a == nil {
-		return 0
+		return playerNetEnvVersion{}
 	}
-	return (a.netStatusRequest << 32) ^ a.playerExtra().netEnvVersion.Load()
+	return playerNetEnvVersion{
+		netStatusReq: a.netStatusRequest,
+		manualVer:    a.playerExtra().netEnvVersion.Load(),
+	}
 }
 
 func (a *app) bumpPlayerNetEnvVersion() {
@@ -4961,51 +5324,109 @@ func (a *app) bumpPlayerNetEnvVersion() {
 	ex.sysProxyMu.Unlock()
 }
 
+// invalidateSystemProxyCache flushes both the player's native system-proxy
+// decision cache and the underlying OS/PAC proxy caches in internal/source so
+// proxy/network transitions take effect immediately on the next lookup.
+func (a *app) invalidateSystemProxyCache() {
+	a.bumpPlayerNetEnvVersion()
+	source.InvalidateSystemProxyCaches()
+}
+
 func canonicalSystemProxyCacheKey(target string) string {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Opaque != "" || strings.HasSuffix(u.Host, ":") {
+	if err != nil || u.Opaque != "" {
 		return ""
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return ""
 	}
-	if source.NormalizeMediaHost(u.Hostname()) == "" {
+	rawHost := strings.TrimSpace(u.Host)
+	if rawHost == "" {
 		return ""
 	}
-	port := u.Port()
-	if port != "" {
-		if strings.IndexFunc(port, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-			return ""
-		}
-		p, pErr := strconv.Atoi(port)
-		if pErr != nil || p < 1 || p > 65535 {
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
 			return ""
 		}
 	}
-	rawHost := strings.TrimSpace(u.Host)
 	var authority string
 	if strings.HasPrefix(rawHost, "[") {
 		end := strings.LastIndexByte(rawHost, ']')
-		if end < 0 {
+		if end <= 1 {
 			return ""
 		}
 		inside := rawHost[1:end]
+		rest := rawHost[end+1:]
+		portSuffix := ""
+		if rest != "" {
+			if rest[0] != ':' {
+				return ""
+			}
+			if portPart := rest[1:]; portPart != "" {
+				if _, ok := parseValidOriginPort(portPart); !ok {
+					return ""
+				}
+				portSuffix = ":" + portPart
+			}
+		}
 		if zoneIdx := strings.IndexByte(inside, '%'); zoneIdx >= 0 {
 			addrPart := strings.ToLower(inside[:zoneIdx])
-			authority = "[" + addrPart + "%25" + encodeRFC6874Zone(inside[zoneIdx+1:]) + "]"
+			if addrPart == "" {
+				return ""
+			}
+			if addr, aErr := netip.ParseAddr(addrPart); aErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return ""
+			}
+			authority = "[" + addrPart + "%25" + encodeRFC6874Zone(inside[zoneIdx+1:]) + "]" + portSuffix
 		} else {
-			authority = "[" + strings.ToLower(inside) + "]"
+			if addr, aErr := netip.ParseAddr(inside); aErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return ""
+			}
+			authority = "[" + strings.ToLower(inside) + "]" + portSuffix
 		}
 	} else {
-		authority = strings.ToLower(u.Hostname())
-	}
-	if port != "" {
-		authority += ":" + port
+		if strings.ContainsAny(rawHost, "[]") {
+			return ""
+		}
+		hostPart := rawHost
+		portSuffix := ""
+		if colon := strings.IndexByte(rawHost, ':'); colon >= 0 {
+			if strings.IndexByte(rawHost[colon+1:], ':') >= 0 {
+				return ""
+			}
+			hostPart = rawHost[:colon]
+			if hostPart == "" {
+				return ""
+			}
+			if portPart := rawHost[colon+1:]; portPart != "" {
+				if _, ok := parseValidOriginPort(portPart); !ok {
+					return ""
+				}
+				portSuffix = ":" + portPart
+			}
+		}
+		if source.NormalizeMediaHost(hostPart) == "" {
+			return ""
+		}
+		lower := strings.ToLower(hostPart)
+		needsEncode := false
+		for i := 0; i < len(lower); i++ {
+			if lower[i] >= 0x80 || lower[i] == '%' {
+				needsEncode = true
+				break
+			}
+		}
+		if needsEncode {
+			authority = strings.TrimPrefix((&url.URL{Host: lower}).String(), "//") + portSuffix
+		} else {
+			authority = lower + portSuffix
+		}
 	}
 	escapedPath := u.EscapedPath()
 	if escapedPath != "" && !strings.HasPrefix(escapedPath, "/") {
@@ -5029,8 +5450,7 @@ func encodeRFC6874Zone(zone string) string {
 	b.Grow(len(zone))
 	for i := 0; i < len(zone); i++ {
 		c := zone[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '-' || c == '.' || c == '_' || c == '~' {
+		if isRFC6874UnreservedByte(c) {
 			b.WriteByte(c)
 		} else {
 			b.WriteByte('%')
@@ -5041,7 +5461,7 @@ func encodeRFC6874Zone(zone string) string {
 	return b.String()
 }
 
-func (a *app) lookupCachedNativeSystemProxy(target string, envVer uint64) (bool, bool) {
+func (a *app) lookupCachedNativeSystemProxy(target string, envVer playerNetEnvVersion) (bool, bool) {
 	if a == nil {
 		return false, false
 	}
@@ -5067,7 +5487,7 @@ func (a *app) lookupCachedNativeSystemProxy(target string, envVer uint64) (bool,
 	return entry.useProxy, true
 }
 
-func (a *app) storeCachedNativeSystemProxy(target string, useProxy bool, envVer uint64) {
+func (a *app) storeCachedNativeSystemProxy(target string, useProxy bool, envVer playerNetEnvVersion) {
 	if a == nil {
 		return
 	}
@@ -5282,21 +5702,6 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 }
 
 const nativePreOpenProbeTimeout = 1500 * time.Millisecond
-
-// preOpenProbeResultToLoadKind maps a pre-open probe verdict to a load kind.
-// Only definitive Live or Finite results lock in the classification; a timed-out
-// or inconclusive pre-open probe stays nativeLoadUnknown so post-open probing
-// remains armed instead of freezing a transient timeout into a permanent verdict.
-func preOpenProbeResultToLoadKind(result nativeHLSProbeResult) nativeLoadKind {
-	switch result {
-	case nativeHLSProbeLive:
-		return nativeLoadLive
-	case nativeHLSProbeFinite:
-		return nativeLoadFinite
-	default:
-		return nativeLoadUnknown
-	}
-}
 
 func (a *app) finishNativePlayerOpen(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, surf nativePlayerSurface, openCfg player.NativeOpenConfig, nativeKind nativeLoadKind, needsProxy bool, startedSess *player.Session) bool {
 	openCfg.AspectMode = a.player.aspectIdx
@@ -5529,7 +5934,7 @@ func nativeStreamExtension(rawURL string) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
-	return strings.ToLower(filepath.Ext(u.Path))
+	return strings.ToLower(path.Ext(u.Path))
 }
 
 // nativeFiniteMediaExtension lists the container extensions that mean a finite
@@ -5619,7 +6024,7 @@ func nativeHLSProbeCandidate(rawURL string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	switch strings.ToLower(filepath.Ext(u.Path)) {
+	switch strings.ToLower(path.Ext(u.Path)) {
 	case ".mp4", ".m4v", ".m4s", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav":
 		return false
 	default:
@@ -5935,7 +6340,7 @@ func (p nativeHLSProbe) classifyWithMeta(ctx context.Context) (nativeHLSProbeRes
 			return "", finalTarget, nativeHLSProbeInconclusive, true, false
 		}
 		isDASH := mediaType == "application/dash+xml" ||
-			strings.EqualFold(filepath.Ext(finalTarget.Path), ".mpd") ||
+			strings.EqualFold(path.Ext(finalTarget.Path), ".mpd") ||
 			bytes.Contains(head, []byte("<MPD")) ||
 			bytes.Contains(head, []byte("<mpd"))
 		if isDASH {
@@ -6183,42 +6588,15 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	a.player.fusionEngine = nil
 	a.player.videoAttachedAt = time.Now()
 	a.player.videoStartPos = 0
-	// Some engines reach ready inside Open; record the first-ready latency
-	// here instead of waiting for the next OnUpdate tick.
 	switch strings.ToLower(strings.TrimSpace(a.player.nativeSnap.State)) {
 	case "ready", "playing":
-		if !a.player.loadStartedAt.IsZero() {
-			ms := time.Since(a.player.loadStartedAt).Milliseconds()
-			if ms < 1 {
-				ms = 1
-			}
-			a.player.connectLatencyMs = ms
-		}
+		a.recordPlayerConnectLatency()
 	}
 	a.player.loading = false
 	a.player.loadErr = ""
 	a.confirmBrowserHandoffLoadStarted(reqID)
 	a.player.loadCancel = nil
-
-	if dur := a.activePlayerDuration(); dur > 0 {
-		a.player.knownDuration = dur
-	}
-	effDur := a.effectivePlayerDuration()
-	// The ASR capture must start where the picture resumes: a restart or
-	// resume seek applied here would otherwise caption from 00:00.
-	var startOffset time.Duration
-	if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
-		a.applyPlayerSeek(seek, effDur)
-		startOffset = seek.target
-	}
-	pos := a.currentPlayerPosition()
-	if effDur > 0 {
-		a.player.seekPos = min(1, max(0, pos.Seconds()/effDur.Seconds()))
-	}
-	if a.isCurrentDLNAReceivedMedia() {
-		a.clearDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen)
-		a.reportDLNAReceivedPosition(pos, effDur)
-	}
+	startOffset := a.applyAttachedPlaybackStart(a.activePlayerDuration())
 
 	rate := rateValues[a.player.rateIdx%len(rateValues)]
 	surf.SetVolume(a.playerEngineVolume())
@@ -6242,29 +6620,46 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	}
 
 	a.subscribeNativePlayer(surf, reqID)
-	if a.player.probeCancel != nil {
-		a.player.probeCancel()
-		a.player.probeCancel = nil
-	}
+	a.cancelPlayerProbe()
 	if a.shouldStartNativePlayerProbe() {
 		a.startNativePlayerProbe(reqID, probeTarget, ua, hdrs, proxyURL, hwDecode, rtspTCP)
 	}
 
-	if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 {
-		if !a.player.playing {
-			a.stopLiveASRCapture(false)
-			return
-		}
-		asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx := a.currentSubtitleStreamTarget(probeTarget, true)
-		a.startLiveSubtitleSessionWithProxy(asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx, reqID, startOffset)
-	}
+	a.startAttachedLiveSubtitles(probeTarget, reqID, startOffset)
 }
 
-// subscribeNativePlayer routes one native surface's telemetry to the UI thread
-// through a single coalesced dispatch: engines push snapshots from their own
-// threads, and a burst repaints once with the newest state. The request id and
-// the surface identity are both re-checked on the UI thread, so a channel
-// switch, a fallback, or a replaced surface can never apply a stale snapshot.
+func (a *app) startAttachedLiveSubtitles(probeTarget string, reqID uint64, startOffset time.Duration) {
+	if a.player.subtitleMode < 2 || len(a.player.subCues) > 0 {
+		return
+	}
+	if !a.player.playing {
+		a.stopLiveASRCapture(false)
+		return
+	}
+	asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx := a.currentSubtitleStreamTarget(probeTarget, true)
+	a.startLiveSubtitleSessionWithProxy(asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx, reqID, startOffset)
+}
+
+func (a *app) handleNativePlaybackFailed(reqID uint64, rawErr string, fallbackTranslated bool) {
+	ex := a.playerExtra()
+	if !a.player.playing || a.playerSleepProtected() {
+		ex.playbackRecoveryDeferred = true
+		return
+	}
+	errMsg := strings.TrimSpace(rawErr)
+	if errMsg == "" {
+		errMsg = "原生播放器已停止输出"
+		if fallbackTranslated {
+			errMsg = a.trPlayer(errMsg)
+		}
+	}
+	a.player.nativeFallbackToRelay = true
+	a.player.loadErr = errMsg
+	a.player.statusHint = a.trPlayer("播放出错：") + a.trPlayer(errMsg)
+	a.handlePlaybackFailure(reqID)
+}
+
+// subscribeNativePlayer coalesces backend snapshots onto the UI thread.
 func (a *app) subscribeNativePlayer(surf nativePlayerSurface, reqID uint64) {
 	var pending atomic.Bool
 	var latest atomic.Pointer[player.BackendSnapshot]
@@ -6276,26 +6671,19 @@ func (a *app) subscribeNativePlayer(surf nativePlayerSurface, reqID uint64) {
 		}
 		a.dispatchUI(changePlayerChrome|changePlayerTransport, func() {
 			pending.Store(false)
-			newest := latest.Load()
-			if newest == nil {
-				return
+			if newest := latest.Load(); newest != nil {
+				a.applyNativeSnapshot(surf, reqID, *newest)
 			}
-			a.applyNativeSnapshot(surf, reqID, *newest)
 		})
 	})
 }
 
-// applyNativeSnapshot stores one native snapshot and folds its telemetry into
-// the HUD metrics. Failure and the >12 s live-stall watchdog are handled here
-// because this is the exact point a new backend state becomes visible.
 func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap player.BackendSnapshot) {
 	if reqID != a.player.loadReqID || a.player.nativeSurf != surf || !a.player.nativeActive {
 		return
 	}
 	defer a.syncDesktopPlaybackState()
 	prev := a.player.nativeSnap
-	// Some engines drop their playhead and duration on a failed snapshot.
-	// Keep the paused finite-stream checkpoint for the user's next Play.
 	if snap.State == "failed" && !a.player.playing && a.isCurrentMediaFinite(0) {
 		if snap.PositionSec <= 0 {
 			snap.PositionSec = prev.PositionSec
@@ -6305,29 +6693,16 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		}
 	}
 	a.player.nativeSnap = snap
-	exSnap := a.playerExtra()
-	a.maybeProbeNativeHLS(exSnap)
-	if (exSnap.nativeHLS == nativeHLSFinite || (!a.nativeHLSHidesDuration() && exSnap.nativeHLSProbe == nil)) && snap.DurationSec > 0 {
-		a.resolveDeferredResumeOnFinite(exSnap)
+	ex := a.playerExtra()
+	a.maybeProbeNativeHLS(ex)
+	if (ex.nativeHLS == nativeHLSFinite || (!a.nativeHLSHidesDuration() && ex.nativeHLSProbe == nil)) && snap.DurationSec > 0 {
+		a.resolveDeferredResumeOnFinite(ex)
 	}
 	a.applyPlayerLoopMode()
 	a.player.metrics = mergeBackendMetrics(a.player.metrics, snap)
 	a.syncNativeAudioTrack(surf, prev, snap)
-	// The engine's own controls — the KSPlayer floating panel on macOS and
-	// AVKit's Picture-in-Picture transport in particular — pause and resume
-	// playback inside Swift and only report the new state through a snapshot.
-	// Without folding that into a.player.playing, the dock keeps showing the
-	// stale icon, togglePlayerPlayPause() flips the wrong way, live stall / EOF
-	// recovery (canRecover) and the 10 s progress checkpoint stop running, Now
-	// Playing lies and the display wake lock keeps the screen lit while the
-	// engine sits paused.
 	a.syncNativePlaybackIntent(surf, prev, snap)
 	a.player.loading = snap.State == "loading" || snap.State == "idle"
-	// A seek queued before the engine could decode (open-time resume, reconnect
-	// restart, DLNA position) is deferred by applyPlayerSeek and lands here, on
-	// the first snapshot the backend can honour it — "ready", "playing" or a
-	// paused-open "paused" all count, since activePlayerReady covers them.
-	// Applying it here is what keeps the load from restarting at 00:00.
 	if seek := a.player.pendingSeek; seek != nil && seek.needsApply && a.activePlayerReady() {
 		a.applyPlayerSeek(seek, a.effectivePlayerDuration())
 	} else if !a.player.appliedResume && a.player.resumeSec > 2 && a.activePlayerReady() {
@@ -6336,36 +6711,15 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		}
 	}
 	if snap.State == "ready" || snap.State == "playing" {
-		if a.player.connectLatencyMs == 0 && !a.player.loadStartedAt.IsZero() {
-			ms := time.Since(a.player.loadStartedAt).Milliseconds()
-			if ms < 1 {
-				ms = 1
-			}
-			a.player.connectLatencyMs = ms
-		}
-		// Opt-in windowed ergonomics: when the user enabled auto-fit, snap the
-		// player window to the exact video aspect ratio once for this channel
-		// selection. Reconnects, retries, fallbacks and engine handovers keep
-		// the same selection token and never resize the window again.
+		a.recordPlayerConnectLatency()
 		if snap.Width > 0 && snap.Height > 0 {
 			a.maybeFitPlayerWindowToVideoAspect(reqID, snap.Width, snap.Height)
 		}
 	}
-	// An embedded subtitle track cannot be selected until the engine decoded
-	// its first frame: Swift drops SelectSubtitleTrack behind isReadyToPlay, and
-	// ffprobe (which drives the automatic pick) frequently finishes first. The
-	// track list may also arrive a snapshot later than readiness, and an engine
-	// handover (KSPlayer → AVPlayer) rebuilds the backend on its default track.
-	// Re-apply the chosen embedded track on each of those transitions so a
-	// feature-length track is never silently lost.
 	a.reapplyNativeSubtitleTrack(reqID, surf, prev, snap)
-	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
 	a.noteNativePlaybackProgress(snap)
 	ex.nativeSpeedTracker.Sample(time.Now(), reqID, a.preferredNativeSpeedBytes(snap))
-	// Bitrate: prime from the probe's estimate, then smooth the engine's live
-	// estimate on its one-second cadence so the HUD 码率 does not jitter at
-	// snapshot rate. The smoothed value is what both the HUD and Info drawer read.
 	if a.player.metrics != nil {
 		ex.bitrateTracker.Seed(reqID, a.player.metrics.VideoBitrate)
 	}
@@ -6375,22 +6729,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		ex.displayBitrateBps = a.player.metrics.VideoBitrate
 	}
 	if snap.State == "failed" && a.player.loadErr == "" {
-		// Retain the failure for an explicit Play or the scheduled wake reload.
-		if !a.player.playing || a.playerSleepProtected() {
-			ex.playbackRecoveryDeferred = true
-			return
-		}
-		errMsg := strings.TrimSpace(snap.Error)
-		if errMsg == "" {
-			errMsg = "原生播放器已停止输出"
-		}
-		// A fatal engine state also disqualifies the native path for the retry
-		// this failure triggers: the escalated attempt must land on the relay,
-		// not reopen the engine that just failed.
-		a.player.nativeFallbackToRelay = true
-		a.player.loadErr = errMsg
-		a.player.statusHint = a.trPlayer("播放出错：") + a.trPlayer(errMsg)
-		a.handlePlaybackFailure(reqID)
+		a.handleNativePlaybackFailed(reqID, snap.Error, false)
 		return
 	}
 	if !a.advanceEndedNativeCatchup() {
@@ -6398,20 +6737,8 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	}
 }
 
-// syncNativePlaybackIntent folds a backend-reported transport change back into
-// a.player.playing. The macOS engines pause and resume from their own chrome
-// (KSPlayer's floating Picture-in-Picture panel, AVKit's PiP controls) inside
-// Swift, so the snapshot is the only evidence Go gets. Everything that keys off
-// the play intent — the dock icon, togglePlayerPlayPause(), canRecover in the
-// stall / EOF watchdogs, the 10 s progress checkpoint, Now Playing and the
-// display wake lock — would otherwise keep describing the pre-PiP state.
-//
-// Two cases must NOT be touched:
-//   - a load parked by system sleep (playerSleepProtected): wake owns that
-//     transport, and folding a sleep-induced pause into a.player.playing would
-//     tear down the wake reconnect contract;
-//   - an open that never played (AutoPlay: false), where the engine moves
-//     loading/idle → paused and no user intent changed.
+// syncNativePlaybackIntent folds backend transport changes (e.g. PiP pause/resume)
+// into a.player.playing, skipping sleep-protected or initial paused loads.
 func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
 	if surf == nil || a.playerSleepProtected() || prev.State == snap.State {
 		return
@@ -6427,12 +6754,6 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 	}
 	switch snap.State {
 	case "paused":
-		// A mid-playback pause comes from the engine's own controls. On macOS
-		// those controls live in PiP, so an active PiP session qualifies even
-		// when the snapshot skipped straight past "playing" (floating panel
-		// shown while paused, then paused again after a short resume).
-		// The deferred syncDesktopPlaybackState publishes the paused Now
-		// Playing entry and drops the display wake lock.
 		if a.player.playing && (prev.State == "playing" || snap.PiPActive || prev.PiPActive) {
 			a.player.playing = false
 			a.setReceivedTransportState("PAUSED_PLAYBACK")
@@ -6453,57 +6774,29 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 	}
 }
 
-// reapplyNativeSubtitleTrack re-selects the user's embedded subtitle track when
-// the engine becomes able to honour the call. The automatic pick runs as soon as
-// ffprobe reports the track list, which usually beats the engine's first decoded
-// frame; Swift drops SelectSubtitleTrack behind isReadyToPlay, so the selection
-// was lost and no captions appeared. The same applies when the track list
-// arrives one snapshot after readiness and after an engine handover.
 func (a *app) reapplyNativeSubtitleTrack(reqID uint64, surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
 	if surf == nil || len(snap.SubtitleTracks) == 0 {
 		return
 	}
 	if a.cueTranslationEnabled() {
-		// Go extraction can start as soon as the track list arrives, even while the engine buffers.
 		if snap.State != "failed" && snap.State != "ended" {
 			a.autoSelectNativeEmbeddedSubtitle(len(snap.SubtitleTracks))
-			// An extraction that already ended without cues may have raced this
-			// snapshot's track list: hand the engine its track back now that
-			// the backend ids are known. The failure memo keeps this from
-			// re-entering the extraction it belongs to.
 			a.restorePendingNativeSubtitleAfterExtractionFailure()
-			// FFprobe can finish before this engine's first track list, so the
-			// extraction started on the menu ordinal and no FFprobe data existed
-			// to remap it. Now that both lists describe the same load, resolve
-			// the selected track again and restart the extractor if it reads a
-			// different container subtitle stream.
 			a.correctEmbeddedSubtitleExtraction(reqID)
 		}
 		return
 	}
-	// The Go overlay owns the captions in AI caption / bilingual mode and for a
-	// loaded sidecar file; selecting an engine track there would double them.
 	if !a.activePlayerReady() || a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
 		return
 	}
-	becameReady := !nativeSnapshotReady(prev)
-	tracksArrived := len(prev.SubtitleTracks) == 0
-	engineHandover := !strings.EqualFold(strings.TrimSpace(prev.ActiveEngine), strings.TrimSpace(snap.ActiveEngine))
-	if !tracksArrived && !becameReady && !engineHandover {
+	if nativeSnapshotReady(prev) && len(prev.SubtitleTracks) > 0 &&
+		strings.EqualFold(strings.TrimSpace(prev.ActiveEngine), strings.TrimSpace(snap.ActiveEngine)) {
 		return
 	}
-	// The menu index is an ordinal into the engine's own track list, so clamp it
-	// against the live snapshot and read the backend id straight off it. The
-	// snapshot is the only authority here: the probe's ffprobe stream index is
-	// not a backend track id, and mergeBackendMetrics has already folded the
-	// snapshot's own list (in this order) into a.player.metrics.
 	applyNativeSubtitleDelay(surf, a.player.subOffsetMs)
 	applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(a.player.subTrackIdx))
 }
 
-// Native telemetry and ffprobe can discover tracks in either order. Starting
-// the extractor claims subFromEmbedded synchronously, even before its first cue.
-// A track change or new load releases that claim through stopPlayerSubtitles.
 func (a *app) autoSelectNativeEmbeddedSubtitle(trackCount int) {
 	if trackCount == 0 || a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
 		return
@@ -6511,25 +6804,14 @@ func (a *app) autoSelectNativeEmbeddedSubtitle(trackCount int) {
 	if a.player.subTrackIdx < 0 || a.player.subTrackIdx >= trackCount {
 		a.player.subTrackIdx = 0
 	}
-	// An extraction that already ended without cues must not be restarted by
-	// the snapshot its own native fallback emits. A user action that may retry
-	// (track switch, translation toggle, new load) bumps subGen/loadReqID and
-	// releases the memo.
 	if a.embeddedSubtitleExtractionFailed() {
 		return
 	}
-	target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
-	if target != "" {
+	if target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(a.player.activeProbeURL, false); target != "" {
 		a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
 	}
 }
 
-// checkNativeLiveStall runs the >12 s live-stall watchdog for one native
-// snapshot. applyNativeSnapshot feeds it every fresh backend state, and the
-// frame clock (updateNativePlaybackWatchdogs) feeds it the retained snapshot,
-// so a backend that hangs completely silent — no more OnUpdate callbacks —
-// still crosses the stall timeout and recovers instead of freezing forever.
-// It reports whether it routed the session into failure handling.
 func (a *app) checkNativeLiveStall(reqID uint64, snap player.BackendSnapshot, now time.Time) bool {
 	if reqID != a.player.loadReqID || !a.player.nativeActive {
 		return false
@@ -6539,9 +6821,6 @@ func (a *app) checkNativeLiveStall(reqID uint64, snap player.BackendSnapshot, no
 		a.isCurrentMediaFinite(0) || ex.nativeHLS == nativeHLSChecking || ex.fusionSyncHoldActive {
 		return false
 	}
-	// Replenish the stall-reconnect budget once the stream has played smoothly
-	// for 45 s since its last load, so long viewing sessions recover cleanly
-	// across intermittent CDN hiccups instead of freezing permanently after 3.
 	if ex.liveStallReconnects > 0 && strings.EqualFold(strings.TrimSpace(snap.State), "playing") &&
 		!ex.nativeStallDetector.Stalled() && !a.player.loadStartedAt.IsZero() &&
 		now.Sub(a.player.loadStartedAt) >= 45*time.Second {
@@ -6571,37 +6850,20 @@ func (a *app) checkNativeLiveStall(reqID uint64, snap player.BackendSnapshot, no
 	return false
 }
 
-// shouldStartNativePlayerProbe reports whether attachNativePlayer should launch
-// a sidecar ffprobe process. Live network streams skip it because opening a
-// second simultaneous connection to the same live URL doubles LAN/udpxy load
-// and can trip single-connection limits, while the native engine already
-// reports resolution, FPS, codecs, bitrate, dynamic range, and tracks directly
-// in BackendSnapshot.
 func (a *app) shouldStartNativePlayerProbe() bool {
 	return a.player.isLocalFile || a.player.lookback != nil
 }
 
-// startNativePlayerProbe probes the same source the relay path probes so the
-// Channel Info HUD, Info drawer and embedded-subtitle extraction receive
-// resolution, FPS, codec and track data even before the engine reports it.
 func (a *app) startNativePlayerProbe(reqID uint64, probeTarget, ua string, hdrs map[string]string, proxyURL string, hwDecode, rtspTCP bool) {
 	if !a.hasDispatcher() || strings.TrimSpace(probeTarget) == "" {
 		return
 	}
 	sess := a.player.relaySess
 	probeURL, probeUA, probeHdrs, probeProxy := probeTarget, ua, hdrs, proxyURL
-	relayMode := "native"
-	activeCfg := a.findConfigByID(a.player.configID)
-	activeCh := a.activeRouteChannel()
+	activeCfg, activeCh := a.findConfigByID(a.player.configID), a.activeRouteChannel()
 	probeDisableSysProxy := a.disableSystemProxyForChannel(activeCfg, activeCh)
 	if sess != nil && sess.LocalURL != "" && sess.RelayMode == "native-proxy" {
-		// Probe the loopback proxy instead of opening a second simultaneous live
-		// connection to the origin.
-		probeURL = sess.LocalURL
-		probeUA = ""
-		probeHdrs = nil
-		probeProxy = ""
-		probeDisableSysProxy = true
+		probeURL, probeUA, probeHdrs, probeProxy, probeDisableSysProxy = sess.LocalURL, "", nil, "", true
 	} else if a.isLocalRelayTarget(probeURL) {
 		probeDisableSysProxy = true
 	}
@@ -6619,8 +6881,7 @@ func (a *app) startNativePlayerProbe(reqID uint64, probeTarget, ua string, hdrs 
 		if m == nil {
 			return
 		}
-		m.RelayMode = relayMode
-		m.HardwareDecode = hwDecode
+		m.RelayMode, m.HardwareDecode = "native", hwDecode
 		resolutionCached := probeCacheKey != "" && m.Width > 0 && m.Height > 0 && a.previewMgr != nil
 		if resolutionCached {
 			a.previewMgr.SetResolution(probeCacheKey, m.Width, m.Height)
@@ -6638,12 +6899,8 @@ func (a *app) applyNativeProbeMetrics(reqID uint64, m *player.StreamMetrics) {
 	if a.player.loadReqID != reqID || !a.player.nativeActive {
 		return
 	}
-	// Keep FFprobe's own subtitle order before the merge below replaces
-	// metrics.SubtitleTracks with the engine's (possibly reordered) list:
-	// FFmpeg extracts by container subtitle ordinal, not engine menu ordinal.
 	if m != nil {
-		ex := a.playerExtra()
-		ex.probedSubtitleTracks = append([]player.TrackItem(nil), m.SubtitleTracks...)
+		a.playerExtra().probedSubtitleTracks = append([]player.TrackItem(nil), m.SubtitleTracks...)
 	}
 	a.player.metrics = mergeBackendMetrics(m, a.player.nativeSnap)
 	if a.player.metrics != nil {
@@ -6652,82 +6909,53 @@ func (a *app) applyNativeProbeMetrics(reqID uint64, m *player.StreamMetrics) {
 	a.correctEmbeddedSubtitleExtraction(reqID)
 }
 
-// correctEmbeddedSubtitleExtraction restarts an in-flight extraction when the
-// finished FFprobe list resolves the selected engine track to a different
-// container ordinal than the one FFmpeg is reading. Native telemetry often
-// beats the probe: the extractor then started with the menu ordinal, which the
-// engine's list only approximated. Once the real FFprobe order arrives, keeping
-// the running extraction would translate the wrong stream (for example French
-// reported as engine ordinal 2 but stored by FFmpeg as subtitle ordinal 1).
-// The same correction runs when the engine's own list arrives after FFprobe:
-// it is the missing half of the mapping, and without it the extractor keeps
-// reading the menu ordinal resolved against a list that did not exist yet.
+func (a *app) resolveEmbeddedSubtitleExtractTarget(reqID uint64) (target, ua string, hdrs map[string]string, proxyURL string) {
+	req := a.playerExtra().subExtractReq
+	if req.reqID == reqID && req.subGen == a.player.subGen && strings.TrimSpace(req.mediaTarget) != "" {
+		return req.mediaTarget, req.ua, req.hdrs, req.proxyURL
+	}
+	target, ua, hdrs, proxyURL, _ = a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
+	return target, ua, hdrs, proxyURL
+}
+
+func (a *app) resetEmbeddedSubtitleTranslationState() {
+	a.replacePlayerSubtitleCues(nil)
+	a.player.subTransGen++
+	a.player.lastCueAttempt = subtitle.Cue{}
+	a.player.lastCueTriedAt = time.Time{}
+	a.playerExtra().subTransError = ""
+}
+
+// correctEmbeddedSubtitleExtraction remaps an in-flight or failed provisional
+// extraction once both FFprobe and engine subtitle lists are available.
 func (a *app) correctEmbeddedSubtitleExtraction(reqID uint64) {
-	if a.player.loadReqID != reqID {
+	if a.player.loadReqID != reqID || a.activeNativeSurface() == nil {
 		return
 	}
 	ex := a.playerExtra()
 	if len(ex.probedSubtitleTracks) == 0 || a.player.subtitleMode != 1 || !a.cueTranslationEnabled() {
 		return
 	}
-	if a.activeNativeSurface() == nil {
-		return
-	}
 	wantIdx := a.embeddedSubtitleExtractIndex(a.player.subTrackIdx)
 	if !a.player.subFromEmbedded {
-		// No extraction is running. A provisional one may already have ended
-		// without cues on an ordinal the newly arrived track list resolves
-		// differently; that stale failure must not suppress the corrected run.
 		a.retryEmbeddedSubtitleExtractionOnCorrectedOrdinal(reqID, wantIdx)
 		return
 	}
 	if wantIdx < 0 {
-		// The newly arrived probe list pairs no stream with the selected
-		// native track (another language, or a conflicting title). The running
-		// extraction is reading a different track: cancel it and hand the
-		// engine its own captions back instead of leaving the wrong language
-		// playing over them.
 		a.cancelEmbeddedSubtitleExtractionForUnmatchedTrack(reqID)
 		return
 	}
 	if wantIdx == ex.subExtractIdx {
 		return
 	}
-	req := ex.subExtractReq
-	target, ua, hdrs, proxyURL := req.mediaTarget, req.ua, req.hdrs, req.proxyURL
-	if req.reqID != reqID || req.subGen != a.player.subGen || strings.TrimSpace(target) == "" {
-		// The running extraction was not started through the remembered
-		// request (or that request belongs to a superseded session): resolve
-		// the live route instead of abandoning the correction.
-		target, ua, hdrs, proxyURL, _ = a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
-	}
+	target, ua, hdrs, proxyURL := a.resolveEmbeddedSubtitleExtractTarget(reqID)
 	if strings.TrimSpace(target) == "" {
 		return
 	}
-	// The running extractor reads the wrong subtitle stream; drop whatever it
-	// published so the corrected run never mixes both tracks. Restarting
-	// bumps the extraction generation, which also discards its queued batches
-	// and failure restores. The discarded cues may still have a translation in
-	// flight: bumping the translation generation makes its callback a no-op,
-	// and clearing a warning the destroyed cues already published keeps a stale
-	// "字幕翻译失败：..." pill from outliving the remap — including when the
-	// corrected run ends without cues and hands the engine its captions back.
-	a.replacePlayerSubtitleCues(nil)
-	a.player.subTransGen++
-	a.player.lastCueAttempt = subtitle.Cue{}
-	a.player.lastCueTriedAt = time.Time{}
-	ex.subTransError = ""
+	a.resetEmbeddedSubtitleTranslationState()
 	a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, reqID, a.player.subGen)
 }
 
-// cancelEmbeddedSubtitleExtractionForUnmatchedTrack stops an extraction whose
-// container ordinal no probed stream pairs with the selected native track. A
-// late FFprobe list can reveal that a provisional extraction (started on the
-// menu ordinal before the probe arrived) is reading another language; leaving
-// it running would draw those cues over the native captions it replaced. The
-// generation bump invalidates the cancelled run's queued cue batches and
-// failure restores, the cues it already published are dropped, and the engine
-// gets its own track back.
 func (a *app) cancelEmbeddedSubtitleExtractionForUnmatchedTrack(reqID uint64) {
 	if a.player.loadReqID != reqID || !a.player.subFromEmbedded {
 		return
@@ -6740,61 +6968,28 @@ func (a *app) cancelEmbeddedSubtitleExtractionForUnmatchedTrack(reqID uint64) {
 	ex.subEmbedGen++
 	ex.subExtractIdx = -1
 	ex.subExtractReq = embeddedSubtitleExtractRequest{}
-	ex.subEmbedFailureHit = false
-	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
-	// The discarded provisional cues may still have a translation in flight.
-	// Bumping the translation generation makes that callback a no-op, and
-	// clearing any warning the destroyed cues already published keeps a stale
-	// "字幕翻译失败：..." pill from outliving the cancelled extraction and
-	// hanging over the native captions that take over.
-	a.player.subTransGen++
-	a.player.lastCueAttempt = subtitle.Cue{}
-	a.player.lastCueTriedAt = time.Time{}
-	ex.subTransError = ""
-	a.player.subFromEmbedded = false
-	a.replacePlayerSubtitleCues(nil)
-	a.player.subStatus = ""
-	// A selection issued before the engine can honour it would be dropped and
-	// then suppressed by the selection memo, so wait for the ready snapshot
-	// that retries this path instead.
+	ex.subEmbedFailureHit, ex.subEmbedFailureKey = false, embeddedSubtitleFailureKey{}
+	a.resetEmbeddedSubtitleTranslationState()
+	a.player.subFromEmbedded, a.player.subStatus = false, ""
 	if surf := a.activeNativeSurface(); surf != nil && a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
 		a.selectNativeSubtitleTrackOnce(surf, a.player.subTrackIdx, reqID, a.player.subGen)
 	}
 }
 
-// retryEmbeddedSubtitleExtractionOnCorrectedOrdinal starts the translation
-// extraction again when a provisional run failed on an ordinal that a late
-// track list (FFprobe or the engine's own) has since resolved differently. The
-// failure memo is scoped to the ordinal FFmpeg actually read: without this
-// check a zero-cue memo recorded against the menu ordinal suppresses the
-// corrected container ordinal, the overlay never starts, and translation never
-// returns. A memo whose ordinal still matches keeps the engine's captions in
-// charge, which is what stops the restore/emit feedback loop.
 func (a *app) retryEmbeddedSubtitleExtractionOnCorrectedOrdinal(reqID uint64, wantIdx int) {
 	ex := a.playerExtra()
 	if wantIdx < 0 || !ex.subEmbedFailureHit || len(a.player.subCues) > 0 {
 		return
 	}
 	key := ex.subEmbedFailureKey
-	if key.reqID != reqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
+	if key.reqID != reqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx || key.extractIdx == wantIdx {
 		return
 	}
-	if key.extractIdx == wantIdx {
-		return
-	}
-	req := ex.subExtractReq
-	target, ua, hdrs, proxyURL := req.mediaTarget, req.ua, req.hdrs, req.proxyURL
-	if req.reqID != reqID || req.subGen != a.player.subGen || strings.TrimSpace(target) == "" {
-		target, ua, hdrs, proxyURL, _ = a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
-	}
+	target, ua, hdrs, proxyURL := a.resolveEmbeddedSubtitleExtractTarget(reqID)
 	if strings.TrimSpace(target) == "" {
 		return
 	}
-	// The corrected run supersedes the failed one: drop its memo (and the
-	// native restore it scheduled) before the new extraction claims the
-	// overlay, or the next snapshot would select the engine track on top.
-	ex.subEmbedFailureHit = false
-	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	ex.subEmbedFailureHit, ex.subEmbedFailureKey = false, embeddedSubtitleFailureKey{}
 	a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, reqID, a.player.subGen)
 }
 
@@ -6845,37 +7040,11 @@ func (a *app) attachVideoPlayerWithAudioHeaders(
 	a.player.fusionAudioRelaySess = audioSess
 	a.player.videoAttachedAt = time.Now()
 	a.player.videoStartPos = vp.Position()
-	if !a.player.loadStartedAt.IsZero() {
-		ms := time.Since(a.player.loadStartedAt).Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
-		a.player.connectLatencyMs = ms
-	}
+	a.recordPlayerConnectLatency()
 	a.player.loading = false
 	a.player.loadErr = ""
 	a.confirmBrowserHandoffLoadStarted(reqID)
-
-	var startOffset time.Duration
-	liveDur := vp.Duration()
-	if liveDur > 0 {
-		a.player.knownDuration = liveDur
-	}
-	effDur := a.effectivePlayerDuration()
-	if seek := a.player.pendingSeek; seek != nil {
-		if seek.needsApply {
-			a.applyPlayerSeek(seek, effDur)
-			startOffset = seek.target
-		}
-	}
-	pos := a.currentPlayerPosition()
-	if effDur > 0 {
-		a.player.seekPos = min(1, max(0, pos.Seconds()/effDur.Seconds()))
-	}
-	if a.isCurrentDLNAReceivedMedia() {
-		a.clearDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen)
-		a.reportDLNAReceivedPosition(pos, effDur)
-	}
+	startOffset := a.applyAttachedPlaybackStart(vp.Duration())
 
 	rate := rateValues[a.player.rateIdx%len(rateValues)]
 	vp.SetVolume(a.player.volume)
@@ -7020,14 +7189,7 @@ func (a *app) attachVideoPlayerWithAudioHeaders(
 		}()
 	}
 
-	if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 {
-		if !a.player.playing {
-			a.stopLiveASRCapture(false)
-			return
-		}
-		asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx := a.currentSubtitleStreamTarget(probeTarget, true)
-		a.startLiveSubtitleSessionWithProxy(asrURL, asrUA, asrHdrs, asrProxy, asrTrackIdx, reqID, startOffset)
-	}
+	a.startAttachedLiveSubtitles(probeTarget, reqID, startOffset)
 }
 
 func (a *app) isConfirmedAudioOnlyStream() bool {
@@ -7248,66 +7410,67 @@ func (a *app) resetPlayerEngineFallback() {
 	ex.wheelChAccum.Reset()
 }
 
+func (a *app) retryWithEngineEscalation(hint string) {
+	a.player.statusHint = hint
+	a.resetLiveStallRecoveryBudget()
+	a.restartPlayerPlayback()
+}
+
+func (a *app) tryAuto2SystemFallback(hint string, markSpentIfRepeat bool) bool {
+	if a.systemFallbackWouldRepeatFFmpeg() {
+		if markSpentIfRepeat {
+			a.player.triedSystemFallback = true
+		}
+		return false
+	}
+	if a.player.triedCompatTranscode {
+		a.player.compatTranscodeExhausted = true
+	}
+	a.player.triedSystemFallback = true
+	a.player.triedEnhancedFallback = false
+	a.player.triedCompatTranscode = false
+	a.retryWithEngineEscalation(hint)
+	return true
+}
+
+func (a *app) tryCompatTranscodeEscalation(hint string) bool {
+	if !a.canFallbackToEnhancedPlayer() || a.player.triedCompatTranscode || a.player.compatTranscodeExhausted {
+		return false
+	}
+	a.player.triedEnhancedFallback = true
+	a.player.triedCompatTranscode = true
+	a.retryWithEngineEscalation(hint)
+	return true
+}
+
 func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
 	if a.player.loadReqID != reqID || a.player.failoverHandled {
 		return
 	}
 	a.player.failoverHandled = true
 
-	// A permanent source failure (dead link, auth refusal) is not a decode
-	// problem: another engine would repeat the same rejected request.
 	permanent := a.playerPermanentFailure()
 	reason = a.trPlayer(reason)
 	if !permanent {
-		// Stage 1: If not yet running FFmpeg HLS transmux, escalate to FFmpeg Enhanced Engine (fMP4-HEVC / codec-aware).
-		// A "自动 2" session that already fell back from Enhanced to System skips straight to compat
-		// transcode: re-entering plain Enhanced would repeat the engine that already failed.
+		isFFmpegHLS := a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls"
 		if a.canFallbackToEnhancedPlayer() && !a.player.triedEnhancedFallback &&
-			!(a.settings.defaultPlayer == "自动 2" && a.player.triedSystemFallback) &&
-			(a.player.relaySess == nil || a.player.relaySess.RelayMode != "ffmpeg-hls") {
+			!(a.settings.defaultPlayer == "自动 2" && a.player.triedSystemFallback) && !isFFmpegHLS {
 			a.player.triedEnhancedFallback = true
-			a.player.statusHint = reason + a.trPlayer("，正在切换增强引擎重试...")
-			a.resetLiveStallRecoveryBudget()
-			a.restartPlayerPlayback()
+			a.retryWithEngineEscalation(reason + a.trPlayer("，正在切换增强引擎重试..."))
 			return
 		}
-		// Stage 1b: "自动 2" starts on the Enhanced engine. A no-frame failure while
-		// that engine is running must try the distinct system engine once before
-		// escalating to the heavier H.264 compatibility transcode. When the system
-		// retry would plan the identical FFmpeg command, mark it tried and continue
-		// with the remaining fallbacks instead of restarting for nothing.
-		if a.settings.defaultPlayer == "自动 2" && !a.player.triedSystemFallback &&
-			a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls" {
-			if a.systemFallbackWouldRepeatFFmpeg() {
-				a.player.triedSystemFallback = true
-			} else {
-				if a.player.triedCompatTranscode {
-					a.player.compatTranscodeExhausted = true
-				}
-				a.player.triedSystemFallback = true
-				a.player.triedEnhancedFallback = false
-				a.player.triedCompatTranscode = false
-				a.player.statusHint = reason + a.trPlayer("，正在切换系统引擎重试...")
-				a.resetLiveStallRecoveryBudget()
-				a.restartPlayerPlayback()
+		if a.settings.defaultPlayer == "自动 2" && !a.player.triedSystemFallback && isFFmpegHLS {
+			if a.tryAuto2SystemFallback(reason+a.trPlayer("，正在切换系统引擎重试..."), true) {
 				return
 			}
 		}
-		// Stage 2: Force H.264 yuv420p software-compatible transcoding with full probe (SecondOpen=false).
-		if a.canFallbackToEnhancedPlayer() && !a.player.triedCompatTranscode && !a.player.compatTranscodeExhausted {
-			a.player.triedEnhancedFallback = true
-			a.player.triedCompatTranscode = true
-			a.player.statusHint = reason + a.trPlayer("，正在切换兼容转码模式 (H.264)...")
-			a.resetLiveStallRecoveryBudget()
-			a.restartPlayerPlayback()
+		if a.tryCompatTranscodeEscalation(reason + a.trPlayer("，正在切换兼容转码模式 (H.264)...")) {
 			return
 		}
 	}
 
-	// Stage 3: Exhausted escalation on current route; fall back to normal failure routing (alternate route / error).
 	a.player.failoverHandled = false
 	if permanent {
-		// No engine was retried, so the compat-transcode suffix would be a lie.
 		if a.player.loadErr == "" {
 			a.player.loadErr = reason
 		}
@@ -7318,11 +7481,6 @@ func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
 	a.handlePlaybackFailure(reqID)
 }
 
-// playerPermanentFailure reports whether the current failure is definitive for
-// the source itself (dead link, auth refusal, unknown host), so re-planning the
-// same URL through another engine can only delay the visible error. The native
-// snapshot's last HTTP status is included because a backend failure often
-// carries the status but not the message the matcher looks for.
 func (a *app) playerPermanentFailure() bool {
 	if player.PermanentPlaybackFailure(a.player.loadErr) {
 		return true
@@ -7340,94 +7498,43 @@ func (a *app) handlePlaybackFailure(reqID uint64) {
 	}
 	if a.playerSleepProtected() {
 		a.playerExtra().playbackRecoveryDeferred = true
-		a.player.loadErr = ""
-		a.player.statusHint = ""
+		a.player.loadErr, a.player.statusHint = "", ""
 		return
 	}
 	a.syncDesktopDisplayAwake()
 	a.player.failoverHandled = true
 
-	// A definitive source failure (404/403/401/410, unknown host) cannot be
-	// fixed by re-planning the same URL through another engine: skip the engine
-	// retry stages so a dead channel reaches the alternate route / next channel
-	// / terminal error instead of starting relay after relay.
-	permanent := a.playerPermanentFailure()
-	if !permanent {
+	if !a.playerPermanentFailure() {
 		lastRelayMode := a.playerExtra().lastRelayMode
-		// 00. An asynchronous failure from the in-process native engine has not
-		// run the relay pipeline yet. Escalate eligible modes (including "自动 2")
-		// to the Enhanced FFmpeg relay without marking "自动 2"'s system-engine
-		// retry slot spent or sending RTSP/non-HTTP inputs into the HTTP-only proxy.
-		if lastRelayMode == "native" && (a.player.nativeActive || a.player.nativeFallbackToRelay) && a.canFallbackToEnhancedPlayer() && !a.player.triedEnhancedFallback {
+		isFFmpegHLS := a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls"
+		if lastRelayMode == "native" && (a.player.nativeActive || a.player.nativeFallbackToRelay) &&
+			a.canFallbackToEnhancedPlayer() && !a.player.triedEnhancedFallback {
 			a.player.triedEnhancedFallback = true
-			a.player.statusHint = "原生引擎异常，自动切换至增强引擎重试..."
-			a.resetLiveStallRecoveryBudget()
-			a.restartPlayerPlayback()
+			a.retryWithEngineEscalation("原生引擎异常，自动切换至增强引擎重试...")
 			return
 		}
-		// 0. "自动 2" starts the Enhanced engine, so a failure on that path falls
-		// back to the system player once. When the system path would plan the same
-		// FFmpeg command (UDP/RTSP/RTMP inputs, filters, audio delay, local files),
-		// skip the unservable system retry without marking it spent and continue
-		// with remaining fallbacks.
 		if a.settings.defaultPlayer == "自动 2" && !a.player.triedSystemFallback &&
-			(a.player.relaySess == nil || a.player.relaySess.RelayMode == "ffmpeg-hls") &&
-			(lastRelayMode == "" || lastRelayMode == "ffmpeg-hls") {
-			if !a.systemFallbackWouldRepeatFFmpeg() {
-				if a.player.triedCompatTranscode {
-					a.player.compatTranscodeExhausted = true
-				}
-				a.player.triedSystemFallback = true
-				a.player.triedEnhancedFallback = false
-				a.player.triedCompatTranscode = false
-				a.player.statusHint = a.trPlayer("增强引擎异常，自动切换至系统引擎重试...")
-				a.resetLiveStallRecoveryBudget()
-				a.restartPlayerPlayback()
+			(a.player.relaySess == nil || isFFmpegHLS) && (lastRelayMode == "" || lastRelayMode == "ffmpeg-hls") {
+			if a.tryAuto2SystemFallback(a.trPlayer("增强引擎异常，自动切换至系统引擎重试..."), false) {
 				return
 			}
 		}
-		// 0b. "自动 1" starts the fast native system player, so a failure there
-		// falls back to the Enhanced engine once. If StartSession already probe-escalated
-		// to ffmpeg-hls, skip repeating plain Enhanced and advance to compat transcode.
-		if (a.settings.defaultPlayer == "自动 1" ||
-			(a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer)) &&
-			!a.player.triedEnhancedFallback &&
-			(a.player.relaySess == nil || a.player.relaySess.RelayMode != "ffmpeg-hls") &&
-			lastRelayMode != "ffmpeg-hls" {
+		if (a.settings.defaultPlayer == "自动 1" || (a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer)) &&
+			!a.player.triedEnhancedFallback && !isFFmpegHLS && lastRelayMode != "ffmpeg-hls" {
 			a.player.triedEnhancedFallback = true
-			a.player.statusHint = a.trPlayer("系统引擎异常，自动切换至增强引擎重试...")
-			a.resetLiveStallRecoveryBudget()
-			a.restartPlayerPlayback()
+			a.retryWithEngineEscalation(a.trPlayer("系统引擎异常，自动切换至增强引擎重试..."))
 			return
 		}
-		// 0c. If an FFmpeg HLS relay failed before full H.264 compatibility
-		// transcode — or "自动 2" fell back from Enhanced to System and that
-		// System retry also failed — escalate once to H.264 compatibility
-		// transcode (preserving permanent-error and exhaustion guards).
 		auto2AfterSystem := a.settings.defaultPlayer == "自动 2" && a.player.triedSystemFallback
-		if a.canFallbackToEnhancedPlayer() && !a.player.triedCompatTranscode && !a.player.compatTranscodeExhausted &&
-			(auto2AfterSystem ||
-				(a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls") ||
-				lastRelayMode == "ffmpeg-hls") {
-			a.player.triedEnhancedFallback = true
-			a.player.triedCompatTranscode = true
-			a.player.statusHint = a.trPlayer("增强引擎异常，正在切换兼容转码模式 (H.264)...")
-			a.resetLiveStallRecoveryBudget()
-			a.restartPlayerPlayback()
+		if (auto2AfterSystem || isFFmpegHLS || lastRelayMode == "ffmpeg-hls") &&
+			a.tryCompatTranscodeEscalation(a.trPlayer("增强引擎异常，正在切换兼容转码模式 (H.264)...")) {
 			return
 		}
 	}
 
-	if a.tryNextPlayerRoute() {
+	if a.tryNextPlayerRoute() || a.tryAutoPlayNextChannel() {
 		return
 	}
-
-	// 2. If enabled, advance to next channel (bounded to one full playlist pass).
-	if a.tryAutoPlayNextChannel() {
-		return
-	}
-
-	// 3. Every automatic fallback is exhausted: clean up terminal playback state.
 	errMsg := strings.TrimSpace(a.player.loadErr)
 	if errMsg == "" {
 		errMsg = a.trPlayer("所有线路均无法播放")
@@ -7617,16 +7724,8 @@ type embeddedSubtitleExtractRequest struct {
 	subGen      uint64
 }
 
-// embeddedSubtitleFailureKey identifies one extraction request that ended
-// without cues. The memo is scoped to the request (load, subtitle generation,
-// menu track) and to the FFmpeg subtitle ordinal that actually failed: a
-// provisional run can read the menu ordinal before either track list describes
-// the container order, and its zero-cue memo must not suppress the retry on the
-// corrected ordinal a late FFprobe or engine list resolves. The snapshot emitted
-// by the native restore — and the FFprobe metrics that follow it — cannot
-// re-enter the same failing extraction in a loop. User actions that may retry
-// (track switch, translation toggle, new load) bump subGen or loadReqID and
-// release the memo.
+// embeddedSubtitleFailureKey scopes a zero-cue extraction memo so snapshots
+// don't re-enter the same failing FFmpeg ordinal while corrected ordinals can retry.
 type embeddedSubtitleFailureKey struct {
 	reqID      uint64
 	subGen     uint64
@@ -7634,12 +7733,8 @@ type embeddedSubtitleFailureKey struct {
 	extractIdx int
 }
 
-// embeddedSubtitleSelectionKey identifies one SelectSubtitleTrack call issued
-// by the fallback paths. macOS emits a snapshot for every selection, so the
-// same key must never be issued twice or the fallback would loop. The surface,
-// engine, and backend track id are part of the key: a KSPlayer → AVPlayer
-// handover keeps the same load and menu index but changes the engine and the
-// track id it reports, and that replacement engine must be selected afresh.
+// embeddedSubtitleSelectionKey deduplicates native SelectSubtitleTrack calls
+// per surface, load, subtitle generation, engine, and track ID.
 type embeddedSubtitleSelectionKey struct {
 	surface nativePlayerSurface
 	reqID   uint64
@@ -7648,126 +7743,63 @@ type embeddedSubtitleSelectionKey struct {
 	engine  string
 }
 
-// embeddedSubtitleExtractionFailed reports whether the current load's
-// generation already ran an extraction for the selected menu track — on the
-// ordinal that track currently resolves to — and that run produced no cues. A
-// memo recorded on a provisional ordinal stops matching as soon as a late
-// FFprobe or engine list maps the selected track elsewhere, so the corrected
-// extraction is allowed to start.
 func (a *app) embeddedSubtitleExtractionFailed() bool {
 	ex := a.playerExtra()
 	if !ex.subEmbedFailureHit {
 		return false
 	}
 	key := ex.subEmbedFailureKey
-	if key.reqID != a.player.loadReqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
-		return false
-	}
-	return key.extractIdx == a.embeddedSubtitleExtractIndex(a.player.subTrackIdx)
+	return key.reqID == a.player.loadReqID && key.subGen == a.player.subGen &&
+		key.trackIdx == a.player.subTrackIdx && key.extractIdx == a.embeddedSubtitleExtractIndex(a.player.subTrackIdx)
 }
 
-// selectNativeSubtitleTrackOnce issues SelectSubtitleTrack(wantID) for the
-// current load unless the same selection was already issued for this native
-// surface, load, subtitle generation, engine, and backend track id. The
-// engine's own Selected flag cannot stand in for this call: mpv reports
-// sid=auto as Selected while sub-visibility is still off, and a KSPlayer →
-// AVPlayer handover rebuilds the backend on its default track. The memo also
-// breaks the macOS feedback loop, where every selection emits a snapshot.
 func (a *app) selectNativeSubtitleTrackOnce(surf nativePlayerSurface, trackIdx int, reqID, subGen uint64) bool {
 	if surf == nil {
 		return false
 	}
 	wantID := a.nativeSubtitleTrackID(trackIdx)
 	key := embeddedSubtitleSelectionKey{
-		surface: surf,
-		reqID:   reqID,
-		subGen:  subGen,
-		trackID: wantID,
-		engine:  strings.ToLower(strings.TrimSpace(a.player.nativeSnap.ActiveEngine)),
+		surface: surf, reqID: reqID, subGen: subGen, trackID: wantID,
+		engine: strings.ToLower(strings.TrimSpace(a.player.nativeSnap.ActiveEngine)),
 	}
 	ex := a.playerExtra()
 	if ex.subEmbedSelectIssued && ex.subEmbedSelectKey == key {
 		return false
 	}
-	// Record before applying: the engine may emit a snapshot synchronously
-	// from SelectSubtitleTrack, and that snapshot re-enters this path.
+	// Record before applying because SelectSubtitleTrack may emit a snapshot synchronously.
 	ex.subEmbedSelectIssued, ex.subEmbedSelectKey = true, key
 	applyNativeSubtitleDelay(surf, a.player.subOffsetMs)
 	applyLiveSubtitleTrack(surf, wantID)
 	return true
 }
 
-// clearNativeSubtitleSelectionMemo forgets the last native subtitle selection
-// issued by the fallback and restore paths. The memo exists to suppress the
-// snapshot the engine emits for that selection, but it stops describing the
-// engine once another path switches the captions off: a remapped retry can
-// turn the same track off again for the same load and subtitle generation (see
-// retryEmbeddedSubtitleExtractionOnCorrectedOrdinal), and if that retry also
-// ends without cues, the restore must be allowed to issue the very same
-// backend track id again instead of leaving the engine stuck on the off track.
 func (a *app) clearNativeSubtitleSelectionMemo() {
 	ex := a.playerExtra()
-	ex.subEmbedSelectIssued = false
-	ex.subEmbedSelectKey = embeddedSubtitleSelectionKey{}
+	ex.subEmbedSelectIssued, ex.subEmbedSelectKey = false, embeddedSubtitleSelectionKey{}
 }
 
 func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[string]string, proxyURL string, trackIdx int, reqID, subGen uint64) {
 	ffmpeg := findEmbeddedSubtitleFFmpeg("")
-	// The menu ordinal points into the engine's own track list; FFmpeg takes
-	// an ordinal into the container's subtitle streams, which the probe list
-	// may describe with a different count or order. Resolve it before any path
-	// below turns the engine's own captions off, so an unmatched selection can
-	// still keep them.
 	extractIdx := a.embeddedSubtitleExtractIndex(trackIdx)
-	// A native engine can paint the embedded track itself. Extracting it as
-	// well would draw every caption twice (engine + Go overlay), so the Go
-	// path only extracts when it must render: no native surface, or a
-	// translation that only the Go overlay can show.
 	if surf := a.activeNativeSurface(); surf != nil {
-		if !a.cueTranslationEnabled() {
+		selectNativeIfReady := func() {
 			if a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
-				// mpv reports sid=auto as Selected while sub-visibility is
-				// still off, so the engine flag cannot replace our call. The
-				// selection memo issues it once per load and handover instead
-				// of re-selecting the track on every snapshot.
 				a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
 			}
+		}
+		if !a.cueTranslationEnabled() {
+			selectNativeIfReady()
 			return
 		}
-		// The overlay can only replace the engine's captions when an extractor
-		// and a media address exist. Select the off track only after both are
-		// verified; otherwise the viewer would lose the working native track
-		// and get nothing in its place (Lane N3B).
 		if ffmpeg == "" || strings.TrimSpace(mediaTarget) == "" {
 			a.player.subStatus = a.embeddedSubtitleUnavailableStatus(ffmpeg)
-			if !a.activePlayerReady() || len(a.player.nativeSnap.SubtitleTracks) == 0 {
-				// Nothing was selected yet, so nothing can loop; a later
-				// snapshot retries once the engine can honour the selection.
-				return
-			}
-			// Keep the native track selected instead of leaving the viewer
-			// with no captions while the Go overlay cannot start. The
-			// selection memo records the one call and suppresses the snapshot
-			// it may emit, so the fallback does not loop.
-			a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
+			selectNativeIfReady()
 			return
 		}
 		if extractIdx < 0 {
-			// No probed stream pairs with the selected native track (for
-			// example the engine track is French while FFprobe lists only
-			// English). FFmpeg's positional fallback would translate the wrong
-			// language and leave the selected native captions off, so keep the
-			// engine's own track and never start the extractor. The selection
-			// memo keeps this one call from looping on the snapshots it emits.
-			if a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
-				a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
-			}
+			selectNativeIfReady()
 			return
 		}
-		// The engine's captions go off now, so the selection memo no longer
-		// describes what it renders. Clearing it lets a later restore for the
-		// same load and generation select the same track again after this
-		// extraction (or a remapped retry of it) ends without cues.
 		a.clearNativeSubtitleSelectionMemo()
 		applyLiveSubtitleTrack(surf, subtitleTrackOffID)
 	}
@@ -7778,48 +7810,40 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 	if a.player.subEmbedCancel != nil {
 		a.player.subEmbedCancel()
 	}
-	a.player.subEmbedCancel = cancel
-	a.player.subFromEmbedded = true
+	a.player.subEmbedCancel, a.player.subFromEmbedded = cancel, true
 	ex := a.playerExtra()
-	// A new extraction supersedes every callback of the previous one (a stop,
-	// a track switch, or the corrected-ordinal restart), even when subGen was
-	// not bumped. Its failure memo belongs to the previous run too: keeping it
-	// would let the pending native restore select the engine's track on top of
-	// the extraction that just replaced it.
 	ex.subEmbedGen++
-	ex.subEmbedFailureHit = false
-	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	ex.subEmbedFailureHit, ex.subEmbedFailureKey = false, embeddedSubtitleFailureKey{}
 	embedGen := ex.subEmbedGen
 	ex.subExtractIdx = extractIdx
 	ex.subExtractReq = embeddedSubtitleExtractRequest{
-		mediaTarget: mediaTarget,
-		ua:          ua,
-		hdrs:        hdrs,
-		proxyURL:    proxyURL,
-		trackIdx:    trackIdx,
-		reqID:       reqID,
-		subGen:      subGen,
+		mediaTarget: mediaTarget, ua: ua, hdrs: hdrs, proxyURL: proxyURL,
+		trackIdx: trackIdx, reqID: reqID, subGen: subGen,
 	}
 	dispatch := func(fn func()) {
 		a.dispatchUI(changePlayerCaptions, func() {
-			if a.playerExtra().subEmbedGen != embedGen {
+			if a.playerExtra().subEmbedGen == embedGen {
+				fn()
+			}
+		})
+	}
+	failExtract := func(statusMsg string, hadCues bool) {
+		dispatch(func() {
+			if a.player.loadReqID != reqID || a.player.subGen != subGen {
 				return
 			}
-			fn()
+			if statusMsg != "" && len(a.player.subCues) == 0 && !hadCues {
+				a.player.subStatus = statusMsg
+			}
+			a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues)
 		})
 	}
 	relaySrv := a.relaySrv
 	disableSysProxy := a.disableSystemProxyForChannel(a.findConfigByID(a.player.configID), a.activeRouteChannel())
 	targetIsLocalRelay := a.isLocalRelayTarget(mediaTarget)
 	batcher := newEmbeddedCueBatcher(func(batch []subtitle.Cue) {
-		dispatch(func() {
-			a.applyEmbeddedCueBatch(reqID, subGen, batch)
-		})
+		dispatch(func() { a.applyEmbeddedCueBatch(reqID, subGen, batch) })
 	})
-	// Count cues when the extractor emits them, before the batcher hands them
-	// to the UI thread. A cue batch can be waiting in the UI queue when EOF
-	// arrives; the EOF fallback must never restore the engine's own captions
-	// then, or both renderers would draw captions at once.
 	var extractedCues atomic.Int64
 	onCue := func(cue subtitle.Cue) {
 		extractedCues.Add(1)
@@ -7830,86 +7854,37 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 		defer extractDone()
 		defer cancel()
 		defer batcher.stop()
-		target := mediaTarget
-		effUA := ua
-		effHdrs := hdrs
-		effProxy := proxyURL
+		target, effUA, effHdrs, effProxy := mediaTarget, ua, hdrs, proxyURL
 		effDisableSysProxy := disableSysProxy || targetIsLocalRelay
-		lower := strings.ToLower(strings.TrimSpace(target))
-		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && source.HasCredentialHeaders(hdrs) {
+		if isHTTPOrHTTPSURL(target) && source.HasCredentialHeaders(hdrs) {
 			if relaySrv == nil {
-				dispatch(func() {
-					if a.player.loadReqID != reqID || a.player.subGen != subGen {
-						return
-					}
-					if len(a.player.subCues) == 0 {
-						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：本地同源代理不可用")
-					}
-					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, false)
-				})
+				failExtract(a.trPlayer("内嵌字幕提取失败：本地同源代理不可用"), false)
 				return
 			}
 			upSess, sErr := relaySrv.StartHTTPProxySession(ctx, player.StreamOptions{
-				URL:                target,
-				Headers:            hdrs,
-				UserAgent:          ua,
-				ProxyURL:           proxyURL,
-				DisableSystemProxy: disableSysProxy,
-				HLSPreselect:       false,
-				Timeout:            10 * time.Second,
+				URL: target, Headers: hdrs, UserAgent: ua, ProxyURL: proxyURL,
+				DisableSystemProxy: disableSysProxy, HLSPreselect: false, Timeout: 10 * time.Second,
 			})
 			if sErr != nil {
-				dispatch(func() {
-					if a.player.loadReqID != reqID || a.player.subGen != subGen {
-						return
-					}
-					if len(a.player.subCues) == 0 {
-						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：") + sErr.Error()
-					}
-					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, false)
-				})
+				failExtract(a.trPlayer("内嵌字幕提取失败：")+sErr.Error(), false)
 				return
 			}
 			defer upSess.Stop()
-			target = upSess.LocalURL
-			effUA = ""
-			effHdrs = nil
-			effProxy = ""
-			effDisableSysProxy = true
+			target, effUA, effHdrs, effProxy, effDisableSysProxy = upSess.LocalURL, "", nil, "", true
 		}
 		err := streamEmbeddedSubtitlesFn(ctx, ffmpeg, target, effUA, effHdrs, effProxy, effDisableSysProxy, extractIdx, onCue)
-		// EOF (or failure): publish whatever is still buffered before any
-		// error text, so a partial track is never dropped.
 		batcher.flush()
 		hadCues := extractedCues.Load() > 0
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				dispatch(func() {
-					if a.player.loadReqID != reqID || a.player.subGen != subGen {
-						return
-					}
-					if len(a.player.subCues) == 0 && !hadCues {
-						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：") + err.Error()
-					}
-					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues)
-				})
+				failExtract(a.trPlayer("内嵌字幕提取失败：")+err.Error(), hadCues)
 			}
-		} else {
-			// A clean EOF that produced no cues (for example a bitmap-only
-			// track) is as unusable for the overlay as an error is. hadCues
-			// keeps a batch that is still queued for the UI thread from
-			// racing this decision.
-			dispatch(func() {
-				a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues)
-			})
+			return
 		}
+		dispatch(func() { a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues) })
 	}()
 }
 
-// probedSubtitleTracks returns FFprobe's subtitle list for the current load.
-// The merged metrics list is only a fallback: once a native snapshot arrives,
-// mergeBackendMetrics replaces metrics.SubtitleTracks with the engine's own
-// (possibly reordered) list, which cannot describe FFmpeg's stream order.
 func (a *app) probedSubtitleTracks() []player.TrackItem {
 	if tracks := a.playerExtra().probedSubtitleTracks; len(tracks) > 0 {
 		return tracks
@@ -7920,26 +7895,14 @@ func (a *app) probedSubtitleTracks() []player.TrackItem {
 	return nil
 }
 
-// embeddedSubtitleExtractIndex maps the selected menu ordinal onto the
-// subtitle-stream ordinal FFmpeg extracts (-map 0:s:<ordinal>). The menu
-// ordinal indexes the engine's own track list; the probe list is the only
-// description of FFmpeg's own ordering and may be missing, shorter, or sorted
-// differently, so forwarding the menu ordinal blindly can extract the wrong
-// track or an ordinal the stream does not have (Lane N3B).
-//
-// It returns -1 when the selected native track has no probed counterpart and
-// the positional fallback would name a different track: extracting then would
-// play another language while the engine's captions stay off, so the caller
-// must keep the native track instead (Lane N3).
+// embeddedSubtitleExtractIndex maps menuIdx onto FFmpeg's -map 0:s:<ordinal>,
+// returning -1 if no probed stream matches and positional fallback would conflict.
 func (a *app) embeddedSubtitleExtractIndex(menuIdx int) int {
 	if menuIdx < 0 {
 		menuIdx = 0
 	}
-	probed := a.probedSubtitleTracks()
-	native := a.activeNativeSubtitleTracks()
+	probed, native := a.probedSubtitleTracks(), a.activeNativeSubtitleTracks()
 	if len(probed) == 0 {
-		// Nothing to verify the engine's order against; its list is the best
-		// available approximation of the container's subtitle order.
 		if len(native) > 0 && menuIdx >= len(native) {
 			return 0
 		}
@@ -7949,16 +7912,8 @@ func (a *app) embeddedSubtitleExtractIndex(menuIdx int) int {
 		if match := matchEmbeddedSubtitleProbeIndex(probed, native, menuIdx, a.player.nativeSnap.ActiveEngine); match >= 0 {
 			return match
 		}
-		// No id, title, or language pairs the selected track with a probed
-		// stream. A positional fallback is only safe while the probed track at
-		// that position does not name a different track; otherwise FFmpeg would
-		// extract another language and the viewer would lose the selected
-		// native captions.
 		candidate := menuIdx
 		if candidate >= len(probed) {
-			// The selected ordinal does not exist in the probe list (shorter
-			// list or an unmatchable order). Never hand FFmpeg an out-of-range
-			// ordinal; the first subtitle stream is the only candidate.
 			candidate = 0
 		}
 		if embeddedSubtitleProbeTrackConflicts(native[menuIdx], probed[candidate]) {
@@ -7969,15 +7924,9 @@ func (a *app) embeddedSubtitleExtractIndex(menuIdx int) int {
 	if menuIdx < len(probed) {
 		return menuIdx
 	}
-	// The selected ordinal does not exist in the probe list (shorter list or
-	// an unmatchable order). Never hand FFmpeg an out-of-range ordinal: the
-	// first subtitle stream is the only safe fallback.
 	return 0
 }
 
-// activeNativeSubtitleTracks returns the engine's track list only while its
-// surface is attached to the current load. A warm-but-detached surface keeps
-// the previous channel's list, which must not steer this load's extraction.
 func (a *app) activeNativeSubtitleTracks() []player.BackendTrack {
 	if a.activeNativeSurface() == nil {
 		return nil
@@ -7985,36 +7934,15 @@ func (a *app) activeNativeSubtitleTracks() []player.BackendTrack {
 	return a.player.nativeSnap.SubtitleTracks
 }
 
-// matchEmbeddedSubtitleProbeIndex finds the probed track that describes the
-// same subtitle stream as native[idx]. An id can only identify the stream when
-// both lists share one id space: the engine's ids must all exist among the
-// probed container stream indexes, and an mpv-family engine never qualifies
-// (libmpv numbers its subtitle tracks from 1, FFprobe reports container stream
-// indexes, so an equal number there is a coincidence). Within such a shared id
-// space the id is the strongest identity signal (KSPlayer ids are such stream
-// indexes), so it is checked first: the engine may decorate a title (it
-// appends "(hearing impaired)") and two streams may share a label, and only
-// the id pairs the second duplicate with its own probed entry. The probed
-// label must still agree with the id, and a probed title that conflicts with
-// the engine's (after stripping engine decorations) rejects the id outright.
-// When the ids do not decide, title and language metadata do: identical labels
-// are resolved by occurrence, so selecting the second of two "English" tracks
-// picks the second probed "English" track instead of the first.
+// matchEmbeddedSubtitleProbeIndex pairs native[idx] with its FFprobe TrackItem
+// using shared container IDs, title+language occurrence, unique language, or ID fallback.
 func matchEmbeddedSubtitleProbeIndex(probed []player.TrackItem, native []player.BackendTrack, idx int, engine string) int {
 	if idx < 0 || idx >= len(native) {
 		return -1
 	}
 	selected := native[idx]
-	name := strings.TrimSpace(selected.Name)
-	language := normalizeSubtitleTrackLanguage(selected.Language)
+	name, language := strings.TrimSpace(selected.Name), normalizeSubtitleTrackLanguage(selected.Language)
 	idTrusted := embeddedSubtitleIDsShareProbeStreamSpace(probed, native, engine)
-	// The stream id wins over label order: a hearing-impaired suffix (or any
-	// engine-side decoration) makes the title-only occurrence match pair the
-	// selected track with the first same-named probed stream. A synthetic id
-	// from an engine whose ids are not stream indexes cannot override the
-	// labels, hence the shared-id-space guard and the agreement guard. Stream
-	// index 0 is a real identity (both FFprobe and KSPlayer number streams from
-	// 0); only the id-space guard can reject it, not a "greater than zero" test.
 	if idTrusted && selected.ID >= 0 {
 		if idMatch := embeddedSubtitleUniqueProbeIDMatch(probed, selected.ID); idMatch >= 0 &&
 			embeddedSubtitleIDLabelAgrees(probed[idMatch], name, language) {
@@ -8024,61 +7952,32 @@ func matchEmbeddedSubtitleProbeIndex(probed []player.TrackItem, native []player.
 	if name != "" && language != "" {
 		if match := nthEmbeddedSubtitleProbeMatch(probed, native, idx,
 			func(track player.BackendTrack) bool {
-				return embeddedSubtitleTitleMatches(track.Name, name) &&
-					subtitleTrackLanguagesMatch(track.Language, selected.Language)
+				return embeddedSubtitleTitleMatches(track.Name, name) && subtitleTrackLanguagesMatch(track.Language, selected.Language)
 			},
 			func(track player.TrackItem) bool {
-				return embeddedSubtitleTitleMatches(track.Title, name) &&
-					subtitleTrackLanguagesMatch(track.Language, selected.Language)
+				return embeddedSubtitleTitleMatches(track.Title, name) && subtitleTrackLanguagesMatch(track.Language, selected.Language)
 			}); match >= 0 {
 			return match
 		}
 	}
 	if name != "" {
-		// A matching title only names the same stream while the language tags
-		// do not explicitly disagree: engines label two languages "Full" or
-		// "Commentary" just as often as the container does, and pairing them by
-		// title alone would extract another language over the selected
-		// captions. Conflicting-language tracks are skipped on both sides so
-		// the occurrence count still pairs like with like.
 		if match := nthEmbeddedSubtitleProbeMatch(probed, native, idx,
 			func(track player.BackendTrack) bool {
-				return embeddedSubtitleTitleMatches(track.Name, name) &&
-					!embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
+				return embeddedSubtitleTitleMatches(track.Name, name) && !embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
 			},
 			func(track player.TrackItem) bool {
-				return embeddedSubtitleTitleMatches(track.Title, name) &&
-					!embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
+				return embeddedSubtitleTitleMatches(track.Title, name) && !embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
 			}); match >= 0 {
 			return match
-		}
-	}
-	// An exact backend id match is the strongest identity signal when the ids
-	// really are stream indexes, so it comes before the coarse language guess.
-	if idTrusted {
-		if idMatch := embeddedSubtitleUniqueProbeIDMatch(probed, selected.ID); idMatch >= 0 &&
-			embeddedSubtitleIDLabelAgrees(probed[idMatch], name, language) {
-			return idMatch
 		}
 	}
 	if language != "" {
 		match := -1
 		for i, track := range probed {
-			if !subtitleTrackLanguagesMatch(track.Language, selected.Language) {
-				continue
-			}
-			if embeddedSubtitleTitlesConflict(track.Title, name) {
-				// A shared language alone does not name the stream: an engine
-				// "Forced" track and a container "Full" track can both carry
-				// "eng", and a unique language match must not extract the full
-				// track over the forced one (or the reverse). Only a candidate
-				// whose title does not contradict the selection may claim the
-				// ordinal.
+			if !subtitleTrackLanguagesMatch(track.Language, selected.Language) || embeddedSubtitleTitlesConflict(track.Title, name) {
 				continue
 			}
 			if match >= 0 {
-				// Ambiguous (two tracks claim the language); a positional
-				// fallback is safer than guessing.
 				match = -1
 				break
 			}
@@ -8090,10 +7989,6 @@ func matchEmbeddedSubtitleProbeIndex(probed []player.TrackItem, native []player.
 	}
 	if idTrusted {
 		for i, track := range probed {
-			// Even a shared id cannot override explicit label evidence: a
-			// conflicting title or language means the two lists describe
-			// different streams, so falling back to the positional candidate is
-			// safer than extracting this one.
 			if track.Index == selected.ID && !embeddedSubtitleProbeTrackConflicts(selected, track) {
 				return i
 			}
@@ -8102,48 +7997,21 @@ func matchEmbeddedSubtitleProbeIndex(probed []player.TrackItem, native []player.
 	return -1
 }
 
-// embeddedSubtitleProbeTrackConflicts reports whether a probed track names a
-// different stream than the selected engine track, which makes a positional
-// extraction ordinal unsafe. Explicit language tags outrank titles: engines and
-// containers both label tracks "Full" or "Commentary" in several languages, so
-// a shared title over disagreeing non-empty languages still names a different
-// stream. Only when the languages do not conflict does a title decide: an exact
-// title match is the same stream, and a non-empty title that disagrees (after
-// stripping engine decorations) is a conflict. A missing side is never evidence
-// either way, so a metadata-less probed list still falls back to the positional
-// ordinal.
 func embeddedSubtitleProbeTrackConflicts(native player.BackendTrack, probed player.TrackItem) bool {
 	if embeddedSubtitleLanguagesConflict(probed.Language, native.Language) {
 		return true
 	}
 	name := strings.TrimSpace(native.Name)
-	if embeddedSubtitleTitleMatches(probed.Title, name) {
-		return false
-	}
-	return embeddedSubtitleTitlesConflict(probed.Title, name)
+	return !embeddedSubtitleTitleMatches(probed.Title, name) && embeddedSubtitleTitlesConflict(probed.Title, name)
 }
 
-// embeddedSubtitleLanguagesConflict reports whether two language tags are both
-// present and name different languages. A missing or placeholder tag ("und")
-// on either side is never evidence of a conflict.
 func embeddedSubtitleLanguagesConflict(probedLang, selectedLang string) bool {
-	probedLang = normalizeSubtitleTrackLanguage(probedLang)
-	selectedLang = normalizeSubtitleTrackLanguage(selectedLang)
+	probedLang, selectedLang = normalizeSubtitleTrackLanguage(probedLang), normalizeSubtitleTrackLanguage(selectedLang)
 	return probedLang != "" && selectedLang != "" && !subtitleTrackLanguagesMatch(probedLang, selectedLang)
 }
 
-// embeddedSubtitleIDsShareProbeStreamSpace reports whether the engine's backend
-// track ids live in the same id space as FFprobe's container stream indexes, so
-// an equal number identifies a stream. Three conditions must hold. The engine
-// must not be libmpv (or its token): libmpv numbers subtitle tracks from 1
-// while FFprobe reports container stream indexes, so equal numbers are a
-// coincidence. The native list must look like container stream indexes: no
-// negative id, and no id shared by two tracks, because two streams cannot share
-// one container index — repeated ids (the unset default 0 on every track) mean
-// the engine never populated them. And every id must appear among the probed
-// indexes: a default 0 with no probed stream at index 0 must not claim the
-// first probed track, while a real stream index 0 (with probed Index == 0)
-// identifies its stream like any other positive id.
+// embeddedSubtitleIDsShareProbeStreamSpace checks that engine IDs are unique
+// container stream indexes matching FFprobe (excluding libmpv's 1-based IDs).
 func embeddedSubtitleIDsShareProbeStreamSpace(probed []player.TrackItem, native []player.BackendTrack, engine string) bool {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
 	case player.EngineMPV, "libmpv":
@@ -8154,46 +8022,25 @@ func embeddedSubtitleIDsShareProbeStreamSpace(probed []player.TrackItem, native 
 	}
 	seen := make(map[int]bool, len(native))
 	for _, track := range native {
-		if track.ID < 0 {
-			return false
-		}
-		if seen[track.ID] {
+		if track.ID < 0 || seen[track.ID] {
 			return false
 		}
 		seen[track.ID] = true
-		found := false
-		for _, candidate := range probed {
-			if candidate.Index == track.ID {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.ContainsFunc(probed, func(c player.TrackItem) bool { return c.Index == track.ID }) {
 			return false
 		}
 	}
 	return true
 }
 
-// embeddedSubtitleTitleMatches reports whether an engine/probe title names the
-// same track. An empty title on either side never matches.
 func embeddedSubtitleTitleMatches(candidate, name string) bool {
 	candidate = strings.TrimSpace(candidate)
 	return candidate != "" && strings.EqualFold(candidate, name)
 }
 
-// nthEmbeddedSubtitleProbeMatch returns the probed ordinal of the same
-// occurrence of the selected engine track: when the selected track is the k-th
-// engine track that satisfies the predicate, the k-th probed track that
-// satisfies it describes the same stream. This is what keeps two identically
-// labelled tracks apart. A missing k-th probed match returns -1 so the caller
-// can fall through to the id and positional checks.
 func nthEmbeddedSubtitleProbeMatch(
-	probed []player.TrackItem,
-	native []player.BackendTrack,
-	idx int,
-	nativeMatch func(player.BackendTrack) bool,
-	probedMatch func(player.TrackItem) bool,
+	probed []player.TrackItem, native []player.BackendTrack, idx int,
+	nativeMatch func(player.BackendTrack) bool, probedMatch func(player.TrackItem) bool,
 ) int {
 	occurrence := 0
 	for i := 0; i < idx && i < len(native); i++ {
@@ -8213,8 +8060,6 @@ func nthEmbeddedSubtitleProbeMatch(
 	return -1
 }
 
-// embeddedSubtitleUniqueProbeIDMatch returns the probed position whose stream
-// index equals id, or -1 when no probed track (or more than one) does.
 func embeddedSubtitleUniqueProbeIDMatch(probed []player.TrackItem, id int) int {
 	match := -1
 	for i, track := range probed {
@@ -8229,18 +8074,6 @@ func embeddedSubtitleUniqueProbeIDMatch(probed []player.TrackItem, id int) int {
 	return match
 }
 
-// embeddedSubtitleIDLabelAgrees reports whether a probed track's label is
-// compatible with the engine track's: a shared title or language. An engine
-// track with no label at all leaves the id as the only evidence. Explicit
-// language tags that disagree veto the id even when the titles match, because
-// libmpv numbers its subtitle tracks from 1 while FFprobe reports container
-// stream indices, so an equal number across the two lists is a coincidence.
-// A shared base title also agrees: KSPlayer decorates its own copy with
-// "(hearing impaired)" while the container keeps the plain title, and when
-// neither list carries a language tag that base pairing is the only label
-// evidence that pairs the decorated engine track with its undecorated stream.
-// Two non-empty titles that disagree even after stripping engine decorations
-// still veto the id.
 func embeddedSubtitleIDLabelAgrees(track player.TrackItem, name, language string) bool {
 	if name == "" && language == "" {
 		return true
@@ -8248,10 +8081,7 @@ func embeddedSubtitleIDLabelAgrees(track player.TrackItem, name, language string
 	if embeddedSubtitleLanguagesConflict(track.Language, language) {
 		return false
 	}
-	if embeddedSubtitleTitleMatches(track.Title, name) {
-		return true
-	}
-	if embeddedSubtitleBaseTitlesMatch(track.Title, name) {
+	if embeddedSubtitleTitleMatches(track.Title, name) || embeddedSubtitleBaseTitlesMatch(track.Title, name) {
 		return true
 	}
 	if embeddedSubtitleTitlesConflict(track.Title, name) {
@@ -8260,36 +8090,15 @@ func embeddedSubtitleIDLabelAgrees(track player.TrackItem, name, language string
 	return language != "" && subtitleTrackLanguagesMatch(track.Language, language)
 }
 
-// embeddedSubtitleDecorations are the trailing parenthesized segments an engine
-// appends to its own copy of a container title. KSPlayer appends
-// "(hearing impaired)" with no separating space (FFmpegAssetTrack.swift); SDH,
-// CC and "closed captions" are the usual spellings of the same accessibility
-// disposition. Only these known decorations are stripped.
 var embeddedSubtitleDecorations = map[string]bool{
-	"hearing impaired": true,
-	"sdh":              true,
-	"cc":               true,
-	"closed captions":  true,
+	"hearing impaired": true, "sdh": true, "cc": true, "closed captions": true,
 }
 
-// embeddedSubtitleBaseTitle strips a known engine-side decoration such as
-// "(hearing impaired)" or "(SDH)" from a track title. KSPlayer decorates its
-// own copy while FFprobe keeps the container title, so the decorated and plain
-// spellings still name the same stream. KSPlayer appends "(hearing impaired)"
-// with no separating space, so a trailing parenthesized segment is stripped
-// whether or not a space precedes it, repeatedly for stacked decorations.
-// A parenthesized segment that is not a known engine decoration belongs to the
-// container title itself: "English (Commentary)", "English (Full)" and
-// "English (Forced)" name distinct tracks and must keep distinguishing them.
 func embeddedSubtitleBaseTitle(title string) string {
 	title = strings.TrimSpace(title)
 	for strings.HasSuffix(title, ")") {
 		open := strings.LastIndex(title, "(")
-		if open <= 0 {
-			break
-		}
-		inner := strings.ToLower(strings.TrimSpace(title[open+1 : len(title)-1]))
-		if !embeddedSubtitleDecorations[inner] {
+		if open <= 0 || !embeddedSubtitleDecorations[strings.ToLower(strings.TrimSpace(title[open+1:len(title)-1]))] {
 			break
 		}
 		title = strings.TrimSpace(title[:open])
@@ -8297,18 +8106,11 @@ func embeddedSubtitleBaseTitle(title string) string {
 	return title
 }
 
-// embeddedSubtitleBaseTitlesMatch reports whether two titles share a
-// non-empty base title after stripping engine decorations. It pairs a
-// decorated engine title with its plain container spelling even when the
-// language tags are missing on both sides.
 func embeddedSubtitleBaseTitlesMatch(a, b string) bool {
 	a, b = embeddedSubtitleBaseTitle(a), embeddedSubtitleBaseTitle(b)
 	return a != "" && b != "" && strings.EqualFold(a, b)
 }
 
-// embeddedSubtitleTitlesConflict reports whether two titles name different
-// streams. A missing title on either side is never a conflict: the id then has
-// no competing evidence.
 func embeddedSubtitleTitlesConflict(a, b string) bool {
 	a, b = embeddedSubtitleBaseTitle(a), embeddedSubtitleBaseTitle(b)
 	return a != "" && b != "" && !strings.EqualFold(a, b)
@@ -8323,26 +8125,14 @@ func normalizeSubtitleTrackLanguage(raw string) string {
 	return lang
 }
 
-// subtitleTrackLanguagesMatch reports whether two language tags name the same
-// language. Engines report ISO 639-1 ("en"), probes ISO 639-2 ("eng"), and
-// either side may append a region ("en-US"); short tags therefore match long
-// tags that extend them.
 func subtitleTrackLanguagesMatch(a, b string) bool {
 	a, b = normalizeSubtitleTrackLanguage(a), normalizeSubtitleTrackLanguage(b)
 	if a == "" || b == "" {
 		return false
 	}
-	if a == b {
-		return true
-	}
-	if len(a) < 2 || len(b) < 2 {
-		return false
-	}
-	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	return a == b || (len(a) >= 2 && len(b) >= 2 && (strings.HasPrefix(a, b) || strings.HasPrefix(b, a)))
 }
 
-// embeddedSubtitleUnavailableStatus explains why the translation overlay could
-// not take over from the engine's own captions.
 func (a *app) embeddedSubtitleUnavailableStatus(ffmpeg string) string {
 	if ffmpeg == "" {
 		return a.trPlayer("内嵌字幕提取失败：") + "FFmpeg"
@@ -8350,64 +8140,28 @@ func (a *app) embeddedSubtitleUnavailableStatus(ffmpeg string) string {
 	return a.trPlayer("内嵌字幕提取失败：") + a.trPlayer("媒体地址不可用")
 }
 
-// restoreNativeSubtitleAfterExtractionFailure gives the engine its embedded
-// caption track back when a translation extraction produced no usable cues.
-// The extraction path selects the engine's off track up front so the Go
-// overlay never draws on top of the engine's own captions; without this
-// fallback a failed or empty extraction (bitmap-only track, blocked stream,
-// extractor crash) would leave the viewer with no captions at all.
-//
-// hadCues is counted at extraction time. A cue batch can still be queued for
-// the UI thread when EOF arrives, so consulting a.player.subCues alone would
-// restore the engine's captions just before the overlay activates — leaving
-// both renderers drawing. Any extracted cue keeps the overlay in charge.
-// The restore is scoped to the load/subtitle generation that started the
-// extraction and to the embedded-with-translation mode it belongs to, so a
-// newer load, a sidecar import, or a mode change is never undone.
-//
-// The extractor's claim is released here even when the engine's track list has
-// not arrived yet: the claim represents a running extraction, and leaving it
-// set once the extraction ended without cues blocked the later snapshot from
-// ever handing captions back. The failure memo keeps that snapshot from
-// restarting the same failing extraction, and restorePendingNativeSubtitle
-// performs the actual selection once the backend ids are known.
+// restoreNativeSubtitleAfterExtractionFailure hands captions back to the native
+// engine when translation extraction ended with zero cues.
 func (a *app) restoreNativeSubtitleAfterExtractionFailure(reqID, subGen uint64, extractIdx int, hadCues bool) {
-	if hadCues {
-		return
-	}
-	if a.player.loadReqID != reqID || a.player.subGen != subGen {
-		return
-	}
-	if len(a.player.subCues) > 0 {
-		return
-	}
-	if a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
+	if hadCues || a.player.loadReqID != reqID || a.player.subGen != subGen ||
+		len(a.player.subCues) > 0 || a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
 		return
 	}
 	ex := a.playerExtra()
-	a.player.subFromEmbedded = false
-	ex.subExtractIdx = -1
+	a.player.subFromEmbedded, ex.subExtractIdx = false, -1
 	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{reqID: reqID, subGen: subGen, trackIdx: a.player.subTrackIdx, extractIdx: extractIdx}
 	ex.subEmbedFailureHit = true
 	a.restorePendingNativeSubtitleAfterExtractionFailure()
 }
 
-// restorePendingNativeSubtitleAfterExtractionFailure issues the memoized native
-// restore once the engine reports its track list. The extraction can finish
-// with zero cues before the backend's first SubtitleTracks snapshot; the
-// restore must then wait for the ids instead of leaving captions off. The
-// selection memo makes it a one-time call per load and handover even when the
-// engine emits a snapshot from the selection itself.
 func (a *app) restorePendingNativeSubtitleAfterExtractionFailure() {
 	ex := a.playerExtra()
 	if !ex.subEmbedFailureHit {
 		return
 	}
 	key := ex.subEmbedFailureKey
-	if key.reqID != a.player.loadReqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
-		return
-	}
-	if a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
+	if key.reqID != a.player.loadReqID || key.subGen != a.player.subGen ||
+		key.trackIdx != a.player.subTrackIdx || a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
 		return
 	}
 	surf := a.activeNativeSurface()
@@ -8768,9 +8522,6 @@ func (a *app) mergeEPGMembers(cfg *model.Config, ch model.Channel) ([]*model.Con
 	var owner *model.Config
 	// Merges saved before route provenance was recorded still have the member playlists.
 	routeURL, tvgID, fusion := ch.URL(), ch.TvgID(), ch.FusionIdentity()
-	matchesRoute := func(candidate model.Channel) bool {
-		return routeURL != "" && candidate.URL() == routeURL && candidate.TvgID() == tvgID && candidate.FusionIdentity() == fusion
-	}
 	for _, id := range cfg.MergeSourceIDs {
 		member := a.findConfigByID(id)
 		if member == nil || member.Archive || byID[id] != nil {
@@ -8781,16 +8532,12 @@ func (a *app) mergeEPGMembers(cfg *model.Config, ch model.Channel) ([]*model.Con
 			a.ensureConfigChannelsLoaded(id)
 		}
 		effective := a.withEffectiveEPGHeaders(member)
-		if ownerID == "" {
-			for _, candidate := range member.Channels {
-				rawSubs := candidate[model.KeySubChannels]
-				if matchesRoute(candidate) || (routeURL != "" && rawSubs != "" &&
-					(strings.IndexByte(rawSubs, '\\') >= 0 || strings.Contains(rawSubs, routeURL)) &&
-					slices.ContainsFunc(candidate.SubChannels(), matchesRoute)) {
-					ownerID = id
-					ch[model.KeyMergeSourceID] = id
-					break
-				}
+		if ownerID == "" && routeURL != "" && len(member.Channels) > 0 {
+			idx := a.configChannelIndex(member)
+			idx.ensureMergeRoutes(member.Channels)
+			if idx.hasMergeRoute(routeURL, tvgID, fusion) {
+				ownerID = id
+				ch[model.KeyMergeSourceID] = id
 			}
 		}
 		if id == ownerID {
@@ -9809,7 +9556,18 @@ func (a *app) applyPlayerAudioOffset(restartIfNeeded bool) {
 	}
 }
 
-// saveFusionCalibrationOverlay commits the draft and persists the channel row.
+// finishFusionCalibrationOverlay closes the overlay and applies nextOffset if changed.
+func (a *app) finishFusionCalibrationOverlay(nextOffset int) {
+	ex := a.playerExtra()
+	ex.fusionCalOpen = false
+	ex.fusionCalHoldAt, ex.fusionCalHoldLast, ex.fusionCalHoldDir = time.Time{}, time.Time{}, 0
+	prevOffset := a.player.audioOffsetM
+	a.player.audioOffsetM = nextOffset
+	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
+	a.syncFusionCalSignals()
+	a.publishUI(changePlayerChrome)
+}
+
 func (a *app) saveFusionCalibrationOverlay() {
 	ex := a.playerExtra()
 	if !ex.fusionCalOpen {
@@ -9822,33 +9580,19 @@ func (a *app) saveFusionCalibrationOverlay() {
 		return
 	}
 	ex.fusionCalOpen = false
-	ex.fusionCalHoldAt = time.Time{}
-	ex.fusionCalHoldLast = time.Time{}
-	ex.fusionCalHoldDir = 0
+	ex.fusionCalHoldAt, ex.fusionCalHoldLast, ex.fusionCalHoldDir = time.Time{}, time.Time{}, 0
 	a.syncFusionCalSignals()
-	// Restart only when the saved offset actually moved: a card opened and
-	// saved unchanged must not reload playback.
 	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
 	a.publishUI(changePlayerChrome)
 }
 
-// cancelFusionCalibrationOverlay discards the draft and restores the persisted
-// offset for the active route.
 func (a *app) cancelFusionCalibrationOverlay() {
 	ex := a.playerExtra()
 	if !ex.fusionCalOpen {
 		return
 	}
 	ex.fusionCalSaveErr = ""
-	ex.fusionCalOpen = false
-	ex.fusionCalHoldAt = time.Time{}
-	ex.fusionCalHoldLast = time.Time{}
-	ex.fusionCalHoldDir = 0
-	prevOffset := a.player.audioOffsetM
-	a.player.audioOffsetM = ex.fusionCalOrigMs
-	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
-	a.syncFusionCalSignals()
-	a.publishUI(changePlayerChrome)
+	a.finishFusionCalibrationOverlay(ex.fusionCalOrigMs)
 }
 
 func (a *app) startDLNADiscoveryAsync() {
@@ -9880,9 +9624,7 @@ func (a *app) startDLNADiscoveryAsync() {
 	}()
 }
 
-// dlnaCastRelayTarget is one channel's resolved cast preparation: the effective
-// media URL plus the request headers, proxy and A/V settings the enhanced LAN
-// relay must run with. The live cast and the SetNext preload both build it.
+// dlnaCastRelayTarget holds one channel's resolved cast URL, headers, proxy, and A/V options.
 type dlnaCastRelayTarget struct {
 	URL                 string
 	Headers             map[string]string
@@ -9899,12 +9641,6 @@ type dlnaCastRelayTarget struct {
 	Client              *http.Client
 }
 
-// dlnaCastUserAgentOverride applies the cast user-agent preference to the
-// enhanced relay. channelUA is the User-Agent the channel/config itself
-// requires and is never overwritten: the returned UA is only what the relay
-// must send, and hasCustomCastUA reports that a factory-default override is not
-// in effect. Callers snapshot all three on the UI thread before starting the
-// cast worker so editing Settings can never race with a cast.
 func (a *app) dlnaCastUserAgentOverride(channelUA string) (relayUA string, hasCustomCastUA bool) {
 	castUA := strings.TrimSpace(a.settings.castUserAgent)
 	hasCustomCastUA = castUA != "" && castUA != defaultCastUserAgent
@@ -9918,24 +9654,10 @@ func (a *app) dlnaCastUserAgentOverride(channelUA string) (relayUA string, hasCu
 	return relayUA, false
 }
 
-// dlnaCastNeedsRelay reports whether the renderer cannot fetch rawURL directly:
-// a proxy, credential/custom headers, a channel-required User-Agent, local
-// media, or a fused audio track all require the enhanced LAN relay.
-// channelUA is the UA the channel/config itself demands; a cast User-Agent
-// preference is deliberately NOT consulted here (and never read from live
-// settings), so a custom cast UA alone cannot turn a plain HTTP direct cast
-// into "needs relay" (APTV Ch. 9), while a genuine channel UA always does.
 func (a *app) dlnaCastNeedsRelay(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string, client *http.Client) bool {
 	return a.dlnaCastNeedsRelayCheck(rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, allowLocal, fusionAudioURL, client, true)
 }
 
-// dlnaCastNeedsRelayCheck is dlnaCastNeedsRelay with the system proxy/PAC
-// evaluation switchable. Resolving a PAC script is a synchronous, potentially
-// slow lookup: UI-thread preload resolution asks for the requirement without
-// it and the cast worker re-checks with it. Environment-configured proxies
-// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) are still detected synchronously, since
-// those are plain variable reads and a proxied channel must be refused before
-// the cast enters "preparing".
 func (a *app) dlnaCastNeedsRelayCheck(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string, client *http.Client, checkSystemProxy bool) bool {
 	if clientHasBrowserHandoffCookies(client) {
 		return true
@@ -9948,8 +9670,6 @@ func (a *app) dlnaCastNeedsRelayCheck(rawURL string, hdrs map[string]string, ref
 			effSysProxy = staticSystemProxyForURL(rawURL)
 		}
 	}
-	// Non-HTTP(S) transports (RTSP, RTMP, UDP, FTP, etc.) cannot be fetched
-	// directly by DLNA TV renderers and always require the LAN relay.
 	lowURL := strings.ToLower(strings.TrimSpace(rawURL))
 	nonHTTP := lowURL != "" && !strings.HasPrefix(lowURL, "http://") && !strings.HasPrefix(lowURL, "https://")
 	hasCustomHeaders := len(hdrs) > 0 || strings.TrimSpace(ref) != "" ||
@@ -9957,11 +9677,6 @@ func (a *app) dlnaCastNeedsRelayCheck(rawURL string, hdrs map[string]string, ref
 	return fusionAudioURL != "" || nonHTTP || proxyURL != "" || effSysProxy != "" || hasCustomHeaders || allowLocal
 }
 
-// staticSystemProxyForURL resolves only environment-configured system proxies
-// for rawURL, honoring NO_PROXY, without ever running the native OS/PAC
-// resolver: the dynamic resolver takes its environment branch whenever any
-// standard proxy variable is set. The cast worker still re-runs the full
-// policy off the UI thread, PAC included.
 func staticSystemProxyForURL(rawURL string) string {
 	if !source.HasSystemProxyEnv() {
 		return ""
@@ -9973,23 +9688,10 @@ func staticSystemProxyForURL(rawURL string) string {
 	return proxy
 }
 
-// dlnaCastRelayRequired decides whether the enhanced relay is mandatory. Any
-// channel requirement keeps it mandatory, and an enhanced cast with its own
-// custom User-Agent must not silently fall back to a direct renderer fetch
-// that would drop that UA.
 func dlnaCastRelayRequired(channelRequiresRelay, enhanced, hasCustomCastUA bool) bool {
 	return channelRequiresRelay || (enhanced && hasCustomCastUA)
 }
 
-// dlnaCastAudioTarget resolves the audio ordinal an enhanced cast must ask
-// FFmpeg for, plus whether it is an explicit in-session FFmpeg selection.
-// A track picked on a native surface indexes that engine's track list, not the
-// relay's input: relayAudioTargetOrdinal downgrades it to a restored target
-// (explicit=false). Forwarding the raw native ordinal as ExplicitAudioTrack
-// would map `-map 0:a:<idx>?` onto a missing track and silently mute the cast,
-// so such a pick falls back to the cast's default audio. A fusion cast always
-// carries its video leg's ordinal without an explicit override because the
-// companion leg owns the audio.
 func (a *app) dlnaCastAudioTarget(fusionAudio bool) (idx int, explicit bool) {
 	if fusionAudio {
 		return a.player.audioTrackIdx, false
@@ -10003,38 +9705,20 @@ func (a *app) dlnaCastAudioTarget(fusionAudio bool) (idx int, explicit bool) {
 	return 0, false
 }
 
-// dlnaRelayStreamOptions converts a resolved cast target into the relay's
-// StreamOptions with the app's cast-specific streaming settings.
 func (a *app) dlnaRelayStreamOptions(t dlnaCastRelayTarget) player.StreamOptions {
 	t.ProxyURL, t.DisableSystemProxy = browserHandoffRelayProxyOptions(t.Client, t.ProxyURL, t.DisableSystemProxy)
 	return player.StreamOptions{
-		URL:                 t.URL,
-		Headers:             t.Headers,
-		UserAgent:           t.UserAgent,
-		Referer:             t.Referer,
-		ProxyURL:            t.ProxyURL,
-		DisableSystemProxy:  t.DisableSystemProxy,
-		AllowLocalFile:      t.AllowLocalFile,
-		RTSPRedirect:        a.settings.rtspRedirect,
-		RTSPOverTCP:         a.settings.rtspOverTCP,
-		FusionAudioURL:      t.FusionAudioURL,
-		FusionAudioOffsetMs: t.FusionAudioOffsetMs,
-		AudioTrackIndex:     t.AudioTrackIndex,
-		ExplicitAudioTrack:  t.ExplicitAudioTrack,
-		IsFinite:            t.IsFinite,
-		ForceTransmux:       true,
-		BindLAN:             true,
-		SecondOpen:          a.settings.secondOpen,
-		MiniBufferTimeSec:   max(1, int(a.settings.miniBufferTime)),
-		OptimizeMulticast:   a.settings.optimizeMulticast,
-		Timeout:             12 * time.Second,
-		HTTPClient:          t.Client,
+		URL: t.URL, Headers: t.Headers, UserAgent: t.UserAgent, Referer: t.Referer,
+		ProxyURL: t.ProxyURL, DisableSystemProxy: t.DisableSystemProxy, AllowLocalFile: t.AllowLocalFile,
+		RTSPRedirect: a.settings.rtspRedirect, RTSPOverTCP: a.settings.rtspOverTCP,
+		FusionAudioURL: t.FusionAudioURL, FusionAudioOffsetMs: t.FusionAudioOffsetMs,
+		AudioTrackIndex: t.AudioTrackIndex, ExplicitAudioTrack: t.ExplicitAudioTrack,
+		IsFinite: t.IsFinite, ForceTransmux: true, BindLAN: true,
+		SecondOpen: a.settings.secondOpen, MiniBufferTimeSec: max(1, int(a.settings.miniBufferTime)),
+		OptimizeMulticast: a.settings.optimizeMulticast, Timeout: 12 * time.Second, HTTPClient: t.Client,
 	}
 }
 
-// dlnaRelayFunc starts the enhanced LAN relay for one cast target. The full
-// channel cast and the SetNext preload share it, so proxy, header and A/V
-// options never diverge between casting and preloading.
 func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requireRelay bool, lang i18n.Lang) dlna.RelayFunc {
 	return func(rCtx context.Context, targetURL string, _ map[string]string) (string, func(), error) {
 		if lanSrv == nil {
@@ -10053,6 +9737,32 @@ func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requir
 		}
 		return sess.LocalURL, sess.Stop, nil
 	}
+}
+
+// resolveDLNACastLocalURLs validates and converts local main/companion-audio paths for DLNA cast.
+func (a *app) resolveDLNACastLocalURLs(cfgID string, cfg *model.Config, ch model.Channel, rawURL, fusionAudioURL, entryRawURL, stalkerCmd string, isLookback, trustedEntry bool) (string, string, bool, bool) {
+	isLocal := false
+	if rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(rawURL) {
+		trustedTarget := trustedEntry && rawURL == entryRawURL
+		localPath, ok := resolveBuiltInLocalPlaybackPath(rawURL)
+		if !ok || !a.allowsLocalFileOrigin(cfgID, cfg, ch, rawURL, isLookback, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) {
+			return "", "", false, false
+		}
+		castFileURL, castURLErr := localPathToCastFileURL(localPath)
+		if castURLErr != nil {
+			return "", "", false, false
+		}
+		rawURL, isLocal = castFileURL, true
+	}
+	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
+		trustedAudio := trustedEntry && fusionAudioURL == entryRawURL
+		localAudio, ok := resolveBuiltInLocalPlaybackPath(fusionAudioURL)
+		if !ok || !a.allowsLocalFileOrigin(cfgID, cfg, ch, fusionAudioURL, isLookback, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) {
+			return "", "", false, false
+		}
+		fusionAudioURL, isLocal = localAudio, true
+	}
+	return rawURL, fusionAudioURL, isLocal, true
 }
 
 // localPathToCastFileURL encodes a verified local filesystem path as a file://
@@ -10223,39 +9933,14 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	if a.player.lookback == nil {
 		stalkerCmd, _, _, _, _ = a.stalkerParamsForChannel(cfg, activeCh)
 	}
-	// Re-verify local file ownership against live store state before starting a
-	// new DLNA relay so deleting or editing an owning local config immediately
-	// revokes casting authorization for an already-open favorite or channel.
 	trustedRoute := a.player.trustedLocalFile && a.player.activeRoute == 0
-	isLocal := false
-	refuseLocalCast := func() {
-		a.player.isLocalFile = false
-		a.player.localPath = ""
+	var isLocal, localOK bool
+	rawURL, fusionAudioURL, isLocal, localOK = a.resolveDLNACastLocalURLs(a.player.configID, cfg, activeCh, rawURL, fusionAudioURL, activeRawURL, stalkerCmd, a.player.lookback != nil, trustedRoute)
+	if !localOK {
+		a.player.isLocalFile, a.player.localPath = false, ""
 		a.player.dlnaStatus.Error = a.trPlayer(remoteLocalPlaybackError)
 		a.setNotice(a.player.dlnaStatus.Error, true)
-	}
-	if rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(rawURL) {
-		trustedTarget := trustedRoute && rawURL == activeRawURL
-		localPath, ok := resolveBuiltInLocalPlaybackPath(rawURL)
-		if !ok || !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, rawURL, a.player.lookback != nil, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) {
-			refuseLocalCast()
-			return
-		}
-		castFileURL, castURLErr := localPathToCastFileURL(localPath)
-		if castURLErr != nil {
-			refuseLocalCast()
-			return
-		}
-		rawURL, isLocal = castFileURL, true
-	}
-	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
-		trustedAudio := trustedRoute && fusionAudioURL == activeRawURL
-		localAudio, ok := resolveBuiltInLocalPlaybackPath(fusionAudioURL)
-		if !ok || !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, fusionAudioURL, a.player.lookback != nil, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) {
-			refuseLocalCast()
-			return
-		}
-		fusionAudioURL, isLocal = localAudio, true
+		return
 	}
 	castHeaderTarget := activeCh.URL()
 	if strings.TrimSpace(activeCh[model.KeyStalkerCmd]) == "" && strings.TrimSpace(rawURL) != "" {
@@ -10374,6 +10059,21 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		defer castCancel()
 		defer closeBrowserHandoffIdleConnections(client)
 		var persistStalker func()
+		failCastPrep := func(statusMsg, noticeMsg string) {
+			a.dispatchUI(changePlayerChrome, func() {
+				if persistStalker != nil {
+					persistStalker()
+				}
+				a.discardDLNACastPendingSeekMetadata(castReqID)
+				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
+					return
+				}
+				a.restoreDLNACastStatusAfterPreparation(ctrl, statusMsg)
+				if noticeMsg != "" {
+					a.setNotice(noticeMsg, true)
+				}
+			})
+		}
 		abortCast := func() bool {
 			if a.dlnaCastGen.Load() != castReqID {
 				a.dispatchUI(changePlayerChrome, func() {
@@ -10388,19 +10088,11 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			if err == nil {
 				return false
 			}
-			a.dispatchUI(changePlayerChrome, func() {
-				if persistStalker != nil {
-					persistStalker()
-				}
-				a.discardDLNACastPendingSeekMetadata(castReqID)
-				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
-					return
-				}
-				a.restoreDLNACastStatusAfterPreparation(ctrl, "")
-				if errors.Is(err, context.DeadlineExceeded) {
-					a.setNotice(a.trPlayer("连接超时"), true)
-				}
-			})
+			notice := ""
+			if errors.Is(err, context.DeadlineExceeded) {
+				notice = a.trPlayer("连接超时")
+			}
+			failCastPrep("", notice)
 			return true
 		}
 		if beforeCast != nil {
@@ -10409,32 +10101,20 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		if abortCast() {
 			return
 		}
-		effURL := rawURL
-		effHdrs := castHdrs
-		effRef := castRef
+		effURL, effHdrs, effRef := rawURL, castHdrs, castRef
 		if needStalkerResolve {
-			sc := &source.StalkerClient{
-				PortalURL: stalkerPortal,
-				MAC:       stalkerMAC,
-				Headers:   hdrs,
-				Client:    client,
-			}
-			if stalkerEndpoint != "" && stalkerToken != "" {
-				sc.SeedSession(stalkerEndpoint, stalkerToken)
-			}
-			resolvedURL, cErr := sc.CreateLinkForMedia(castCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
-			if stalkerSnap.valid() {
-				refreshedEndpoint, refreshedToken := sc.SessionMeta()
-				if refreshedEndpoint != "" || refreshedToken != "" {
-					var persistOnce sync.Once
-					persistStalker = func() {
-						persistOnce.Do(func() {
-							a.persistRefreshedStalkerSession(stalkerOwnerID, stalkerSnap, map[string]string{
-								"endpoint": refreshedEndpoint,
-								"token":    refreshedToken,
-							})
+			resolvedURL, refreshedEndpoint, refreshedToken, cErr := a.resolveStalkerMediaLink(
+				castCtx, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken, stalkerCmd, stalkerMediaType, stalkerSeries, hdrs, client,
+			)
+			if stalkerSnap.valid() && (refreshedEndpoint != "" || refreshedToken != "") {
+				var persistOnce sync.Once
+				persistStalker = func() {
+					persistOnce.Do(func() {
+						a.persistRefreshedStalkerSession(stalkerOwnerID, stalkerSnap, map[string]string{
+							"endpoint": refreshedEndpoint,
+							"token":    refreshedToken,
 						})
-					}
+					})
 				}
 			}
 			if abortCast() {
@@ -10442,25 +10122,11 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			}
 			if cErr != nil {
 				message := stalkerErrPrefix + cErr.Error()
-				a.dispatchUI(changePlayerChrome, func() {
-					if persistStalker != nil {
-						persistStalker()
-					}
-					a.discardDLNACastPendingSeekMetadata(castReqID)
-					if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
-						return
-					}
-					a.restoreDLNACastStatusAfterPreparation(ctrl, message)
-					a.setNotice(message, true)
-				})
+				failCastPrep(message, message)
 				return
 			}
 			effURL = resolvedURL
-			portalOrigin := source.CanonicalOrigin(stalkerPortal)
-			if portalOrigin == "" || source.CanonicalOrigin(effURL) != portalOrigin {
-				effHdrs = source.StripCredentialHeaders(hdrs)
-				effRef = ""
-			}
+			effHdrs, effRef = scopeStalkerResolvedHeaders(stalkerPortal, effURL, hdrs, effRef)
 		}
 		requireRelay := (enhanced && relayOptions.ExplicitAudioTrack) ||
 			dlnaCastRelayRequired(requiresRelay(effURL, effHdrs, effRef), enhanced, hasCustomCastUA)
@@ -10468,17 +10134,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			if abortCast() {
 				return
 			}
-			a.dispatchUI(changePlayerChrome, func() {
-				if persistStalker != nil {
-					persistStalker()
-				}
-				a.discardDLNACastPendingSeekMetadata(castReqID)
-				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
-					return
-				}
-				a.restoreDLNACastStatusAfterPreparation(ctrl, relayRequiredNotice)
-				a.setNotice(a.trPlayer(relayRequiredNotice), true)
-			})
+			failCastPrep(relayRequiredNotice, a.trPlayer(relayRequiredNotice))
 			return
 		}
 		castRelayOptions := relayOptions
@@ -10863,22 +10519,41 @@ func (a *app) queueDLNAVolumeAsync(v int) {
 	a.dispatchDLNAVolume(castGen, v)
 }
 
-func (a *app) dispatchDLNAVolume(castGen uint64, v int) {
-	castReqID := a.player.dlnaCastReqID
-	ctrlCastID := a.dlnaCtrl.ActiveCastID()
+func (a *app) ensureDLNACmdContext() context.Context {
 	if a.player.dlnaCmdCtx == nil {
 		a.player.dlnaCmdCtx, a.player.dlnaCmdCancel = context.WithCancel(a.baseContext())
 	}
-	cmdCtx := a.player.dlnaCmdCtx
+	return a.player.dlnaCmdCtx
+}
+
+func (a *app) dispatchDLNACmdTask(castGen uint64, expectedTrackURI string, uiMask uiChange, cleanup func(), exec func(context.Context) error, onUI func(cmdCtx context.Context, castReqID uint64, err error)) {
+	castReqID := a.player.dlnaCastReqID
+	ctrlCastID := a.dlnaCtrl.ActiveCastID()
+	cmdCtx := a.ensureDLNACmdContext()
 	go func() {
+		if cleanup != nil {
+			defer cleanup()
+		}
 		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
 		defer cancel()
 		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
+		if expectedTrackURI != "" {
+			ctx = dlna.WithExpectedTrackURI(ctx, expectedTrackURI)
+		}
 		var err error
 		if a.dlnaCastGen.Load() == castGen && ctx.Err() == nil {
-			err = a.dlnaCtrl.SetVolume(ctx, v)
+			err = exec(ctx)
 		}
-		a.dispatchUI(changePlayerChrome, func() {
+		if onUI != nil {
+			a.dispatchUI(uiMask, func() { onUI(cmdCtx, castReqID, err) })
+		}
+	}()
+}
+
+func (a *app) dispatchDLNAVolume(castGen uint64, v int) {
+	a.dispatchDLNACmdTask(castGen, "", changePlayerChrome, nil,
+		func(ctx context.Context) error { return a.dlnaCtrl.SetVolume(ctx, v) },
+		func(cmdCtx context.Context, castReqID uint64, err error) {
 			if a.player.dlnaVolGen != castGen {
 				return
 			}
@@ -10894,7 +10569,6 @@ func (a *app) dispatchDLNAVolume(castGen uint64, v int) {
 			}
 			a.player.dlnaVolInFlight = false
 		})
-	}()
 }
 
 func (a *app) queueDLNASeekAsync(target time.Duration) {
@@ -10902,55 +10576,36 @@ func (a *app) queueDLNASeekAsync(target time.Duration) {
 		return
 	}
 	target = target.Truncate(time.Second)
-	castGen := a.dlnaCastGen.Load()
-	trackRev := a.dlnaCastSeek.trackRev
+	castGen, trackRev := a.dlnaCastGen.Load(), a.dlnaCastSeek.trackRev
 	if a.player.dlnaSeekGen != castGen {
 		a.player.dlnaSeekGen = castGen
-		a.player.dlnaSeekInFlight = false
-		a.player.dlnaSeekHasPending = false
-		a.player.dlnaSeekTrackRev = 0
-		a.player.dlnaSeekPendingTrackRev = 0
+		a.player.dlnaSeekInFlight, a.player.dlnaSeekHasPending = false, false
+		a.player.dlnaSeekTrackRev, a.player.dlnaSeekPendingTrackRev = 0, 0
 	}
 	if a.player.dlnaSeekInFlight {
-		a.player.dlnaSeekPending = target
-		a.player.dlnaSeekPendingTrackRev = trackRev
-		a.player.dlnaSeekHasPending = true
+		a.player.dlnaSeekPending, a.player.dlnaSeekPendingTrackRev, a.player.dlnaSeekHasPending = target, trackRev, true
 		return
 	}
-	a.player.dlnaSeekInFlight = true
-	a.player.dlnaSeekHasPending = false
-	a.player.dlnaSeekTrackRev = trackRev
+	a.player.dlnaSeekInFlight, a.player.dlnaSeekHasPending, a.player.dlnaSeekTrackRev = true, false, trackRev
 	a.dispatchDLNASeek(castGen, trackRev, target)
 }
 
 func (a *app) dispatchDLNASeek(castGen, trackRev uint64, target time.Duration) {
-	castReqID := a.player.dlnaCastReqID
 	ctrl := a.dlnaCtrl
-	ctrlCastID := ctrl.ActiveCastID()
 	expectedTrackURI := strings.TrimSpace(a.dlnaCastSeek.trackURI)
 	if expectedTrackURI == "" && ctrl != nil {
 		expectedTrackURI = strings.TrimSpace(ctrl.Status().StreamURL)
 	}
-	if a.player.dlnaCmdCtx == nil {
-		a.player.dlnaCmdCtx, a.player.dlnaCmdCancel = context.WithCancel(a.baseContext())
-	}
-	cmdCtx := a.player.dlnaCmdCtx
-	go func() {
-		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
-		defer cancel()
-		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
-		ctx = dlna.WithExpectedTrackURI(ctx, expectedTrackURI)
-		var (
-			err            error
-			completedEpoch uint64
-		)
-		if a.dlnaCastGen.Load() == castGen && ctx.Err() == nil {
-			err = ctrl.Seek(ctx, target)
+	var completedEpoch uint64
+	a.dispatchDLNACmdTask(castGen, expectedTrackURI, changePlayerChrome|changePlayerTransport, nil,
+		func(ctx context.Context) error {
+			err := ctrl.Seek(ctx, target)
 			if err == nil {
 				completedEpoch = ctrl.PositionEpoch()
 			}
-		}
-		a.dispatchUI(changePlayerChrome|changePlayerTransport, func() {
+			return err
+		},
+		func(cmdCtx context.Context, castReqID uint64, err error) {
 			if a.player.dlnaSeekGen != castGen {
 				return
 			}
@@ -10964,8 +10619,7 @@ func (a *app) dispatchDLNASeek(castGen, trackRev uint64, target time.Duration) {
 				a.setNotice(a.player.dlnaStatus.Error, true)
 			}
 			if a.player.dlnaSeekHasPending && a.player.dlnaStatus.State == dlna.CastCasting && a.dlnaCastGen.Load() == castGen {
-				next := a.player.dlnaSeekPending
-				nextRev := a.player.dlnaSeekPendingTrackRev
+				next, nextRev := a.player.dlnaSeekPending, a.player.dlnaSeekPendingTrackRev
 				a.player.dlnaSeekHasPending = false
 				if nextRev == a.dlnaCastSeek.trackRev && (!staleTrack || nextRev != trackRev) {
 					a.player.dlnaSeekTrackRev = nextRev
@@ -10978,7 +10632,6 @@ func (a *app) dispatchDLNASeek(castGen, trackRev uint64, target time.Duration) {
 				a.player.dlnaSeekPos = a.dlnaCastSeek.rendererPos
 			}
 		})
-	}()
 }
 
 func (a *app) queueDLNAMuteAsync(muted bool) {
@@ -10987,42 +10640,24 @@ func (a *app) queueDLNAMuteAsync(muted bool) {
 	}
 	castGen := a.dlnaCastGen.Load()
 	if a.player.dlnaMuteGen != castGen {
-		a.player.dlnaMuteGen = castGen
-		a.player.dlnaMuteInFlight = false
-		a.player.dlnaMuteHasPending = false
-		a.player.dlnaMuteConfirmed = !muted
+		a.player.dlnaMuteGen, a.player.dlnaMuteInFlight, a.player.dlnaMuteHasPending, a.player.dlnaMuteConfirmed = castGen, false, false, !muted
 	}
 	if a.player.dlnaMuteInFlight {
-		a.player.dlnaMutePending = muted
-		a.player.dlnaMuteHasPending = true
+		a.player.dlnaMutePending, a.player.dlnaMuteHasPending = muted, true
 		return
 	}
-	a.player.dlnaMuteInFlight = true
-	a.player.dlnaMuteHasPending = false
+	a.player.dlnaMuteInFlight, a.player.dlnaMuteHasPending = true, false
 	a.dispatchDLNAMute(castGen, muted)
 }
 
 func (a *app) dispatchDLNAMute(castGen uint64, muted bool) {
-	castReqID := a.player.dlnaCastReqID
-	ctrlCastID := a.dlnaCtrl.ActiveCastID()
-	if a.player.dlnaCmdCtx == nil {
-		a.player.dlnaCmdCtx, a.player.dlnaCmdCancel = context.WithCancel(a.baseContext())
-	}
-	cmdCtx := a.player.dlnaCmdCtx
-	go func() {
-		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
-		defer cancel()
-		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
-		var err error
-		if a.dlnaCastGen.Load() == castGen && ctx.Err() == nil {
-			err = a.dlnaCtrl.SetMute(ctx, muted)
-		}
-		a.dispatchUI(changePlayerChrome, func() {
+	a.dispatchDLNACmdTask(castGen, "", changePlayerChrome, nil,
+		func(ctx context.Context) error { return a.dlnaCtrl.SetMute(ctx, muted) },
+		func(cmdCtx context.Context, castReqID uint64, err error) {
 			if a.player.dlnaMuteGen != castGen {
 				return
 			}
-			isCurrent := a.dlnaCastGen.Load() == castGen && a.player.dlnaCastReqID == castReqID && cmdCtx.Err() == nil
-			if isCurrent {
+			if a.dlnaCastGen.Load() == castGen && a.player.dlnaCastReqID == castReqID && cmdCtx.Err() == nil {
 				if err == nil {
 					a.player.dlnaMuteConfirmed = muted
 				} else {
@@ -11041,7 +10676,6 @@ func (a *app) dispatchDLNAMute(castGen uint64, muted bool) {
 			}
 			a.player.dlnaMuteInFlight = false
 		})
-	}()
 }
 
 func (a *app) runDLNACommandAsync(label string, fn func(context.Context) error, cleanup func()) {
@@ -11052,33 +10686,14 @@ func (a *app) runDLNACommandAsync(label string, fn func(context.Context) error, 
 		return
 	}
 	castGen := a.dlnaCastGen.Load()
-	castReqID := a.player.dlnaCastReqID
-	ctrlCastID := a.dlnaCtrl.ActiveCastID()
-	if a.player.dlnaCmdCtx == nil {
-		a.player.dlnaCmdCtx, a.player.dlnaCmdCancel = context.WithCancel(a.baseContext())
-	}
-	cmdCtx := a.player.dlnaCmdCtx
-	go func() {
-		if cleanup != nil {
-			defer cleanup()
-		}
-		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
-		defer cancel()
-		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
-		if a.dlnaCastGen.Load() != castGen || ctx.Err() != nil {
-			return
-		}
-		err := fn(ctx)
-		if err != nil {
-			a.dispatchUI(changePlayerChrome, func() {
-				if a.dlnaCastGen.Load() != castGen || a.player.dlnaCastReqID != castReqID || cmdCtx.Err() != nil {
-					return
-				}
-				a.player.dlnaStatus.Error = a.trPlayer(label) + a.trPlayer("失败：") + err.Error()
-				a.setNotice(a.player.dlnaStatus.Error, true)
-			})
-		}
-	}()
+	a.dispatchDLNACmdTask(castGen, "", changePlayerChrome, cleanup, fn,
+		func(cmdCtx context.Context, castReqID uint64, err error) {
+			if err == nil || a.dlnaCastGen.Load() != castGen || a.player.dlnaCastReqID != castReqID || cmdCtx.Err() != nil {
+				return
+			}
+			a.player.dlnaStatus.Error = a.trPlayer(label) + a.trPlayer("失败：") + err.Error()
+			a.setNotice(a.player.dlnaStatus.Error, true)
+		})
 }
 
 // isHTTPOrHTTPSURL reports whether raw is a plain HTTP(S) URL a renderer can
@@ -11213,27 +10828,10 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	}
 
 	trusted := a.playerExtra().playlistTrustedLocal
-	trustedEntry := idx < len(trusted) && trusted[idx]
-	allowLocal := false
-	if t.rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(t.rawURL) {
-		trustedTarget := trustedEntry && t.rawURL == channelRawURL(ch)
-		localPath, ok := resolveBuiltInLocalPlaybackPath(t.rawURL)
-		if !ok || !a.allowsLocalFileOrigin(cfgID, cfg, ch, t.rawURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) {
-			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
-		}
-		castFileURL, castURLErr := localPathToCastFileURL(localPath)
-		if castURLErr != nil {
-			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
-		}
-		t.rawURL, allowLocal = castFileURL, true
-	}
-	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
-		trustedAudio := trustedEntry && fusionAudioURL == channelRawURL(ch)
-		localAudio, ok := resolveBuiltInLocalPlaybackPath(fusionAudioURL)
-		if !ok || !a.allowsLocalFileOrigin(cfgID, cfg, ch, fusionAudioURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) {
-			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
-		}
-		fusionAudioURL, allowLocal = localAudio, true
+	var allowLocal, localOK bool
+	t.rawURL, fusionAudioURL, allowLocal, localOK = a.resolveDLNACastLocalURLs(cfgID, cfg, ch, t.rawURL, fusionAudioURL, channelRawURL(ch), stalkerCmd, false, idx < len(trusted) && trusted[idx])
+	if !localOK {
+		return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
 	}
 
 	t.title = ch.Name()
@@ -12154,43 +11752,8 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.activeRoute = 0
 	a.player.lookback = nil
 	a.player.playing = true
-	a.resetPlayerRouteControls()
-	a.resetPlayerSessionVideoControls()
-	a.player.rateIdx = playerDefaultRateIdx
-	a.restorePersistedChannelAudioTrack()
-	a.playerExtra().seekDragging = false
-	a.player.epgDiagOpen = false
 	a.setPlayerWindowTitle(playerChannelWindowTitle(a.player.channel))
-	a.player.dlnaModalOpen = false
-	a.player.channelFilter = ""
-	a.player.dlnaScanErr = ""
-	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
-		a.player.dlnaStatus.Error = ""
-		a.player.dlnaStatus.Warning = ""
-		a.clearDLNACastSeekMetadata()
-	}
-	a.player.epgSelectedDay = ""
-	a.resetPlayerEPGDateSelection()
-	a.invalidateFusionOffsetCache()
-	a.syncActiveRouteFusionOffset()
-	a.resetPlaybackFallbackState()
-	a.player.connectLatencyMs = 0
-	a.player.volumePopoverOpen = false
-	if !isAutoFailover {
-		a.player.autoNextHops = 0
-	}
-	a.player.applyPreferences(a.settings)
-	if !a.settings.videoEnhanceKeep {
-		a.player.qualityEnhance = false
-		a.player.frameInterp = false
-	}
-	if a.settings.autoRealtimeSubtitle && a.player.subtitleMode < 2 {
-		if a.settings.enableSubTranslation {
-			a.player.subtitleMode = 3
-		} else {
-			a.player.subtitleMode = 2
-		}
-	}
+	a.resetPlayerForChannelTransition(!isAutoFailover)
 	a.recordPlayerChannelVisit(a.player.configID, a.player.channel)
 	if !isAutoFailover {
 		a.claimMainPlayerAudio()
@@ -12721,22 +12284,13 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		}
 		ex := a.playerExtra()
 		if ex.nativeHLS == nativeHLSChecking || (dur <= 0 && ex.nativeHLSProbe != nil) {
-			// Keep needsApply set while the initial HLS liveness probe is
-			// scheduled (the engine has not reported a duration yet, so the
-			// probe has not started) or in flight. A paused or playing snapshot
-			// with dur == 0 must not discard a seek queued for an unclassified
-			// HLS VOD: the probe callback applies it once classification
-			// resolves VOD/Unknown, and clears it when Live. A probe that never
-			// runs (no duration ever arrives) is bounded so the seek cannot pin
-			// the seekbar forever.
+			// Hold seek while initial HLS liveness probe is pending (bounded by timeout).
 			if seek.deferredAt.IsZero() {
 				seek.deferredAt = time.Now()
 			}
 			if time.Since(seek.deferredAt) < nativeHLSProbeSeekHoldTimeout {
 				return
 			}
-			// Deadline reached without a classification: fall through to the
-			// normal zero-duration rejection below.
 		}
 		if ex.nativeHLS == nativeHLSLive {
 			a.clearRejectedPendingSeek(seek)
@@ -12744,26 +12298,11 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		}
 		seek.from = a.activePlayerPosition()
 		a.player.videoStartPos = seek.target
-		// A native engine silently drops a seek issued before it decoded its
-		// first frame: libmpv has no file loaded yet, and KSPlayer/AVPlayer
-		// guard select/seek on isReadyToPlay. Forwarding it anyway used to
-		// clear needsApply, so a resume or restart seek queued at open time was
-		// lost and playback started at 00:00 — while the pending seek kept
-		// currentPlayerPosition pinned, freezing the seekbar and the captions
-		// on a position the engine never reached. Keeping needsApply set defers
-		// the seek to the first ready snapshot (applyNativeSnapshot applies it
-		// there), and currentPlayerPosition keeps reporting the target in the
-		// meantime instead of the engine's stale playhead.
-		// An ended native backend (e.g. libmpv with keep-open=yes) can accept
-		// a seek directly, so nativeSnapshotCanSeek permits "ended" too.
+		// Defer seeks until native backend is ready (or ended, e.g. libmpv keep-open).
 		if !nativeSnapshotCanSeek(a.player.nativeSnap) {
 			return
 		}
 		if dur <= 0 && !a.isCurrentMediaFinite(0) && !a.isCurrentDLNAReceivedMedia() {
-			// A DLNA renderer's SOAP Seek was already accepted and published, so
-			// an attached received stream must forward the target even before its
-			// local duration is known. Known-live native HLS is still rejected by
-			// nativeHLSHidesDuration above.
 			a.clearRejectedPendingSeek(seek)
 			return
 		}
@@ -12991,12 +12530,10 @@ func (m *playerMount) glassIconSVG(key string, svg func() *ui.SVG, primaryLabel 
 	return b
 }
 
-// cinemaActionPill builds one compact cinema action pill. The pressed and hover
-// shades are style states, so the pill keeps its look without a remount.
-func playerCinemaActionPill(label string, primary bool, onTap func()) ui.Element {
+func buildCinemaPill(label string, padV, padH float32, primary bool, active func() bool, onTap func()) ui.Element {
 	b := ui.ButtonBase().Style(
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
-		s.Padding(8, 16), s.Radius(18), s.Cursor(s.CursorPointer),
+		s.Padding(padV, padH), s.Radius(18), s.Cursor(s.CursorPointer),
 	).Label(label)
 	if primary {
 		b.Style(
@@ -13011,65 +12548,42 @@ func playerCinemaActionPill(label string, primary bool, onTap func()) ui.Element
 			s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.24)), s.BorderColor(s.RGBA(255, 255, 255, 0.28))),
 		)
 	}
-	b.OnClick(onTap)
-	b.Children(func() {
-		ui.Text(label).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-	})
-	return b
-}
-
-// playerCinemaTogglePill is playerCinemaActionPill with a bound active state:
-// the rotate/flip toggles in the picture-adjust card repaint in place when the
-// transform changes instead of waiting for the card to remount.
-func playerCinemaTogglePill(label string, active func() bool, onTap func()) ui.Element {
-	b := ui.ButtonBase().Style(
-		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
-		s.Padding(6, 10), s.Radius(18), s.Cursor(s.CursorPointer),
-		s.Background(s.RGBA(255, 255, 255, 0.11)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.18)),
-		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.18)), s.BorderColor(s.RGBA(255, 255, 255, 0.24))),
-		s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.24)), s.BorderColor(s.RGBA(255, 255, 255, 0.28))),
-		s.Dynamic(func() s.Attr {
-			if active != nil && active() {
+	if active != nil {
+		b.Style(s.Dynamic(func() s.Attr {
+			if active() {
 				return s.Background(aptvCoral.Alpha(0.28))
 			}
 			return s.Attr{}
-		}),
-	).Label(label)
-	b.OnClick(func() {
-		if onTap != nil {
-			onTap()
-		}
-	})
+		}))
+	}
+	if onTap != nil {
+		b.OnClick(onTap)
+	}
 	b.Children(func() {
 		ui.Text(label).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 	})
 	return b
 }
 
-// playerCinemaBluePill builds one small blue action pill (返回直播 and the
-// FusionSync save action).
+func playerCinemaActionPill(label string, primary bool, onTap func()) ui.Element {
+	return buildCinemaPill(label, 8, 16, primary, nil, onTap)
+}
+
+func playerCinemaTogglePill(label string, active func() bool, onTap func()) ui.Element {
+	return buildCinemaPill(label, 6, 10, false, active, onTap)
+}
+
 func playerCinemaBluePill(label string, active, disabled bool, onTap func()) ui.Element {
-	cursor := s.CursorPointer
-	fill := s.RGBA(255, 255, 255, 0.10)
-	ink := s.Hex("#FFFFFF")
+	cursor, fill, ink, hoverFill := s.CursorPointer, s.RGBA(255, 255, 255, 0.10), s.Hex("#FFFFFF"), s.RGBA(255, 255, 255, 0.18)
 	switch {
 	case disabled:
-		cursor = s.CursorDefault
-		fill = s.RGBA(255, 255, 255, 0.06)
-		ink = ink.Alpha(0.65)
+		cursor, fill, ink, hoverFill = s.CursorDefault, s.RGBA(255, 255, 255, 0.06), ink.Alpha(0.65), s.RGBA(255, 255, 255, 0.06)
 	case active:
-		fill = s.Hex("#2563EB")
-	}
-	hoverFill := s.RGBA(255, 255, 255, 0.18)
-	if disabled {
-		hoverFill = s.RGBA(255, 255, 255, 0.06)
-	} else if active {
-		hoverFill = s.Hex("#3B82F6")
+		fill, hoverFill = s.Hex("#2563EB"), s.Hex("#3B82F6")
 	}
 	btn := ui.ButtonBase().Style(
 		s.Height(22), s.Padding(0, 9), s.Radius(11), s.Align(s.Center), s.Justify(s.Center),
-		s.Cursor(cursor), s.Background(fill),
-		s.Hover(s.Background(hoverFill)),
+		s.Cursor(cursor), s.Background(fill), s.Hover(s.Background(hoverFill)),
 	).Label(label).Disabled(disabled).DimDisabled(false)
 	btn.OnClick(func() {
 		if !disabled && onTap != nil {
@@ -13082,82 +12596,87 @@ func playerCinemaBluePill(label string, active, disabled bool, onTap func()) ui.
 	return btn
 }
 
-// glassSlider builds one custom-painted player slider: a coral track with the
-// optional 100% unity tick and A-B loop band. The slider writes value directly;
-// callers commit user changes by comparing it with the model.
-func (m *playerMount) glassSlider(value *ui.Signal[float64], lo, hi float64, label, tooltip string, marks *ui.Signal[aptvSliderMarks]) (ui.Element, *ui.Signal[bool]) {
-	const trackPad = float32(4)
-	const thumbW = float32(16)
-	const thumbH = float32(12)
-	hot := ui.NewSignal(false)
-	pressed := ui.NewSignal(false)
-	slider := ui.SliderBase(value, lo, hi).Style(
-		s.Height(24), s.Padding(0, trackPad, 0, trackPad), s.Width(s.Fill), s.Cursor(s.CursorPointer),
-	).Label(label).Direction(ui.LeftToRight)
-	if tooltip != "" {
-		slider.Tooltip(tooltip)
+func playerInk(pick func(*theme.Tokens) s.Color) s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(pick(tk)) })
+}
+func playerInkDesc() s.Attr      { return playerInk(func(tk *theme.Tokens) s.Color { return tk.TextDescription }) }
+func playerInkSecondary() s.Attr { return playerInk(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }) }
+func playerInkHeading() s.Attr   { return playerInk(func(tk *theme.Tokens) s.Color { return tk.TextHeading }) }
+func playerInkText() s.Attr      { return playerInk(func(tk *theme.Tokens) s.Color { return tk.Text }) }
+func playerInkError() s.Attr     { return playerInk(func(tk *theme.Tokens) s.Color { return tk.Error }) }
+func playerCardSurface() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr {
+		return s.Of(s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary))
+	})
+}
+
+func cinemaGlassCard(key string, radius, blurRadius float32, outerStyle []s.Attr, body func()) ui.Element {
+	box := ui.Box()
+	if key != "" {
+		box.Key(key)
 	}
-	slider.OnHover(hot.Set)
-	slider.OnPress(pressed.Set)
-	slider.Draw(func(pt *ui.Painter, r ui.Rect) {
-		frac := float32(0)
-		if hi > lo {
-			frac = float32(polishClamp01((value.Peek() - lo) / (hi - lo)))
+	box.Style(s.Radius(radius), s.Overflow(s.Clip))
+	if len(outerStyle) > 0 {
+		box.Style(outerStyle...)
+	}
+	box.Material(glass.Blur{Radius: blurRadius})
+	if body != nil {
+		box.Children(body)
+	}
+	return box
+}
+
+func cinemaPillBadge(text string, fontSize, padV, padH, radius float32, bg, fg s.Color, mono bool, extraBox ...s.Attr) {
+	box := ui.Box().Style(s.Padding(padV, padH), s.Radius(radius), s.NoShrink(true), s.Background(bg))
+	if len(extraBox) > 0 {
+		box.Style(extraBox...)
+	}
+	box.Children(func() {
+		t := ui.Text(text).Style(s.FontSize(fontSize), s.FontWeight(600), s.TextColor(fg), s.SingleLine(true))
+		if mono {
+			t.Style(s.Font("monospace"))
 		}
-		ms := aptvSliderMarks{}
-		if marks != nil {
-			ms = marks.Peek()
-		}
-		pressing := pressed.Peek()
-		x0 := r.X + trackPad
-		w := max(float32(0), r.W-2*trackPad)
-		cy := r.Y + r.H/2
-		x := x0 + w*frac
-		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w, H: 4}, s.RGBA(255, 255, 255, 0.28), 2)
-		if fillW := x - x0; fillW > 0 {
-			unity := float32(ms.Unity)
-			if unity <= 0 || unity >= 1 {
-				unity = 0
-			}
-			if unity > 0 && frac > unity {
-				pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w * unity, H: 4}, aptvCoral, 2)
-				pt.Fill(ui.Rect{X: x0 + w*unity, Y: cy - 2, W: fillW - w*unity, H: 4}, aptvBoostAmber, 2)
-			} else {
-				pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: fillW, H: 4}, aptvCoral, 2)
-			}
-		}
-		if unity := float32(ms.Unity); unity > 0 && unity < 1 {
-			xu := x0 + w*unity
-			pt.Fill(ui.Rect{X: xu - 0.75, Y: cy - 6, W: 1.5, H: 12}, s.RGBA(255, 255, 255, 0.72), 0.75)
-		}
-		if ms.ABDuration > 0 && ms.ABEnd > ms.ABStart {
-			aFrac := float32(polishClamp01(ms.ABStart / ms.ABDuration))
-			bFrac := float32(polishClamp01(ms.ABEnd / ms.ABDuration))
-			if bFrac > aFrac {
-				pt.Fill(ui.Rect{X: x0 + w*aFrac, Y: cy - 3, W: w * (bFrac - aFrac), H: 6}, aptvBoostAmber.Alpha(0.28), 3)
-			}
-			for _, f := range []float32{aFrac, bFrac} {
-				pt.Fill(ui.Rect{X: x0 + w*f - 1, Y: cy - 6, W: 2, H: 12}, aptvBoostAmber, 1)
-			}
-		}
-		tw, th := thumbW, thumbH
-		if hot.Peek() || pressing {
-			tw += 2
-			th += 1
-		}
-		tx := max(r.X, min(r.X+r.W-tw, x-tw/2))
-		pt.Fill(ui.Rect{X: tx, Y: cy - th/2, W: tw, H: th}, s.Hex("#FFFFFF"), th/2)
 	})
-	ui.Effect(func() {
-		value.Get()
-		hot.Get()
-		pressed.Get()
-		if marks != nil {
-			marks.Get()
+}
+
+func cinemaDrawerShell(title string, gap float32, body func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(gap)).Children(func() {
+		if title != "" {
+			ui.Text(title).Style(s.FontSize(12), s.FontWeight(600), playerInkSecondary())
 		}
-		slider.Repaint()
+		body()
 	})
-	return slider, pressed
+}
+
+func cinemaMetricRow(label, value string, padV float32, withDivider bool) {
+	if withDivider {
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Padding(0, 12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }))
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Padding(padV, 12), s.Align(s.Center), s.Gap(12)).Children(func() {
+		ui.Text(label).Style(s.FontSize(12), playerInkText(), s.Grow(1), s.NoShrink(true))
+		ui.Text(value).Style(s.FontSize(12), playerInkSecondary(), s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
+	})
+}
+
+func cinemaActionRow(gap float32, children func()) ui.Element {
+	return ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap), s.Wrap(true)).Children(children)
+}
+
+func cinemaGradientScrim(key string, top bool, height float32, from, to s.Color, opacity func() float32) {
+	edge := s.Bottom(0)
+	if top {
+		edge = s.Top(0)
+	}
+	ui.Box().Key(key).Style(s.Position(s.Absolute), edge, s.Left(0), s.Right(0), s.Height(height), s.Opacity(opacity)).PassThrough(true).
+		Draw(func(pt *ui.Painter, r ui.Rect) {
+			pt.FillGradient(r, ui.LinearGradient{Angle: 180, From: from, To: to}, 0)
+		})
+}
+
+func (m *playerMount) glassSlider(value *ui.Signal[float64], lo, hi float64, label, tooltip string, marks *ui.Signal[aptvSliderMarks]) (ui.Element, *ui.Signal[bool]) {
+	return playerGlassSlider(playerGlassSliderConfig{
+		value: value, lo: lo, hi: hi, label: label, tooltip: tooltip, marks: marks,
+	})
 }
 
 // playerPhaseBadge returns the live/回看/本地播放/点播 pill label for the center
@@ -13292,6 +12811,7 @@ func (a *app) reconnectPlayerPlayback() {
 }
 
 func (a *app) reloadPlayerAfterInterruption() {
+	a.invalidateSystemProxyCache()
 	a.resetPlaybackFallbackState()
 	a.player.autoNextHops = 0
 	a.player.playing = true
@@ -13532,22 +13052,11 @@ func formatAPTVAudioLayout(m *player.StreamMetrics, tr func(string) string) stri
 }
 
 func formatAPTVEPGWeekday(wd time.Weekday, tr func(string) string) string {
-	switch wd {
-	case time.Sunday:
-		return tr("周日")
-	case time.Monday:
-		return tr("周一")
-	case time.Tuesday:
-		return tr("周二")
-	case time.Wednesday:
-		return tr("周三")
-	case time.Thursday:
-		return tr("周四")
-	case time.Friday:
-		return tr("周五")
-	default:
-		return tr("周六")
+	days := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	if wd >= time.Sunday && wd <= time.Saturday {
+		return tr(days[wd])
 	}
+	return tr("周六")
 }
 
 func formatAPTVDurationHuman(d time.Duration, tr func(string) string) string {
@@ -13598,23 +13107,8 @@ func (a *app) updateNativePlaybackWatchdogs(ex *playerExtraState, pos time.Durat
 	}
 	noteNativeFirstFrame(ex, a.player.loadReqID, a.player.nativeSnap)
 	canRecover := a.player.playing && !a.playerSleepProtected()
-	// Defensive failure handling: applyNativeSnapshot already routes a fresh
-	// "failed" snapshot, but a load started while such a snapshot is still the
-	// current one must not sit behind a watchdog that only tests ready/ended.
-	// A sleeping machine's parked load is exempt: see applyNativeSnapshot.
 	if a.player.loadErr == "" && strings.EqualFold(strings.TrimSpace(a.player.nativeSnap.State), "failed") {
-		if !canRecover {
-			ex.playbackRecoveryDeferred = true
-			return liveDur
-		}
-		errMsg := strings.TrimSpace(a.player.nativeSnap.Error)
-		if errMsg == "" {
-			errMsg = a.trPlayer("原生播放器已停止输出")
-		}
-		a.player.nativeFallbackToRelay = true
-		a.player.loadErr = errMsg
-		a.player.statusHint = a.trPlayer("播放出错：") + a.trPlayer(errMsg)
-		a.handlePlaybackFailure(a.player.loadReqID)
+		a.handleNativePlaybackFailed(a.player.loadReqID, a.player.nativeSnap.Error, true)
 		return liveDur
 	}
 	if a.advanceEndedNativeCatchup() {
@@ -15030,28 +14524,13 @@ func (m *playerMount) computeHUDKey() playerHUDKey {
 	return k
 }
 
-// syncChromeKey republishes the structural projection when it changed. It also
-// republishes the picture's surface identity, the isolated HUD key, and the
-// fine-grained readouts, so every watch and frame tick reaches each subtree
-// without tearing down unrelated controls.
 func (m *playerMount) syncChromeKey() {
-	// Keep the drawer tab signal synchronized with the canonical model before
-	// mounting or updating the drawer chrome subtree so nav.Tabs renders the
-	// requested tab on its very first frame.
-	if m.p != nil && m.p.drawerTab != nil && m.p.drawerTab.Peek() != m.a.player.drawerTab {
-		m.p.drawerTab.Set(m.a.player.drawerTab)
+	if m.p != nil {
+		setSigIfChanged(m.p.drawerTab, m.a.player.drawerTab)
 	}
-	// The key snapshots the attached picture; the watch applies that call
-	// this are not computations, so the reads must not be reported as
-	// untracked.
-	next := ui.Untrack(m.computeChromeKey)
-	if next != m.ui.chromeKey.Peek() {
-		m.ui.chromeKey.Set(next)
-	}
+	setSigIfChanged(m.ui.chromeKey, ui.Untrack(m.computeChromeKey))
 	nextHUD := ui.Untrack(m.computeHUDKey)
-	if nextHUD != m.ui.hudKey.Peek() {
-		m.ui.hudKey.Set(nextHUD)
-	}
+	setSigIfChanged(m.ui.hudKey, nextHUD)
 	var hw float32
 	if nextHUD.show {
 		hw = 368
@@ -15059,71 +14538,49 @@ func (m *playerMount) syncChromeKey() {
 			hw = min(368, max(264, winW*0.48))
 		}
 	}
-	if hw != m.ui.hudShownW.Peek() {
-		m.ui.hudShownW.Set(hw)
-	}
+	setSigIfChanged(m.ui.hudShownW, hw)
 	m.syncSurfaceKey()
 	m.syncReadoutSignals()
 	m.updateModes()
 	m.a.syncPlayerCastStructure()
 }
 
-// syncSurfaceKey republishes the picture dynamic's identity. A native surface
-// that attaches after the first mount (a delayed engine handoff) changes the
-// key here, and the picture subtree mounts immediately.
 func (m *playerMount) syncSurfaceKey() {
-	next := ui.Untrack(m.surfaceKey)
-	if next != m.ui.surfaceKey.Peek() {
-		m.ui.surfaceKey.Set(next)
-	}
+	setSigIfChanged(m.ui.surfaceKey, ui.Untrack(m.surfaceKey))
 }
 
-// syncReadoutSignals projects the small values the chrome binds in place of a
-// remount: the volume icon bucket and mute state, the sleep countdown text and
-// the HUD's resolution/FPS line.
 func (m *playerMount) syncReadoutSignals() {
 	a := m.a
-	bucket := 0
+	bucket := 2
 	switch {
 	case a.player.muted || a.player.volume == 0:
 		bucket = 0
 	case a.player.volume < 0.5:
 		bucket = 1
-	default:
-		bucket = 2
 	}
-	if bucket != m.ui.volumeBucket.Peek() {
-		m.ui.volumeBucket.Set(bucket)
-	}
-	if a.player.muted != m.ui.muted.Peek() {
-		m.ui.muted.Set(a.player.muted)
-	}
+	setSigIfChanged(m.ui.volumeBucket, bucket)
+	setSigIfChanged(m.ui.muted, a.player.muted)
 	countdown := ""
 	if rem, ok := a.playerSleepTimerRemaining(m.frameNow); ok {
-		sec := int64(math.Ceil(rem.Seconds()))
-		lang := i18n.ResolveLanguage(a.settings.language)
+		sec, lang := int64(math.Ceil(rem.Seconds())), i18n.ResolveLanguage(a.settings.language)
 		if !m.sleepCacheSet || m.lastSleepSec != sec || m.lastSleepLang != lang {
-			m.sleepCacheSet = true
-			m.lastSleepSec = sec
-			m.lastSleepLang = lang
+			m.sleepCacheSet, m.lastSleepSec, m.lastSleepLang = true, sec, lang
 			m.lastSleepText = i18n.IsolateDisplayLTR(lang, formatPlayerSleepCountdownSec(sec))
 		}
 		countdown = m.lastSleepText
 	} else {
 		m.sleepCacheSet = false
 	}
-	if countdown != m.ui.sleepText.Peek() {
-		m.ui.sleepText.Set(countdown)
-	}
+	setSigIfChanged(m.ui.sleepText, countdown)
 	var vw, vh int
 	var fps float64
 	if a.activePlayerAttached() {
 		vw, vh = a.activePlayerSize()
 	}
-	if (vw <= 0 || vh <= 0) && a.player.metrics != nil {
-		vw, vh = a.player.metrics.Width, a.player.metrics.Height
-	}
 	if a.player.metrics != nil {
+		if vw <= 0 || vh <= 0 {
+			vw, vh = a.player.metrics.Width, a.player.metrics.Height
+		}
 		fps = a.player.metrics.FPS
 	}
 	roundedFPS := int64(0)
@@ -15131,15 +14588,10 @@ func (m *playerMount) syncReadoutSignals() {
 		roundedFPS = int64(math.Round(fps))
 	}
 	if !m.hudSpecCacheSet || m.lastHUDW != vw || m.lastHUDH != vh || m.lastHUDFPS != roundedFPS {
-		m.hudSpecCacheSet = true
-		m.lastHUDW = vw
-		m.lastHUDH = vh
-		m.lastHUDFPS = roundedFPS
+		m.hudSpecCacheSet, m.lastHUDW, m.lastHUDH, m.lastHUDFPS = true, vw, vh, roundedFPS
 		m.lastHUDSpec = formatHUDResolution(vw, vh, fps)
 	}
-	if m.lastHUDSpec != m.ui.hudResolution.Peek() {
-		m.ui.hudResolution.Set(m.lastHUDSpec)
-	}
+	setSigIfChanged(m.ui.hudResolution, m.lastHUDSpec)
 }
 
 // startFrameClock runs the playback watchdogs and the control fade while the
@@ -15222,15 +14674,8 @@ func (m *playerMount) frameTick() time.Duration {
 	if !a.player.drawerOpen || a.player.drawerTab != 3 {
 		ex.filterFocused = false
 	}
-	// Mirror the real input focus into the shortcut/Escape gates, which read
-	// the window-local signals: typing in the channel filter or the EPG search
-	// must clear the query on Escape and block bare player shortcuts.
-	if ex.filterFocused != m.ui.filterFocused.Peek() {
-		m.ui.filterFocused.Set(ex.filterFocused)
-	}
-	if f := ex.isEPGSearchFocused(); f != m.ui.epgFocused.Peek() {
-		m.ui.epgFocused.Set(f)
-	}
+	setSigIfChanged(m.ui.filterFocused, ex.filterFocused)
+	setSigIfChanged(m.ui.epgFocused, ex.isEPGSearchFocused())
 
 	vp := a.player.video
 	attached := a.activePlayerAttached()
@@ -15308,30 +14753,14 @@ func (m *playerMount) frameTick() time.Duration {
 	if sleepFired {
 		m.publishSelfChrome()
 	}
-	transportChanged := false
-	if m.p.position.Peek() != pos {
-		m.p.position.Set(pos)
-		transportChanged = true
+	transportChanged := setSigIfChanged(m.p.position, pos)
+	transportChanged = setSigIfChanged(m.p.duration, effDur) || transportChanged
+	if !ex.seekDragging {
+		transportChanged = setSigIfChanged(m.p.seekPos, a.player.seekPos) || transportChanged
 	}
-	if m.p.duration.Peek() != effDur {
-		m.p.duration.Set(effDur)
-		transportChanged = true
-	}
-	if !ex.seekDragging && m.p.seekPos.Peek() != a.player.seekPos {
-		m.p.seekPos.Set(a.player.seekPos)
-		transportChanged = true
-	}
-	if m.p.rateIdx.Peek() != a.player.rateIdx {
-		m.p.rateIdx.Set(a.player.rateIdx)
-		transportChanged = true
-	}
-	if m.p.playing.Peek() != a.player.playing {
-		m.p.playing.Set(a.player.playing)
-		transportChanged = true
-	}
-	if m.p.volume.Peek() != a.player.volume {
-		m.p.volume.Set(a.player.volume)
-	}
+	transportChanged = setSigIfChanged(m.p.rateIdx, a.player.rateIdx) || transportChanged
+	transportChanged = setSigIfChanged(m.p.playing, a.player.playing) || transportChanged
+	setSigIfChanged(m.p.volume, a.player.volume)
 	if transportChanged {
 		a.syncPlayerCompanionTelemetry()
 		a.publishUI(changePlayerTransport)
@@ -15381,28 +14810,19 @@ func (m *playerMount) steadyIdle(menuWasOpen bool) bool {
 		m.captionWait == 0
 }
 
-// updateModes publishes the small mode signals the conditional shortcut
-// registrations follow.
 func (m *playerMount) updateModes() {
 	ex := m.a.playerExtra()
-	arrow := 0
-	enter := 0
+	arrow, enter := 0, 0
 	switch {
 	case ex.subAdjustMode:
-		arrow = 1
-		enter = 2
+		arrow, enter = 1, 2
 	case ex.fusionCalOpen:
-		arrow = 2
-		enter = 1
+		arrow, enter = 2, 1
 	case ex.channelZap.Active():
 		enter = 3
 	}
-	if arrow != m.ui.arrowMode.Peek() {
-		m.ui.arrowMode.Set(arrow)
-	}
-	if enter != m.ui.enterMode.Peek() {
-		m.ui.enterMode.Set(enter)
-	}
+	setSigIfChanged(m.ui.arrowMode, arrow)
+	setSigIfChanged(m.ui.enterMode, enter)
 }
 
 // zapAllowed reports whether numeric channel entry may run now.
@@ -15674,23 +15094,16 @@ func compactBitrateQuantKey(bps int64) (uint8, int64) {
 	}
 }
 
-// tickReadouts publishes the transport texts, slider marks and HUD values the
-// chrome binds between remounts.
 func (m *playerMount) tickReadouts(now time.Time, pos, effDur time.Duration) {
 	a, ex := m.a, m.a.playerExtra()
 	m.p.seekPos.Set(a.player.seekPos)
 	m.p.volume.Set(a.player.volume)
-	posSec := int64(max(0, pos.Seconds()))
-	durSec := int64(max(0, effDur.Seconds()))
+	posSec, durSec := int64(max(0, pos.Seconds())), int64(max(0, effDur.Seconds()))
 	if !m.seekCacheSet || m.lastSeekPosSec != posSec || m.lastSeekDurSec != durSec {
-		m.seekCacheSet = true
-		m.lastSeekPosSec = posSec
-		m.lastSeekDurSec = durSec
+		m.seekCacheSet, m.lastSeekPosSec, m.lastSeekDurSec = true, posSec, durSec
 		m.lastSeekReadout = formatMediaTimeReadout(pos, effDur)
 	}
-	if m.lastSeekReadout != m.ui.seekReadout.Peek() {
-		m.ui.seekReadout.Set(m.lastSeekReadout)
-	}
+	setSigIfChanged(m.ui.seekReadout, m.lastSeekReadout)
 	var bitrateVal int64
 	if a.player.metrics != nil {
 		bitrateVal = a.player.metrics.VideoBitrate
@@ -15702,48 +15115,29 @@ func (m *playerMount) tickReadouts(now time.Time, pos, effDur time.Duration) {
 	if bitrateVal > 0 {
 		bKind, bBucket := compactBitrateQuantKey(bitrateVal)
 		if !m.bitrateCacheSet || m.lastBitrateKind != bKind || m.lastBitrateBucket != bBucket {
-			m.bitrateCacheSet = true
-			m.lastBitrateKind = bKind
-			m.lastBitrateBucket = bBucket
+			m.bitrateCacheSet, m.lastBitrateKind, m.lastBitrateBucket = true, bKind, bBucket
 			m.lastBitrateText = formatAPTVCompactBitrate(bitrateVal)
 		}
 		bitrateText = m.lastBitrateText
 	}
-	if bitrateText != m.ui.hudBitrate.Peek() {
-		m.ui.hudBitrate.Set(bitrateText)
-	}
+	setSigIfChanged(m.ui.hudBitrate, bitrateText)
 	speedText := "0 KB/s"
-	if attached := a.activePlayerAttached(); attached && !a.player.isLocalFile {
+	if a.activePlayerAttached() && !a.player.isLocalFile {
 		if bps := a.currentPlayerDisplaySpeedBps(now); bps > 0 {
 			speedText = ex.networkSpeedReadout(bps)
 		}
 	}
-	if speedText != m.ui.hudSpeed.Peek() {
-		m.ui.hudSpeed.Set(speedText)
-	}
-	marks := aptvSliderMarks{}
+	setSigIfChanged(m.ui.hudSpeed, speedText)
+	var marks aptvSliderMarks
 	if playerABLoopArmed(ex.abLoopA, ex.abLoopB) && effDur > 0 {
-		marks.ABStart = ex.abLoopA
-		marks.ABEnd = ex.abLoopB
-		marks.ABDuration = effDur.Seconds()
+		marks = aptvSliderMarks{ABStart: ex.abLoopA, ABEnd: ex.abLoopB, ABDuration: effDur.Seconds()}
 	}
-	// The dock's seek slider paints the A-B loop band and the volume unity
-	// tick from this binding; nothing else writes it, so an armed loop would
-	// otherwise never appear.
-	if marks != m.ui.seekMarks.Peek() {
-		m.ui.seekMarks.Set(marks)
-	}
-	if ex.screenshotBusy != m.ui.screenshotBusy.Peek() {
-		m.ui.screenshotBusy.Set(ex.screenshotBusy)
-	}
+	setSigIfChanged(m.ui.seekMarks, marks)
+	setSigIfChanged(m.ui.screenshotBusy, ex.screenshotBusy)
 	m.ui.subtitleOn.Set(a.player.subtitleMode != 0)
 	x, y := a.floatingSubtitleCenter()
-	if float32(x) != m.ui.subCenterX.Peek() {
-		m.ui.subCenterX.Set(float32(x))
-	}
-	if float32(y) != m.ui.subCenterY.Peek() {
-		m.ui.subCenterY.Set(float32(y))
-	}
+	setSigIfChanged(m.ui.subCenterX, float32(x))
+	setSigIfChanged(m.ui.subCenterY, float32(y))
 }
 
 // tickCaptions publishes the subtitle overlay text for the current position and
@@ -16214,10 +15608,7 @@ func (m *playerMount) registerShortcuts() {
 	zapAllowed := func() bool { return m.zapAllowed() }
 	runAction := func(noSubAdjust, syncChrome bool, extraBlock func() bool, fn func()) func() {
 		return func() {
-			if m.shortcutRepeat() || (noSubAdjust && shortcutBlocked()) || (!noSubAdjust && blocked()) {
-				return
-			}
-			if extraBlock != nil && extraBlock() {
+			if m.shortcutRepeat() || (noSubAdjust && shortcutBlocked()) || (!noSubAdjust && blocked()) || (extraBlock != nil && extraBlock()) {
 				return
 			}
 			a.notePlayerInteraction()
@@ -16228,6 +15619,7 @@ func (m *playerMount) registerShortcuts() {
 		}
 	}
 	seekDelta := func(delta time.Duration) {
+		a.notePlayerInteraction()
 		if d := a.effectivePlayerDuration(); d > 0 && a.activePlayerAttached() {
 			a.seekPlayerTo(min(d, max(0, a.currentPlayerPosition()+delta)), d)
 		}
@@ -16241,14 +15633,10 @@ func (m *playerMount) registerShortcuts() {
 		if mods != 0 {
 			return false
 		}
-		switch mode {
-		case 1:
+		if mode == 1 {
 			return key == ui.KeyUp || key == ui.KeyDown || key == ui.KeyLeft || key == ui.KeyRight
-		case 2:
-			return key == ui.KeyLeft || key == ui.KeyRight
-		default:
-			return false
 		}
+		return mode == 2 && (key == ui.KeyLeft || key == ui.KeyRight)
 	}
 	toggleFS := runAction(true, true, nil, a.togglePlayerFullScreen)
 	plusHandler := runAction(true, true, nil, func() {
@@ -16263,11 +15651,15 @@ func (m *playerMount) registerShortcuts() {
 		a.applyPlayerAudio(true, unmuted)
 		ex().gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
 	})
-	// Mount every registry-backed player shortcut together with arrowMode (subtitle
-	// nudge / fusion calibration) inside a single ui.DynamicOn scope. Keeping them
-	// in one scope guarantees old shortcuts are fully torn down before new ones
-	// register on every mode or binding transition, so exiting mode 1/2 can never
-	// dispose an arrow binding that a sibling DynamicOn already re-registered.
+	clearChannelFilter := func() {
+		a.player.channelFilter = ""
+		if m.p != nil && m.p.channelFilter != nil {
+			m.p.channelFilter.Set("")
+		}
+	}
+
+	// Mount every registry-backed player shortcut together with arrowMode inside a
+	// single ui.DynamicOn scope so mode transitions tear down old bindings cleanly.
 	ui.DynamicOn(func() playerDynamicShortcutsKey {
 		var k playerDynamicShortcutsKey
 		if m.w != nil {
@@ -16283,82 +15675,103 @@ func (m *playerMount) registerShortcuts() {
 	}, func(k playerDynamicShortcutsKey) {
 		switch k.arrowMode {
 		case 1:
-			nudge := func(dx, dy float64) {
-				if !m.shortcutRepeat() {
-					a.notePlayerInteraction()
-					a.nudgeFloatingSubtitleCenter(dx, dy)
-					m.syncSubtitlePosition()
-				}
+			for _, d := range [...]struct {
+				key    ui.Key
+				dx, dy float64
+			}{{ui.KeyUp, 0, -0.03}, {ui.KeyDown, 0, 0.03}, {ui.KeyLeft, -0.03, 0}, {ui.KeyRight, 0.03, 0}} {
+				ui.Shortcut(0, d.key, func() {
+					if !m.shortcutRepeat() {
+						a.notePlayerInteraction()
+						a.nudgeFloatingSubtitleCenter(d.dx, d.dy)
+						m.syncSubtitlePosition()
+					}
+				})
 			}
-			ui.Shortcut(0, ui.KeyUp, func() { nudge(0, -0.03) })
-			ui.Shortcut(0, ui.KeyDown, func() { nudge(0, 0.03) })
-			ui.Shortcut(0, ui.KeyLeft, func() { nudge(-0.03, 0) })
-			ui.Shortcut(0, ui.KeyRight, func() { nudge(0.03, 0) })
 		case 2:
-			ui.Shortcut(0, ui.KeyLeft, func() {
-				a.notePlayerInteraction()
-				a.fusionCalibrationStep(-1, m.now(), m.shortcutRepeat())
-			})
-			ui.Shortcut(0, ui.KeyRight, func() {
-				a.notePlayerInteraction()
-				a.fusionCalibrationStep(1, m.now(), m.shortcutRepeat())
-			})
+			for _, step := range [...]struct {
+				key ui.Key
+				dir int
+			}{{ui.KeyLeft, -1}, {ui.KeyRight, 1}} {
+				ui.Shortcut(0, step.key, func() {
+					a.notePlayerInteraction()
+					a.fusionCalibrationStep(step.dir, m.now(), m.shortcutRepeat())
+				})
+			}
 		}
 		if k.recording {
 			return
 		}
 		bindReg := func(id string, fn func()) {
-			if fn == nil {
-				return
-			}
 			b := a.shortcutReg().BindingFor(id)
 			mods := normalizeShortcutModifiers(b.Mods)
-			if b.Key == ui.KeyUnknown || arrowModeClaims(k.arrowMode, mods, b.Key) {
+			if fn == nil || b.Key == ui.KeyUnknown || arrowModeClaims(k.arrowMode, mods, b.Key) {
 				return
 			}
 			ui.Shortcut(mods, b.Key, func() {
-				if blocked() {
-					return
+				if !blocked() {
+					fn()
 				}
-				fn()
 			})
 		}
-		bindReg("player.play_pause", runAction(false, true, nil, a.togglePlayerPlayPause))
-		for _, step := range []struct {
-			id  string
-			dir int
-		}{{"player.prev_channel", -1}, {"player.next_channel", 1}} {
-			bindReg(step.id, runAction(false, true, func() bool { return a.player.drawerOpen }, func() {
-				a.switchPlayerChannel(step.dir, true)
+		regTable := [...]struct {
+			id string
+			fn func()
+		}{
+			{"player.play_pause", runAction(false, true, nil, a.togglePlayerPlayPause)},
+			{"player.prev_channel", runAction(false, true, func() bool { return a.player.drawerOpen }, func() { a.switchPlayerChannel(-1, true) })},
+			{"player.next_channel", runAction(false, true, func() bool { return a.player.drawerOpen }, func() { a.switchPlayerChannel(1, true) })},
+			{"player.seek_backward", func() { seekDelta(-10 * time.Second) }},
+			{"player.seek_forward", func() { seekDelta(10 * time.Second) }},
+			{"player.toggle_mute", runAction(true, true, nil, func() {
+				a.player.muted = !a.player.muted
+				a.reportDLNAReceivedAudio(false, true)
+				a.applyPlayerAudio(false, true)
+				ex().gestureOSD.ShowMute(m.now(), a.player.muted, m.tr)
+			})},
+			{"player.toggle_hud", func() {
+				if m.shortcutRepeat() || shortcutBlocked() {
+					return
+				}
+				if a.player.controlsHidden || ex().chrome.hidden {
+					a.player.controlsHidden, ex().chrome.hidden = false, false
+					a.notePlayerInteraction()
+				} else {
+					a.player.controlsHidden = true
+				}
+				m.afterChromeMutation()
+			}},
+			{"player.toggle_fullscreen", toggleFS},
+			{"player.volume_up", plusHandler},
+			{"player.volume_down", runAction(true, true, nil, func() {
+				ex().volumeUnityStop = false
+				a.player.volume = max(0, a.player.volume-0.05)
+				a.reportDLNAReceivedAudio(true, false)
+				a.applyPlayerAudio(true, false)
+				ex().gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
+			})},
+			{"player.toggle_pip", runAction(true, true, nil, a.togglePlayerPiP)},
+			{"player.toggle_pin", runAction(true, true, nil, func() {
+				a.player.pinned = !a.player.pinned
+				if m.window != nil && m.window.setPinned != nil {
+					m.window.setPinned(a.player.pinned)
+				}
+			})},
+			{"player.reconnect", runAction(true, false, func() bool { return a.player.channel == nil }, a.reconnectPlayerPlayback)},
+		}
+		for _, entry := range regTable {
+			bindReg(entry.id, entry.fn)
+		}
+		for _, tb := range [...]struct {
+			id        string
+			tab       int
+			needMulti bool
+		}{{"player.toggle_info", 0, false}, {"player.toggle_epg", 1, false}, {"player.toggle_channel_list", 3, true}} {
+			bindReg(tb.id, runAction(true, false, func() bool { return miniChrome() || (tb.needMulti && len(a.player.playlist) < 2) }, func() {
+				if a.openOrTogglePlayerTab(tb.tab, false, true) {
+					m.afterChromeMutation()
+				}
 			}))
 		}
-		bindReg("player.seek_backward", func() {
-			a.notePlayerInteraction()
-			seekDelta(-10 * time.Second)
-		})
-		bindReg("player.seek_forward", func() {
-			a.notePlayerInteraction()
-			seekDelta(10 * time.Second)
-		})
-		bindReg("player.toggle_mute", runAction(true, true, nil, func() {
-			a.player.muted = !a.player.muted
-			a.reportDLNAReceivedAudio(false, true)
-			a.applyPlayerAudio(false, true)
-			ex().gestureOSD.ShowMute(m.now(), a.player.muted, m.tr)
-		}))
-		bindReg("player.toggle_hud", func() {
-			if m.shortcutRepeat() || shortcutBlocked() {
-				return
-			}
-			if a.player.controlsHidden || ex().chrome.hidden {
-				a.player.controlsHidden, ex().chrome.hidden = false, false
-				a.notePlayerInteraction()
-			} else {
-				a.player.controlsHidden = true
-			}
-			m.afterChromeMutation()
-		})
-		bindReg("player.toggle_fullscreen", toggleFS)
 		if a.playerFullscreenF11Available() && a.shortcutReg().BindingFor("player.toggle_fullscreen") != (ShortcutBinding{Key: ui.KeyF11}) {
 			menuOwnsF11 := m.window != nil && m.window.menuHandlesF11 != nil && m.window.menuHandlesF11() &&
 				a.isShortcutBindingFreeInScope(ScopeMain, ShortcutBinding{Key: ui.KeyF11})
@@ -16370,7 +15783,6 @@ func (m *playerMount) registerShortcuts() {
 				})
 			}
 		}
-		bindReg("player.volume_up", plusHandler)
 		if volBind := a.shortcutReg().BindingFor("player.volume_up"); normalizeShortcutModifiers(volBind.Mods) == 0 && volBind.Key == ui.KeyEqual &&
 			a.isShortcutBindingFreeInScope(ScopePlayer, ShortcutBinding{Mods: ui.Shift, Key: ui.KeyEqual}) {
 			ui.Shortcut(ui.Shift, ui.KeyEqual, func() {
@@ -16379,35 +15791,8 @@ func (m *playerMount) registerShortcuts() {
 				}
 			})
 		}
-		bindReg("player.volume_down", runAction(true, true, nil, func() {
-			ex().volumeUnityStop = false
-			a.player.volume = max(0, a.player.volume-0.05)
-			a.reportDLNAReceivedAudio(true, false)
-			a.applyPlayerAudio(true, false)
-			ex().gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
-		}))
-		for _, tabBind := range []struct {
-			id        string
-			tab       int
-			needMulti bool
-		}{{"player.toggle_info", 0, false}, {"player.toggle_epg", 1, false}, {"player.toggle_channel_list", 3, true}} {
-			bindReg(tabBind.id, runAction(true, false, func() bool {
-				return miniChrome() || (tabBind.needMulti && len(a.player.playlist) < 2)
-			}, func() {
-				if a.openOrTogglePlayerTab(tabBind.tab, false, true) {
-					m.afterChromeMutation()
-				}
-			}))
-		}
-		bindReg("player.toggle_pip", runAction(true, true, nil, a.togglePlayerPiP))
-		bindReg("player.toggle_pin", runAction(true, true, nil, func() {
-			a.player.pinned = !a.player.pinned
-			if m.window != nil && m.window.setPinned != nil {
-				m.window.setPinned(a.player.pinned)
-			}
-		}))
-		bindReg("player.reconnect", runAction(true, false, func() bool { return a.player.channel == nil }, a.reconnectPlayerPlayback))
 	})
+
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		if m.shortcutRepeat() {
 			return
@@ -16426,20 +15811,14 @@ func (m *playerMount) registerShortcuts() {
 		case ex().videoAdjustOpen:
 			ex().videoAdjustOpen = false
 		case (m.ui.filterFocused.Peek() || ex().filterFocused) && a.player.channelFilter != "":
-			a.player.channelFilter = ""
-			if m.p != nil && m.p.channelFilter != nil {
-				m.p.channelFilter.Set("")
-			}
+			clearChannelFilter()
 		case (m.ui.epgFocused.Peek() || ex().isEPGSearchFocused()) && ex().epgSearchQuery != "":
 			ex().clearEPGSearchQuery()
 		case a.player.dlnaModalOpen:
 			a.player.dlnaModalOpen = false
 			a.cancelDLNADiscovery()
 		case a.player.drawerOpen && a.player.drawerTab == 3 && a.player.channelFilter != "":
-			a.player.channelFilter = ""
-			if m.p != nil && m.p.channelFilter != nil {
-				m.p.channelFilter.Set("")
-			}
+			clearChannelFilter()
 		case a.player.drawerOpen && a.player.drawerTab == 1 && ex().epgSearchQuery != "":
 			ex().clearEPGSearchQuery()
 		case a.player.drawerOpen:
@@ -16451,8 +15830,7 @@ func (m *playerMount) registerShortcuts() {
 		}
 		m.afterChromeMutation()
 	})
-	ui.Shortcut(0, ui.KeyS, runAction(true, true, func() bool { return a.player.channel == nil }, a.capturePlayerScreenshotAsync))
-	for i, key := range []ui.Key{ui.Key0, ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
+	for i, key := range [...]ui.Key{ui.Key0, ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
 		digit := byte('0' + i)
 		ui.Shortcut(0, key, func() {
 			if !m.shortcutRepeat() && zapAllowed() {
@@ -16487,52 +15865,66 @@ func (m *playerMount) registerShortcuts() {
 			m.afterChromeMutation()
 		})
 	})
-	onTransformKey := func(mods ui.Modifiers, key ui.Key, mutate func(*player.VideoTransform)) {
-		ui.Shortcut(mods, key, runAction(false, true, func() bool { return !a.playerVideoControlsAvailable() }, func() {
+	for _, tk := range [...]struct {
+		mods   ui.Modifiers
+		key    ui.Key
+		mutate func(*player.VideoTransform)
+	}{
+		{ui.Shift, ui.KeyR, func(t *player.VideoTransform) { t.RotateDeg = (player.NormalizeVideoTransform(*t).RotateDeg + 90) % 360 }},
+		{ui.Shift, ui.KeyH, func(t *player.VideoTransform) { t.FlipH = !t.FlipH }},
+		{ui.Shift, ui.KeyV, func(t *player.VideoTransform) { t.FlipV = !t.FlipV }},
+		{ui.Alt, ui.KeyEqual, func(t *player.VideoTransform) { t.Zoom = player.NormalizeVideoTransform(*t).Zoom + 0.05 }},
+		{ui.Alt, ui.KeyMinus, func(t *player.VideoTransform) { t.Zoom = player.NormalizeVideoTransform(*t).Zoom - 0.05 }},
+		{ui.Alt, ui.Key0, func(t *player.VideoTransform) { t.Zoom = 1 }},
+	} {
+		ui.Shortcut(tk.mods, tk.key, runAction(false, true, func() bool { return !a.playerVideoControlsAvailable() }, func() {
 			t := a.player.videoTransform
-			mutate(&t)
+			tk.mutate(&t)
 			a.applyPlayerVideoTransform(t)
 		}))
 	}
-	onTransformKey(ui.Shift, ui.KeyR, func(t *player.VideoTransform) {
-		t.RotateDeg = (player.NormalizeVideoTransform(*t).RotateDeg + 90) % 360
-	})
-	onTransformKey(ui.Shift, ui.KeyH, func(t *player.VideoTransform) { t.FlipH = !t.FlipH })
-	onTransformKey(ui.Shift, ui.KeyV, func(t *player.VideoTransform) { t.FlipV = !t.FlipV })
-	onTransformKey(ui.Alt, ui.KeyEqual, func(t *player.VideoTransform) { t.Zoom = player.NormalizeVideoTransform(*t).Zoom + 0.05 })
-	onTransformKey(ui.Alt, ui.KeyMinus, func(t *player.VideoTransform) { t.Zoom = player.NormalizeVideoTransform(*t).Zoom - 0.05 })
-	onTransformKey(ui.Alt, ui.Key0, func(t *player.VideoTransform) { t.Zoom = 1 })
-	ui.Shortcut(ui.Shift, ui.KeyC, runAction(false, true, func() bool { return !a.playerVideoControlsAvailable() || miniChrome() }, func() {
-		a.setPlayerVideoAdjustOpen(!ex().videoAdjustOpen)
-		a.player.volumePopoverOpen = false
-	}))
-	ui.Shortcut(0, ui.KeyL, runAction(false, false, nil, func() {
-		next := "off"
-		switch playerLoopMode(a.settings.loopMode) {
-		case "off":
-			next = "single"
-		case "single":
-			next = "list"
-		}
-		a.settings.loopMode = next
-		a.applyPlayerLoopMode()
-		_ = a.persistUIState()
-		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("循环模式")+localeColon(a.settings.language)+playerLoopModeLabel(next, m.tr), 0, m.now())
-	}))
-	ui.Shortcut(0, ui.KeyBracketLeft, runAction(false, true, func() bool { return !a.playerABLoopAvailable() }, func() {
-		a.setPlayerABLoopA()
-		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 起点 A"), 0, m.now())
-	}))
-	ui.Shortcut(0, ui.KeyBracketRight, runAction(false, false, nil, func() {
-		if a.setPlayerABLoopB() {
-			ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 终点 B"), 0, m.now())
-			m.afterChromeMutation()
-		}
-	}))
-	ui.Shortcut(0, ui.KeyBackslash, runAction(false, true, func() bool { return ex().abLoopA < 0 }, func() {
-		a.applyPlayerABLoop(-1, -1)
-		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已清除 A-B 循环"), 0, m.now())
-	}))
+	for _, fk := range [...]struct {
+		mods                    ui.Modifiers
+		key                     ui.Key
+		noSubAdjust, syncChrome bool
+		extraBlock              func() bool
+		fn                      func()
+	}{
+		{0, ui.KeyS, true, true, func() bool { return a.player.channel == nil }, a.capturePlayerScreenshotAsync},
+		{ui.Shift, ui.KeyC, false, true, func() bool { return !a.playerVideoControlsAvailable() || miniChrome() }, func() {
+			a.setPlayerVideoAdjustOpen(!ex().videoAdjustOpen)
+			a.player.volumePopoverOpen = false
+		}},
+		{0, ui.KeyL, false, false, nil, func() {
+			next := "off"
+			switch playerLoopMode(a.settings.loopMode) {
+			case "off":
+				next = "single"
+			case "single":
+				next = "list"
+			}
+			a.settings.loopMode = next
+			a.applyPlayerLoopMode()
+			_ = a.persistUIState()
+			ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("循环模式")+localeColon(a.settings.language)+playerLoopModeLabel(next, m.tr), 0, m.now())
+		}},
+		{0, ui.KeyBracketLeft, false, true, func() bool { return !a.playerABLoopAvailable() }, func() {
+			a.setPlayerABLoopA()
+			ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 起点 A"), 0, m.now())
+		}},
+		{0, ui.KeyBracketRight, false, false, nil, func() {
+			if a.setPlayerABLoopB() {
+				ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 终点 B"), 0, m.now())
+				m.afterChromeMutation()
+			}
+		}},
+		{0, ui.KeyBackslash, false, true, func() bool { return ex().abLoopA < 0 }, func() {
+			a.applyPlayerABLoop(-1, -1)
+			ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已清除 A-B 循环"), 0, m.now())
+		}},
+	} {
+		ui.Shortcut(fk.mods, fk.key, runAction(fk.noSubAdjust, fk.syncChrome, fk.extraBlock, fk.fn))
+	}
 }
 
 // beginMenu runs as a player menu starts building: a menu and the volume
@@ -16557,15 +15949,6 @@ func (m *playerMount) publishSelfChrome() {
 func (m *playerMount) afterChromeMutation() {
 	m.syncChromeKey()
 	m.publishSelfChrome()
-}
-
-// resetDragState clears every pointer-drag and hover flag a remounting chrome
-// subtree could otherwise leave behind.
-func (m *playerMount) resetDragState() {
-	m.resetSeekDragState()
-	m.resetVolumeDragState()
-	m.dockHovered = false
-	m.volBtnHovered, m.volSeamHovered = false, false
 }
 
 func (m *playerMount) resetSeekDragState() {
@@ -16631,41 +16014,33 @@ func (a *app) tickPlayerLiveEPGAt(now time.Time) time.Duration {
 	return nextPlayerEPGRefresh(ex.lastLiveEPGRequest, a.settings.refreshInterval).Sub(now)
 }
 
-// buildChrome builds the player's overlay chrome for one structural state. The
-// chrome subtree remounts when playerChromeKey changes; transport ticks only
-// update the bindings inside it.
+func addPlayerChoiceSubmenu[T comparable](menu *ui.Menu, title string, items []T, label func(T) string, selected func(T) bool, onSelect func(T)) *ui.MenuItem {
+	return menu.Submenu(title, func(sm *ui.Menu) {
+		for _, item := range items {
+			sm.Item(label(item)).Checked(selected(item)).OnClick(func() { onSelect(item) })
+		}
+	})
+}
+
 func (m *playerMount) buildChrome(k playerChromeKey) {
-	a, ex := m.a, m.a.playerExtra()
-	tr := m.tr
-	now := m.frameNow
-	paintControls := m.paintControls
-	hudShown := false
+	a, ex, tr, now, paintControls := m.a, m.a.playerExtra(), m.tr, m.frameNow, m.paintControls
 	hudShownW := float32(0)
-	_ = hudShown
 	ch := a.player.channel
 	chName := tr("未选择频道")
 	if ch != nil {
 		chName = ch.Name()
 	}
-	routes := a.currentPlayerRoutes()
-	playURL := a.activePlayerURL()
+	routes, playURL := a.currentPlayerRoutes(), a.activePlayerURL()
 	if a.player.lookback != nil {
 		playURL = a.player.lookback.CatchupURL
 	}
-	_ = playURL
 	bar := m.w.titleBar.Peek()
 	barH := playerBarHeight(bar, a.player.fullScreen)
-	vp := a.player.video
-	attached := a.activePlayerAttached()
-	// One-time snapshot of the attached picture as this chrome is built; the
-	// frame clock follows it afterwards (ui.Untrack keeps the body from
-	// following these player signals by accident).
+	vp, attached := a.player.video, a.activePlayerAttached()
 	pos := ui.Untrack(func() time.Duration { return a.currentPlayerPositionAt(now) })
 	effDur := ui.Untrack(a.effectivePlayerDuration)
 	hasPicture := k.hasPicture
-	focusPlayer := func() {
-		m.focusRoot()
-	}
+	focusPlayer := m.focusRoot
 	miniChrome := func() bool { return a.player.miniMode && !a.player.fullScreen }
 
 	// Shared centered cinema buffering indicator (used during initial
@@ -16734,34 +16109,18 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 			})
 	}
 
-	// Subtle non-interactive top scrim so white title text and coral icons stay
-	// legible over bright/cyan/red video frames and bright fullscreen content.
 	if paintControls || a.player.loadErr != "" || a.player.drawerOpen {
-		ui.Box().Key("pw-top-scrim").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Height(barH+34), s.Opacity(func() float32 { return m.ui.fade.Get() })).PassThrough(true).
-			Draw(func(pt *ui.Painter, r ui.Rect) {
-				pt.FillGradient(r, ui.LinearGradient{
-					Angle: 180,
-					From:  s.RGBA(0, 0, 0, 0.70),
-					To:    s.RGBA(0, 0, 0, 0),
-				}, 0)
-			})
+		cinemaGradientScrim("pw-top-scrim", true, barH+34, s.RGBA(0, 0, 0, 0.70), s.RGBA(0, 0, 0, 0), func() float32 { return m.ui.fade.Get() })
 	}
 
-	// The buffering / dual-ready indicator paints after the scrim so it stays
-	// crisp instead of being dimmed by the gradient behind it.
-	// Initial connection, first-frame decode, and mid-playback rebuffering all
-	// use the single centered indicator so there is no top-left duplicate.
 	bufferingAtTop := false
 	if hasPicture {
 		if rem, holding := a.fusionSyncRemaining(); holding && a.player.fusionAudioVideo != nil {
 			bufferingAtTop = true
-			// APTV Ch. 7.4 dual-ready loader: keeps the picture honest about
-			// why playback has not visibly started on either path yet.
-			ui.Box().Style(s.Position(s.Absolute), s.Top(barH+8), s.Left(14), s.Radius(14), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 14}).Children(func() {
+			cinemaGlassCard("", 14, 14, []s.Attr{s.Position(s.Absolute), s.Top(barH + 8), s.Left(14)}, func() {
 				ui.Row().Style(s.Padding(6, 12), s.Radius(14), s.Background(s.RGBA(18, 22, 28, 0.76)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.14)), s.Align(s.Center), s.Gap(8)).Children(func() {
 					feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(s.AlignSelf(s.Center))
-					secs := int(math.Ceil(rem.Seconds()))
-					ui.Textf(tr("正在同步音画，还剩 %d 秒"), max(0, secs)).Style(s.FontSize(12), s.TextColor(s.Hex("#FFFFFF")))
+					ui.Textf(tr("正在同步音画，还剩 %d 秒"), max(0, int(math.Ceil(rem.Seconds())))).Style(s.FontSize(12), s.TextColor(s.Hex("#FFFFFF")))
 				})
 			})
 		} else if ui.Untrack(a.shouldShowPlayerBufferingOverlay) {
@@ -16776,8 +16135,6 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 	}
 
 	// Top-right smoked-glass Channel Info HUD card.
-	// Isolated in its own DynamicOn(hudKey) so resolution, latency, or EPG
-	// updates repaint the HUD without remounting sliders or drawer inputs.
 	ui.DynamicOn(func() playerHUDKey { return m.ui.hudKey.Get() }, func(hk playerHUDKey) {
 		if !hk.show {
 			return
@@ -16794,221 +16151,192 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 			px := ui.Untrack(func() [2]int { w, h := a.activePlayerSize(); return [2]int{w, h} })
 			vw, vh = px[0], px[1]
 		}
-		if (vw <= 0 || vh <= 0) && a.player.metrics != nil {
-			vw, vh = a.player.metrics.Width, a.player.metrics.Height
+		var bitrateVal int64
+		dynamicRange := ""
+		if mt := a.player.metrics; mt != nil {
+			if vw <= 0 || vh <= 0 {
+				vw, vh = mt.Width, mt.Height
+			}
+			fps, bitrateVal = mt.FPS, mt.VideoBitrate
+			dynamicRange = player.FormatDynamicRangeBadge(player.DynamicRangeKind(mt.DynamicRange))
 		}
-		if a.player.metrics != nil {
-			fps = a.player.metrics.FPS
+		if a.hasNativePlayer() && ex.displayBitrateBps > 0 {
+			bitrateVal = ex.displayBitrateBps
 		}
 		resolution := formatHUDResolution(vw, vh, fps)
 		audioLayoutStr := formatAPTVAudioLayout(a.player.metrics, tr)
-		var bitrateVal int64
-		if a.player.metrics != nil {
-			bitrateVal = a.player.metrics.VideoBitrate
+		hasHUDContent := resolution != "" || audioLayoutStr != "" || a.player.connectLatencyMs > 0 ||
+			dynamicRange != "" || len(routes) > 1 || curProg != nil || nextProg != nil || attached
+		if !hasHUDContent {
+			return
 		}
-		if a.hasNativePlayer() && ex.displayBitrateBps > 0 {
-			// The engine reports a live estimate; the tracker smooths it over
-			// the probe seed so the HUD does not jitter at poll rate.
-			bitrateVal = ex.displayBitrateBps
-		}
-		dynamicRange := ""
-		if a.player.metrics != nil {
-			dynamicRange = player.FormatDynamicRangeBadge(player.DynamicRangeKind(a.player.metrics.DynamicRange))
-		}
-		hasMeta := resolution != "" || audioLayoutStr != "" || a.player.connectLatencyMs > 0 ||
-			dynamicRange != ""
-		hasHUDContent := hasMeta || len(routes) > 1 || curProg != nil || nextProg != nil || attached
-
-		if hasHUDContent {
-			hudOuter := ui.Box().Key("pw-info-hud").Style(s.Position(s.Absolute), s.Top(barH+14), s.Right(14), s.Width(hudW), s.Radius(16), s.Overflow(s.Clip), s.Opacity(func() float32 { return m.ui.fade.Get() })).Material(glass.Blur{Radius: 24})
-			shieldPlayerChrome(hudOuter)
-			hudOuter.OnHover(func(in bool) { m.hudHovered = in })
-			hudOuter.Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Radius(16), s.Gap(10), s.Background(aptvCinemaGlassFill), s.BorderWidth(1), s.BorderColor(aptvCinemaGlassBorder)).Children(func() {
-					compactHUD := hudW < 330
-
-					// Zone 1: Channel identity + stream specs + live telemetry grouped tightly.
-					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						// Row 1: crisp channel name + APTV-style adaptive logo (remote tvg-logo first,
-						// then real on-disk station PNG; omitted cleanly when no real logo exists).
-						cfgForLogo := a.findConfigByID(a.player.configID)
-						logoCh := a.activeRouteChannel()
-						if logoCh == nil {
-							logoCh = a.player.channel
+		hudOuter := cinemaGlassCard("pw-info-hud", 16, 24, []s.Attr{
+			s.Position(s.Absolute), s.Top(barH + 14), s.Right(14), s.Width(hudW),
+			s.Opacity(func() float32 { return m.ui.fade.Get() }),
+		}, nil)
+		shieldPlayerChrome(hudOuter)
+		hudOuter.OnHover(func(in bool) { m.hudHovered = in })
+		hudOuter.Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Radius(16), s.Gap(10), s.Background(aptvCinemaGlassFill), s.BorderWidth(1), s.BorderColor(aptvCinemaGlassBorder)).Children(func() {
+				compactHUD := hudW < 330
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					cfgForLogo := a.findConfigByID(a.player.configID)
+					logoCh := a.activeRouteChannel()
+					if logoCh == nil {
+						logoCh = a.player.channel
+					}
+					isChannelHUD := !a.player.isLocalFile && (a.player.configID != "" || (logoCh != nil && strings.TrimSpace(logoCh.TvgLogo()) != ""))
+					row1MinH, titleSize := float32(24), float32(15)
+					if isChannelHUD {
+						row1MinH, titleSize = 28, 15.5
+					}
+					ui.Row().Style(s.Width(s.Fill), s.MinHeight(row1MinH), s.Align(s.Center), s.Gap(12)).Children(func() {
+						ui.Text(chName).Style(s.FontSize(titleSize), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+						if logoBmp := a.resolveChannelLogoBitmap(cfgForLogo, logoCh, chName, false); logoBmp != nil {
+							bw, bh := logoBmp.Size()
+							lw, lh, rad := playerHUDLogoMetrics(bw, bh, isChannelHUD)
+							logoBox := ui.Row().Key("pw-hud-logo").Style(s.Width(lw), s.Height(lh), s.NoShrink(true), s.Align(s.Center), s.Justify(s.End))
+							if rad > 0 {
+								logoBox.Style(s.Radius(rad), s.Overflow(s.Clip))
+							}
+							logoBox.Children(func() {
+								ui.Image(logoBmp).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+							})
 						}
-						isChannelHUD := !a.player.isLocalFile && (a.player.configID != "" || (logoCh != nil && strings.TrimSpace(logoCh.TvgLogo()) != ""))
-						row1MinH := float32(24)
-						titleSize := float32(15)
-						if isChannelHUD {
-							row1MinH = 28
-							titleSize = 15.5
-						}
-						ui.Row().Style(s.Width(s.Fill), s.MinHeight(row1MinH), s.Align(s.Center), s.Gap(12)).Children(func() {
-							ui.Text(chName).Style(s.FontSize(titleSize), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-							if logoBmp := a.resolveChannelLogoBitmap(cfgForLogo, logoCh, chName, false); logoBmp != nil {
-								bw, bh := logoBmp.Size()
-								lw, lh, rad := playerHUDLogoMetrics(bw, bh, isChannelHUD)
-								logoBox := ui.Row().Key("pw-hud-logo").Style(s.Width(lw), s.Height(lh)).Style(s.NoShrink(true), s.Align(s.Center), s.Justify(s.End))
-								if rad > 0 {
-									logoBox.Style(s.Radius(rad)).Style(s.Overflow(s.Clip))
+					})
+					if resolution != "" || audioLayoutStr != "" || dynamicRange != "" || a.player.connectLatencyMs > 0 {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(7)).Children(func() {
+								if resolution != "" {
+									ui.Text(func() string {
+										spec := m.ui.hudResolution.Get()
+										if spec == "" {
+											spec = resolution
+										}
+										return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), spec)
+									}).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.88)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 								}
-								logoBox.Children(func() {
-									ui.Image(logoBmp).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
-								})
+								if audioLayoutStr != "" {
+									ui.Text(audioLayoutStr).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
+								}
+								if dynamicRange != "" {
+									hdrInk, hdrBg := s.RGBA(255, 255, 255, 0.66), s.RGBA(255, 255, 255, 0.09)
+									if !strings.EqualFold(dynamicRange, "SDR") {
+										hdrInk, hdrBg = s.Hex("#FFC24B"), s.RGBA(255, 184, 0, 0.16)
+									}
+									cinemaPillBadge(dynamicRange, 10, 2, 6, 4, hdrBg, hdrInk, false)
+								}
+							})
+							if a.player.connectLatencyMs > 0 {
+								ink := s.Hex("#4ADE80")
+								switch {
+								case a.player.connectLatencyMs > 900:
+									ink = s.Hex("#F87171")
+								case a.player.connectLatencyMs >= 300:
+									ink = s.Hex("#FBBF24")
+								}
+								cinemaPillBadge(i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%d ms", a.player.connectLatencyMs)), 10.5, 2, 6, 4, ink.Alpha(0.16), ink, true)
 							}
 						})
-
-						// Row 2: Resolution · FPS · Audio · SDR/HDR + color-coded latency pill.
-						if resolution != "" || audioLayoutStr != "" || dynamicRange != "" || a.player.connectLatencyMs > 0 {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-								ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(7)).Children(func() {
-									if resolution != "" {
-										ui.Text(func() string {
-											spec := m.ui.hudResolution.Get()
-											if spec == "" {
-												spec = resolution
-											}
-											return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), spec)
-										}).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.88)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
-									}
-									if audioLayoutStr != "" {
-										ui.Text(audioLayoutStr).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
-									}
-									if dynamicRange != "" {
-										hdrInk := s.RGBA(255, 255, 255, 0.66)
-										hdrBg := s.RGBA(255, 255, 255, 0.09)
-										if !strings.EqualFold(dynamicRange, "SDR") {
-											hdrInk = s.Hex("#FFC24B")
-											hdrBg = s.RGBA(255, 184, 0, 0.16)
-										}
-										ui.Box().Style(s.Padding(2, 6), s.Radius(4), s.NoShrink(true), s.Background(hdrBg)).Children(func() {
-											ui.Text(dynamicRange).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(hdrInk), s.SingleLine(true))
-										})
-									}
-								})
-								if a.player.connectLatencyMs > 0 {
-									ink := s.Hex("#4ADE80")
-									switch {
-									case a.player.connectLatencyMs > 900:
-										ink = s.Hex("#F87171")
-									case a.player.connectLatencyMs >= 300:
-										ink = s.Hex("#FBBF24")
-									}
-									ui.Box().Style(s.Padding(2, 6), s.Radius(4), s.NoShrink(true), s.Background(ink.Alpha(0.16))).Children(func() {
-										ui.Text(i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%d ms", a.player.connectLatencyMs))).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(ink), s.SingleLine(true))
-									})
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(5)).Children(func() {
+							if bitrateVal > 0 {
+								if !compactHUD {
+									ui.Text(tr("码率")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.54)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 								}
-							})
-						}
-
-						// Row 3: Live bitrate · download speed + clickable route switcher.
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(5)).Children(func() {
-								if bitrateVal > 0 {
-									if !compactHUD {
-										ui.Text(tr("码率")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.54)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
-									}
-									ui.Text(func() string { return m.ui.hudBitrate.Get() }).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
-									if !a.player.isLocalFile {
-										ui.Text("·").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.45)), s.NoShrink(true), s.SingleLine(true))
-									}
-								}
+								ui.Text(func() string { return m.ui.hudBitrate.Get() }).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 								if !a.player.isLocalFile {
-									if !compactHUD {
-										ui.Text(tr("下载")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.54)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
-									}
-									ui.Text(func() string { return m.ui.hudSpeed.Get() }).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
+									ui.Text("·").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.45)), s.NoShrink(true), s.SingleLine(true))
 								}
-							})
-
-							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-								routeStr := fmt.Sprintf("%d/%d %s", a.player.activeRoute+1, max(1, len(routes)), tr("线路"))
-								if len(routes) > 1 {
-									routeBtn := ui.ButtonBase().Key("pw-hud-routes").Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(1), s.Padding(1, 4), s.Radius(5), s.Cursor(s.CursorPointer)).Label(routeStr)
-									routeBtn.Style(s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))))
-									routeBtn.Children(func() {
-										ui.Text(routeStr).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.SingleLine(true))
-										ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.65)))
-									})
-									routeBtn.OnClick(func() {
-										focusPlayer()
-										a.notePlayerInteraction()
-										a.player.drawerTab = 2
-										a.player.drawerOpen = true
-										m.afterChromeMutation()
-									})
-								} else {
-									ui.Text(routeStr).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.56)), s.NoShrink(true), s.SingleLine(true))
+							}
+							if !a.player.isLocalFile {
+								if !compactHUD {
+									ui.Text(tr("下载")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.54)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 								}
-							})
+								ui.Text(func() string { return m.ui.hudSpeed.Get() }).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
+							}
+						})
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+							routeStr := fmt.Sprintf("%d/%d %s", a.player.activeRoute+1, max(1, len(routes)), tr("线路"))
+							if len(routes) > 1 {
+								routeBtn := ui.ButtonBase().Key("pw-hud-routes").Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(1), s.Padding(1, 4), s.Radius(5), s.Cursor(s.CursorPointer), s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14)))).Label(routeStr)
+								routeBtn.Children(func() {
+									ui.Text(routeStr).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.82)), s.SingleLine(true))
+									ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.65)))
+								})
+								routeBtn.OnClick(func() {
+									focusPlayer()
+									a.notePlayerInteraction()
+									a.player.drawerTab, a.player.drawerOpen = 2, true
+									m.afterChromeMutation()
+								})
+							} else {
+								ui.Text(routeStr).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.56)), s.NoShrink(true), s.SingleLine(true))
+							}
 						})
 					})
+				})
 
-					// Zone 2: Minimal clickable Now Playing / Up Next EPG inset card.
-					curTitle, _, _, curOK := liveCapsuleEPGProgressLocalized(curProg, m.frameNow, tr)
-					nextTitle := ""
-					if nextProg != nil {
-						nextTitle = strings.TrimSpace(nextProg.Title)
-					}
-					if curOK || nextTitle != "" {
-						epgCard := ui.ButtonBase().Key("pw-hud-epg").Style(s.Direction(s.Vertical), s.Width(s.Fill), s.Align(s.Stretch), s.Padding(9, 12), s.Radius(11), s.Gap(7), s.Cursor(s.CursorPointer)).Label(tr("查看节目单"))
-						epgCard.Style(s.Background(s.RGBA(255, 255, 255, 0.055)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.075)),
-							s.Hover(s.Background(s.RGBA(255, 255, 255, 0.095)), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
-							s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.095)), s.BorderColor(s.RGBA(255, 255, 255, 0.14))))
-						epgCard.Children(func() {
-							if curOK {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
-										ui.Box().Style(s.Width(6), s.Height(6)).Style(s.Radius(3), s.NoShrink(true), s.Background(aptvCoral))
-										ui.Text(tr("正在播放")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.58)), s.NoShrink(true), s.SingleLine(true))
-										ui.Text(curTitle).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										if nextTitle == "" {
-											ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.36)), s.NoShrink(true))
-										}
-									})
-									if curProg != nil && !curProg.Start.IsZero() && !curProg.Stop.IsZero() && curProg.Stop.After(curProg.Start) {
-										meter := ui.Box().Key("pw-hud-epg-meter").Style(s.Width(s.Fill), s.Height(2))
-										meter.Draw(func(pt *ui.Painter, r ui.Rect) {
-											rad := r.H / 2
-											pt.Fill(r, s.RGBA(255, 255, 255, 0.14), rad)
-											_, progress, _, _ := liveCapsuleEPGProgressLocalized(curProg, m.ui.guideNow.Peek(), tr)
-											frac := float32(polishClamp01(progress))
-											if frac > 0 {
-												w := min(r.W, max(r.H, r.W*frac))
-												pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, aptvCoral, rad)
-											}
-										})
-										ui.Effect(func() {
-											m.ui.guideNow.Get()
-											meter.Repaint()
-										})
+				curTitle, _, _, curOK := liveCapsuleEPGProgressLocalized(curProg, m.frameNow, tr)
+				nextTitle := ""
+				if nextProg != nil {
+					nextTitle = strings.TrimSpace(nextProg.Title)
+				}
+				if curOK || nextTitle != "" {
+					epgCard := ui.ButtonBase().Key("pw-hud-epg").Style(
+						s.Direction(s.Vertical), s.Width(s.Fill), s.Align(s.Stretch), s.Padding(9, 12), s.Radius(11), s.Gap(7), s.Cursor(s.CursorPointer),
+						s.Background(s.RGBA(255, 255, 255, 0.055)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.075)),
+						s.Hover(s.Background(s.RGBA(255, 255, 255, 0.095)), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
+						s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.095)), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
+					).Label(tr("查看节目单"))
+					epgCard.Children(func() {
+						if curOK {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
+									ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(aptvCoral))
+									ui.Text(tr("正在播放")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.58)), s.NoShrink(true), s.SingleLine(true))
+									ui.Text(curTitle).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+									if nextTitle == "" {
+										ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.36)), s.NoShrink(true))
 									}
 								})
-							}
-							if nextTitle != "" {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
-									ui.Box().Style(s.Width(6), s.Height(6)).Style(s.NoShrink(true))
-									ui.Text(tr("即将播放")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.46)), s.NoShrink(true), s.SingleLine(true))
-									ui.Text(nextTitle).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-									ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.36)), s.NoShrink(true))
-								})
-							}
-						})
-						epgCard.OnClick(func() {
-							focusPlayer()
-							a.notePlayerInteraction()
-							if a.hasPlayerCompanionWindows() {
-								a.openPlayerEPGWindow()
-							} else {
-								a.player.drawerTab = 1
-								a.player.drawerOpen = true
-								m.afterChromeMutation()
-							}
-						})
-					}
-				})
+								if curProg != nil && !curProg.Start.IsZero() && !curProg.Stop.IsZero() && curProg.Stop.After(curProg.Start) {
+									meter := ui.Box().Key("pw-hud-epg-meter").Style(s.Width(s.Fill), s.Height(2))
+									meter.Draw(func(pt *ui.Painter, r ui.Rect) {
+										rad := r.H / 2
+										pt.Fill(r, s.RGBA(255, 255, 255, 0.14), rad)
+										_, progress, _, _ := liveCapsuleEPGProgressLocalized(curProg, m.ui.guideNow.Peek(), tr)
+										if frac := float32(polishClamp01(progress)); frac > 0 {
+											pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: min(r.W, max(r.H, r.W*frac)), H: r.H}, aptvCoral, rad)
+										}
+									})
+									ui.Effect(func() { m.ui.guideNow.Get(); meter.Repaint() })
+								}
+							})
+						}
+						if nextTitle != "" {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
+								ui.Box().Style(s.Width(6), s.Height(6), s.NoShrink(true))
+								ui.Text(tr("即将播放")).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.46)), s.NoShrink(true), s.SingleLine(true))
+								ui.Text(nextTitle).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+								ui.Icon(lobeDisclosureChevron()).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.36)), s.NoShrink(true))
+							})
+						}
+					})
+					epgCard.OnClick(func() {
+						focusPlayer()
+						a.notePlayerInteraction()
+						if a.hasPlayerCompanionWindows() {
+							a.openPlayerEPGWindow()
+						} else {
+							a.player.drawerTab, a.player.drawerOpen = 1, true
+							m.afterChromeMutation()
+						}
+					})
+				}
 			})
-		}
+		})
 	})
 
 	// Subtitle overlay (sits cleanly above the bottom Liquid Glass 3-pill dock).
@@ -17044,16 +16372,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 		return m.dockInsetAt(m.w.size.Get().Width)
 	}
 	if paintControls {
-		// Subtle non-interactive bottom cinema scrim keeps smoked glass pills
-		// effortlessly readable over white subtitles or bright video edges.
-		ui.Box().Key("pw-bottom-scrim").Style(s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.Right(0), s.Height(92), s.Opacity(func() float32 { return m.ui.fade.Get() })).PassThrough(true).
-			Draw(func(pt *ui.Painter, r ui.Rect) {
-				pt.FillGradient(r, ui.LinearGradient{
-					Angle: 180,
-					From:  s.RGBA(0, 0, 0, 0),
-					To:    s.RGBA(0, 0, 0, 0.50),
-				}, 0)
-			})
+		cinemaGradientScrim("pw-bottom-scrim", false, 92, s.RGBA(0, 0, 0, 0), s.RGBA(0, 0, 0, 0.50), func() float32 { return m.ui.fade.Get() })
 		// The dock is a physical transport strip: play, seek and volume keep
 		// their left-to-right order under an RTL locale.
 		dockEl := ui.Row().Key("pw-overlay-dock").Style(s.Position(s.Absolute), s.Bottom(16), s.Left(dockInset), s.Right(dockInset), s.Align(s.Center), s.Gap(8), s.Opacity(func() float32 { return m.ui.fade.Get() })).Style(s.Direction(s.Horizontal)).Direction(ui.LeftToRight)
@@ -17138,9 +16457,8 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 								}
 							})
 							ui.Show(func() bool { return hoverLabel.Get() != "" }, func() {
-								tooltip := ui.Box().Key("pw-seek-hover-tip").Style(s.Position(s.Absolute), s.Left(func() float32 { return hoverLeft.Get() })).Style(s.Translate(0, -32)).PassThrough(true)
-								tooltip.Children(func() {
-									ui.Box().Style(s.Radius(8), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 10}).Children(func() {
+								ui.Box().Key("pw-seek-hover-tip").Style(s.Position(s.Absolute), s.Left(func() float32 { return hoverLeft.Get() }), s.Translate(0, -32)).PassThrough(true).Children(func() {
+									cinemaGlassCard("", 8, 10, nil, func() {
 										ui.Row().Style(s.Padding(3, 8), s.Radius(8), s.Background(s.RGBA(18, 22, 28, 0.86)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.16))).Children(func() {
 											ui.Text(func() string { return hoverLabel.Get() }).Style(s.FontSize(11), s.FontWeight(600), s.Font("monospace"), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 										})
@@ -17216,9 +16534,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							ui.Spacer()
 						}
 						if !nonLive {
-							ui.Box().Style(s.Padding(2, 7), s.Radius(999), s.NoShrink(true), s.Background(s.RGBA(255, 255, 255, 0.09)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.10))).Children(func() {
-								ui.Text("LIVE").Style(s.FontSize(10), s.FontWeight(600), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.86)), s.SingleLine(true))
-							})
+							cinemaPillBadge("LIVE", 10, 2, 7, 999, s.RGBA(255, 255, 255, 0.09), s.RGBA(255, 255, 255, 0.86), true, s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.10)))
 						}
 					}
 				})
@@ -17342,41 +16658,28 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 								menu.Item(tr("AI 双语翻译字幕")).Checked(bilingualSelected).OnClick(func() {
 									selectLiveAISubMode(3, bilingualSelected)
 								})
-								// APTV Ch. 8.5 & 8.6: translation controls are reachable
-								// mid-playback, without a trip through Settings.
 								menu.Separator()
 								translationEnabled := a.player.subtitleMode == 3 || (a.player.subtitleMode != 2 && a.settings.enableSubTranslation)
 								transModeLabel := tr(a.settings.subTranslationMode)
 								if !translationEnabled {
 									transModeLabel = tr("关闭")
 								}
-								menu.Submenu(tr("翻译模式")+localeColon(a.settings.language)+transModeLabel, func(sm *ui.Menu) {
-									sm.Item(tr("关闭")).Checked(!translationEnabled).OnClick(func() {
-										a.setSubtitleTranslationEnabled(false, pos)
-									})
+								colon := localeColon(a.settings.language)
+								menu.Submenu(tr("翻译模式")+colon+transModeLabel, func(sm *ui.Menu) {
+									sm.Item(tr("关闭")).Checked(!translationEnabled).OnClick(func() { a.setSubtitleTranslationEnabled(false, pos) })
 									for _, mode := range []string{"双语", "仅译文"} {
 										sm.Item(tr(mode)).Checked(translationEnabled && a.settings.subTranslationMode == mode).OnClick(func() {
 											a.setSubtitleTranslationMode(mode, pos)
 										})
 									}
 								})
-								menu.Submenu(tr("目标语言")+localeColon(a.settings.language)+tr(a.settings.subTargetLang), func(sm *ui.Menu) {
-									for _, lang := range subtitleTargetLanguageOptions {
-										sm.Item(tr(lang)).Checked(a.settings.subTargetLang == lang).OnClick(func() {
-											a.settings.subTargetLang = lang
-											a.applySubtitleMenuChange(pos)
-										})
-									}
-								})
-								menu.Submenu(tr("翻译服务商")+localeColon(a.settings.language)+tr(a.settings.subProvider), func(sm *ui.Menu) {
-									for _, prov := range subtitleProviderOptions {
-										sm.Item(tr(prov)).Checked(a.settings.subProvider == prov).OnClick(func() {
-											a.settings.subProvider = prov
-											a.applySubtitleMenuChange(pos)
-										})
-									}
-								})
-								menu.Submenu(tr("识别模型")+localeColon(a.settings.language)+tr(a.playerASRModelLabel()), func(sm *ui.Menu) {
+								addPlayerChoiceSubmenu(menu, tr("目标语言")+colon+tr(a.settings.subTargetLang), subtitleTargetLanguageOptions, tr,
+									func(lang string) bool { return a.settings.subTargetLang == lang },
+									func(lang string) { a.settings.subTargetLang = lang; a.applySubtitleMenuChange(pos) })
+								addPlayerChoiceSubmenu(menu, tr("翻译服务商")+colon+tr(a.settings.subProvider), subtitleProviderOptions, tr,
+									func(prov string) bool { return a.settings.subProvider == prov },
+									func(prov string) { a.settings.subProvider = prov; a.applySubtitleMenuChange(pos) })
+								menu.Submenu(tr("识别模型")+colon+tr(a.playerASRModelLabel()), func(sm *ui.Menu) {
 									sm.Item(tr("跟随设置") + " (" + tr(a.settings.asrModelName) + ")").Checked(a.channelASRModel(a.player.channel) == "").OnClick(func() {
 										a.setChannelASRModel(a.player.channel, "")
 										a.applySubtitleMenuChange(pos)
@@ -17520,15 +16823,10 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							}).ID("playback-speed")
 							if (a.isCurrentMediaFinite(effDur) && a.player.lookback == nil) || !a.isLiveUI() {
 								loopMode := playerLoopMode(a.settings.loopMode)
-								menu.Submenu(tr("循环模式")+localeColon(a.settings.language)+playerLoopModeLabel(loopMode, tr)+" (L)", func(lm *ui.Menu) {
-									for _, mode := range []string{"off", "single", "list"} {
-										lm.Item(playerLoopModeLabel(mode, tr)).Checked(loopMode == mode).OnClick(func() {
-											a.settings.loopMode = mode
-											a.applyPlayerLoopMode()
-											_ = a.persistUIState()
-										})
-									}
-								})
+								addPlayerChoiceSubmenu(menu, tr("循环模式")+localeColon(a.settings.language)+playerLoopModeLabel(loopMode, tr)+" (L)",
+									[]string{"off", "single", "list"}, func(mode string) string { return playerLoopModeLabel(mode, tr) },
+									func(mode string) bool { return loopMode == mode },
+									func(mode string) { a.settings.loopMode = mode; a.applyPlayerLoopMode(); _ = a.persistUIState() })
 								abRange := i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), playerABLoopRange(ex.abLoopA, ex.abLoopB))
 								abLabel := tr("A-B 循环")
 								if abRange != "" {
@@ -17659,9 +16957,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 				})
 			}
 
-			// Airy smoked Liquid Glass pill matches the HUD and bottom dock:
-			// blur on the outer wrapper, translucent fill + hairline rim inside.
-			ui.Box().Style(s.Radius(13), s.Overflow(s.Clip), s.NoShrink(true)).Material(glass.Blur{Radius: 20}).Children(func() {
+			cinemaGlassCard("", 13, 20, []s.Attr{s.NoShrink(true)}, func() {
 				toolbarEl := ui.Toolbar(func() {
 					if a.player.lookback != nil {
 						playerCinemaBluePill(tr("返回直播"), true, false, nil).OnClick(func() {
@@ -17965,7 +17261,7 @@ func (m *playerMount) buildGestureOSD(topOffset, hudWidth float32, buffering boo
 	top, right := m.gestureOSDPosition(topOffset, hudWidth, buffering)
 	ui.Show(func() bool { return m.ui.osdVisible.Get() }, func() {
 		ui.Box().Style(s.Position(s.Absolute), s.Top(top), s.Left(14), s.Right(right), s.Align(s.Center), s.Justify(s.Center), s.Opacity(func() float32 { return m.ui.osdAlpha.Get() })).PassThrough(true).Children(func() {
-			ui.Box().Key("pw-gesture-osd").Style(s.MaxWidth(280), s.Radius(16), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 14}).Children(func() {
+			cinemaGlassCard("pw-gesture-osd", 16, 14, []s.Attr{s.MaxWidth(280)}, func() {
 				ui.Row().Style(s.Height(30), s.Radius(15), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Background(s.RGBA(8, 10, 15, 0.82)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.14))).Role(ui.RoleStatus).Children(func() {
 					ui.Icon(func() *ui.SVG {
 						return playerGestureOSDIcon(playerGestureOSDKind(m.ui.osdKind.Get()), m.ui.osdProgress.Get())
@@ -17988,7 +17284,7 @@ func (m *playerMount) buildChannelZapOSD(topOffset, hudWidth float32, buffering 
 		return m.ui.zapDigits.Get() != "" || m.ui.zapPreview.Get() != ""
 	}, func() {
 		ui.Box().Style(s.Position(s.Absolute), s.Top(top), s.Left(14), s.Right(right), s.Align(s.Center), s.Justify(s.Center)).PassThrough(true).Children(func() {
-			ui.Box().Key("pw-channel-zap").Style(s.MaxWidth(s.Percent(100)), s.Radius(16), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 16}).Children(func() {
+			cinemaGlassCard("pw-channel-zap", 16, 16, []s.Attr{s.MaxWidth(s.Percent(100))}, func() {
 				ui.Row().Style(s.Padding(8, 14), s.Radius(16), s.Gap(12), s.Align(s.Center), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.16)),
 					s.Background(func() s.Color {
 						if m.ui.zapBad.Get() {
@@ -18097,12 +17393,8 @@ func (ex *playerExtraState) clearEPGSearchQuery() {
 		return
 	}
 	ex.epgSearchQuery = ""
-	if ex.epgSearchSig != nil && ex.epgSearchSig.Peek() != "" {
-		ex.epgSearchSig.Set("")
-	}
-	if ex.epgCompanionSearchSig != nil && ex.epgCompanionSearchSig.Peek() != "" {
-		ex.epgCompanionSearchSig.Set("")
-	}
+	setSigIfChanged(ex.epgSearchSig, "")
+	setSigIfChanged(ex.epgCompanionSearchSig, "")
 }
 
 // mountPlayerCompanionWindow builds one retained companion window (info, EPG
@@ -18293,38 +17585,26 @@ func (a *app) watchPlayerRevisions(mask uiChange, fn func()) {
 }
 
 func (a *app) watchPlayerDLNAReceiverSignal(sig *ui.Signal[bool]) {
-	a.watchPlayerRevisions(changeSettings|changePlayerChrome, func() {
-		if on := a.dlnaRecvRunning; sig.Peek() != on {
-			sig.Set(on)
-		}
-	})
+	a.watchPlayerRevisions(changeSettings|changePlayerChrome, func() { setSigIfChanged(sig, a.dlnaRecvRunning) })
 }
 
 func (a *app) watchPlayerDLNAVolumeSignal(sig *ui.Signal[float64]) {
-	a.watchPlayerRevisions(changePlayerChrome|changePlayerTransport|changeSettings, func() {
-		if v := a.player.dlnaVolume; sig.Peek() != v {
-			sig.Set(v)
-		}
-	})
+	a.watchPlayerRevisions(changePlayerChrome|changePlayerTransport|changeSettings, func() { setSigIfChanged(sig, a.player.dlnaVolume) })
 }
 
 func (a *app) watchPlayerDLNASeekSignal(sig *ui.Signal[float64]) {
 	a.watchPlayerRevisions(changePlayerChrome|changePlayerTransport, func() {
-		if !a.dlnaCastSeek.dragging && sig.Peek() != a.player.dlnaSeekPos {
-			sig.Set(a.player.dlnaSeekPos)
+		if !a.dlnaCastSeek.dragging {
+			setSigIfChanged(sig, a.player.dlnaSeekPos)
 		}
 	})
 }
 
 func (a *app) watchPlayerDLNACastDurationSignal(sig *ui.Signal[time.Duration]) {
 	a.watchPlayerRevisions(changePlayerChrome|changePlayerTransport, func() {
-		isVOD := false
-		if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
-			isVOD = true
-		}
-		if _, dur := a.activeDLNACastSeekWindow(isVOD, a.effectivePlayerDuration()); sig.Peek() != dur {
-			sig.Set(dur)
-		}
+		ch := a.activeRouteChannel()
+		_, dur := a.activeDLNACastSeekWindow(ch != nil && ch.IsMediaVOD(), a.effectivePlayerDuration())
+		setSigIfChanged(sig, dur)
 	})
 }
 
@@ -18908,7 +18188,7 @@ func (a *app) renderFusionCalibrationOverlay() {
 			}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.72)))
 			ui.Text(tr("左画面快按 → 键，右画面快按 ← 键")).Style(s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.82)))
 			ui.Text(tr("短按 100ms 精调 · 长按加速 · 回车保存")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+			cinemaActionRow(6, func() {
 				playerSmallBtn("pw-fusion-cal-minus", "-100", action.Default, func() { a.applyFusionCalibrationStep(-fusionCalStepMs, c.Now()) })
 				playerSmallBtn("pw-fusion-cal-plus", "+100", action.Default, func() { a.applyFusionCalibrationStep(fusionCalStepMs, c.Now()) })
 				playerSmallBtn("pw-fusion-cal-reset", tr("归零"), action.Filled, func() {
@@ -19044,19 +18324,10 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 		rowPadV = 9
 	}
 	renderGroupedRows := func(title string, rows [][2]string) {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			ui.Text(title).Style(s.FontSize(12), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
-			ui.Column().Style(s.Width(s.Fill), s.Radius(12), s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Of(s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary))
-			})).Children(func() {
+		cinemaDrawerShell(title, 5, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Radius(12), s.BorderWidth(1), playerCardSurface()).Children(func() {
 				for i, r := range rows {
-					if i > 0 {
-						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Padding(0, 12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }))
-					}
-					ui.Row().Style(s.Width(s.Fill), s.Padding(rowPadV, 12), s.Align(s.Center), s.Gap(12)).Children(func() {
-						ui.Text(r[0]).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }), s.Grow(1), s.NoShrink(true))
-						ui.Text(r[1]).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }), s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
-					})
+					cinemaMetricRow(r[0], r[1], rowPadV, i > 0)
 				}
 			})
 		})
@@ -19068,17 +18339,14 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 			return
 		}
 		splitFusion := isSplitFusionChannel(ch)
-		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-			title := tr("音频延迟 (ms)")
-			if splitFusion {
-				title = tr("音画同步校准 (FusionSync)")
-			}
-			ui.Text(title).Style(s.FontSize(12), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
+		title := tr("音频延迟 (ms)")
+		if splitFusion {
+			title = tr("音画同步校准 (FusionSync)")
+		}
+		cinemaDrawerShell(title, 5, func() {
 			controls := ui.Column().Style(s.Width(s.Fill), s.Gap(7))
 			if splitFusion {
-				controls.Style(s.Radius(12), s.BorderWidth(1), s.Padding(9, 12), theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary))
-				}))
+				controls.Style(s.Radius(12), s.BorderWidth(1), s.Padding(9, 12), playerCardSurface())
 			}
 			controls.Children(func() {
 				effOffset := a.player.audioOffsetM
@@ -19089,7 +18357,7 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 				if a.settings.homePodMode {
 					offsetLabel += fmt.Sprintf(tr("（含 HomePod -200ms，合计 %d ms）"), effOffset)
 				}
-				ui.Text(offsetLabel).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				ui.Text(offsetLabel).Style(s.FontSize(11.5), playerInkDesc())
 				if splitFusion {
 					driftMs := time.Duration(a.playerExtra().fusionDriftMs) * time.Millisecond
 					driftKind := player.FusionDriftUncalibrated
@@ -19098,21 +18366,19 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 					} else if a.player.audioOffsetM != 0 && driftMs == 0 {
 						driftKind = player.FusionDriftSynced
 					}
-					ui.Text(player.FormatFusionDriftLabel(driftKind, driftMs, a.player.audioOffsetM, tr)).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					ui.Text(player.FormatFusionDriftLabel(driftKind, driftMs, a.player.audioOffsetM, tr)).Style(s.FontSize(11), playerInkDesc())
 				}
 				if message := a.playerExtra().fusionCalSaveErr; message != "" {
-					ui.Text(message).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+					ui.Text(message).Style(s.FontSize(12), playerInkError())
 				}
 				adjustOffset := func(delta int) {
 					a.player.audioOffsetM = clampFusionAudioOffsetMs(a.player.audioOffsetM + delta)
 					a.saveFusionCalibrationOffset()
 					a.applyPlayerAudioOffset(true)
 					a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), a.player.audioOffsetM, a.settings.language)
-					// Republish so the Info companion (and the drawer) rebuild
-					// the offset label and the reset button's state.
 					a.publishUI(changePlayerChrome)
 				}
-				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				cinemaActionRow(6, func() {
 					playerSmallBtn("sync-minus", "-100", action.Default, func() { adjustOffset(-100) })
 					playerSmallBtn("sync-minus-25", "-25", action.Default, func() { adjustOffset(-25) })
 					playerSmallBtn("sync-reset", tr("归零"), action.Filled, func() {
@@ -19130,7 +18396,6 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		// Centered APTV capability pill row (matching 26-player-info.png).
 		var pills []string
 		if resCompact != "" {
 			pills = append(pills, i18n.IsolateDisplayLTR(lang, resCompact))
@@ -19151,15 +18416,14 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 		}
 		if len(pills) > 0 {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+				pillBg := theme.Style(func(tk *theme.Tokens) s.Attr {
+					if tk.Dark {
+						return s.Background(s.Hex("#3F3F46"))
+					}
+					return s.Background(s.Hex("#52525B"))
+				})
 				for _, p := range pills {
-					ui.Box().Style(s.Padding(3, 8), s.Radius(6), theme.Style(func(tk *theme.Tokens) s.Attr {
-						if tk.Dark {
-							return s.Background(s.Hex("#3F3F46"))
-						}
-						return s.Background(s.Hex("#52525B"))
-					})).Children(func() {
-						ui.Text(p).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-					})
+					cinemaPillBadge(p, 11, 3, 8, 6, s.Color{}, s.Hex("#FFFFFF"), false, pillBg)
 				}
 			})
 		}
@@ -19174,14 +18438,10 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 			videoRows = append(videoRows, [2]string{tr("动态范围"), dynamicRangeStr})
 		}
 		renderGroupedRows(tr("视频信息")+" 1", videoRows)
-
 		if !standalone {
 			renderAudioDelayControls()
 		}
-
-		audioRows := [][2]string{
-			{tr("编码格式"), audioCodecStr},
-		}
+		audioRows := [][2]string{{tr("编码格式"), audioCodecStr}}
 		if audioLayoutStr == "" {
 			audioRows = append(audioRows, [2]string{tr("声道数"), audioChannelsStr})
 		}
@@ -19190,7 +18450,6 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 			audioRows = append(audioRows, [2]string{tr("声道"), audioLayoutStr})
 		}
 		renderGroupedRows(tr("音频信息")+" 1", audioRows)
-
 		renderGroupedRows(tr("传输与线路"), [][2]string{
 			{tr("实时网速"), speedStr},
 			{tr("播放内核"), engineStr},
@@ -19199,22 +18458,18 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 		})
 
 		if a.player.metrics != nil && len(a.player.metrics.AudioTracks) > 0 {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-				ui.Text(tr("音频轨道")).Style(s.FontSize(12), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
-				ui.Column().Style(s.Width(s.Fill), s.Radius(12), s.BorderWidth(1), s.Padding(9, 12), s.Gap(6), theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary))
-				})).Children(func() {
+			cinemaDrawerShell(tr("音频轨道"), 5, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Radius(12), s.BorderWidth(1), s.Padding(9, 12), s.Gap(6), playerCardSurface()).Children(func() {
 					for i := range a.player.metrics.AudioTracks {
 						trackName := a.playerAudioTrackLabel(a.player.metrics, i, tr("音轨"))
-						row := ui.ButtonBase().Key("info-audio-track-"+strconv.Itoa(i)).Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(3, 4), s.Radius(6), s.Cursor(s.CursorPointer),
+						row := ui.ButtonBase().Key("info-audio-track-"+strconv.Itoa(i)).Style(
+							s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(3, 4), s.Radius(6), s.Cursor(s.CursorPointer),
 							theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(
-									s.Pressed(s.Background(tk.FillSecondary)),
-									s.Hover(s.Background(tk.FillTertiary)),
-								)
-							})).Label(trackName)
+								return s.Of(s.Pressed(s.Background(tk.FillSecondary)), s.Hover(s.Background(tk.FillTertiary)))
+							}),
+						).Label(trackName)
 						row.Children(func() {
-							ui.Text(trackName).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+							ui.Text(trackName).Style(s.FontSize(12), playerInkText(), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 							if i == a.player.audioTrackIdx {
 								lobeTag(tr("当前"), display.TagInfo, display.TagFilled)
 							}
@@ -19222,8 +18477,6 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 						row.OnClick(func() {
 							if i != a.player.audioTrackIdx {
 								a.selectPlayerAudioTrack(i)
-								// Republish so the Info companion's "当前" tag
-								// follows the choice even without a snapshot.
 								a.publishUI(changePlayerChrome)
 							}
 						})
@@ -19231,7 +18484,6 @@ func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 				})
 			})
 		}
-
 		if standalone {
 			renderAudioDelayControls()
 		}
@@ -19276,23 +18528,51 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 	dayList := make([]epgDayMeta, 0, 8)
 	buckets := make(map[string][]int, 8)
 	var undated []int
+	var curDayStart, curNextDayStart time.Time
+	var curDayKey string
+	var curBucket []int
+	flushBucket := func() {
+		if curDayKey != "" {
+			buckets[curDayKey] = curBucket
+		}
+	}
 	for i, prog := range progs {
 		if prog.Start.IsZero() {
 			undated = append(undated, i)
 			continue
 		}
+		if curDayKey != "" && !prog.Start.Before(curDayStart) && prog.Start.Before(curNextDayStart) &&
+			(!effStops[i].After(prog.Start) || !curNextDayStart.Before(effStops[i])) {
+			curBucket = append(curBucket, i)
+			continue
+		}
+		flushBucket()
+		first := true
 		for day := range epg.ProgrammeCivilDays(prog.Start, effStops[i], time.Local) {
+			y, m, d := day.Date()
 			dk := day.Format(time.DateOnly)
-			if len(buckets[dk]) == 0 {
+			b := buckets[dk]
+			if len(b) == 0 {
 				wd := formatAPTVEPGWeekday(day.Weekday(), tr)
 				if dk == todayKey {
 					wd = tr("今日")
 				}
 				dayList = append(dayList, epgDayMeta{key: dk, dayNum: day.Format("02"), weekday: wd})
 			}
-			buckets[dk] = append(buckets[dk], i)
+			b = append(b, i)
+			buckets[dk] = b
+			if first {
+				first = false
+				curDayStart = day
+				curNextDayStart = time.Date(y, m, d+1, 0, 0, 0, 0, time.Local)
+				curDayKey = dk
+				curBucket = b
+			} else if dk == curDayKey {
+				curBucket = b
+			}
 		}
 	}
+	flushBucket()
 	if len(undated) > 0 {
 		for dk, idxs := range buckets {
 			buckets[dk] = mergeSortedEPGIndices(idxs, undated)
@@ -19301,17 +18581,86 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 
 	ex.epgFilterKey = playerEPGFilterKey{}
 	ex.epgFilteredIndices = nil
+	if ex.epgLowerResult != res || ex.epgLowerLen != len(progs) {
+		ex.epgLowerResult = nil
+		ex.epgLowerLen = 0
+		ex.epgLowerCombined = nil
+		ex.epgLowerTitles = nil
+		ex.epgLowerDescs = nil
+	}
 	ex.epgCacheResult = res
 	ex.epgCacheLen = len(progs)
 	ex.epgCacheLang = lang
 	ex.epgCacheZone = time.Local
 	ex.epgRowTimes = make([]epgRowTimeLabels, len(progs))
-	occurrences := make(map[string]int, len(progs))
+	appendFastQuote := func(dst []byte, s string) []byte {
+		for j := 0; j < len(s); j++ {
+			c := s[j]
+			if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+				return strconv.AppendQuote(dst, s)
+			}
+		}
+		dst = append(dst, '"')
+		dst = append(dst, s...)
+		return append(dst, '"')
+	}
+	sortedStarts := true
+	var prevNano int64
 	for i, p := range progs {
-		base := fmt.Sprintf("%q/%d/%q", p.ChannelID, p.Start.UnixNano(), p.Title)
-		occurrence := occurrences[base]
-		occurrences[base]++
-		ex.epgRowTimes[i].key = base + "/" + strconv.Itoa(occurrence)
+		ns := p.Start.UnixNano()
+		if i > 0 && ns < prevNano {
+			sortedStarts = false
+			break
+		}
+		prevNano = ns
+	}
+	type epgRowOccKey struct {
+		channelID string
+		startNano int64
+		title     string
+	}
+	var occurrences map[epgRowOccKey]int
+	if !sortedStarts {
+		occurrences = make(map[epgRowOccKey]int, len(progs))
+	}
+	var keyArena strings.Builder
+	keyArena.Grow(len(progs) * 40)
+	keyStarts := make([]int, len(progs)+1)
+	var scratch []byte
+	runStart := 0
+	var runNano int64
+	for i, p := range progs {
+		ns := p.Start.UnixNano()
+		occurrence := 0
+		if sortedStarts {
+			if i == 0 || ns != runNano {
+				runStart = i
+				runNano = ns
+			} else {
+				for j := runStart; j < i; j++ {
+					if progs[j].ChannelID == p.ChannelID && progs[j].Title == p.Title {
+						occurrence++
+					}
+				}
+			}
+		} else {
+			occKey := epgRowOccKey{channelID: p.ChannelID, startNano: ns, title: p.Title}
+			occurrence = occurrences[occKey]
+			occurrences[occKey] = occurrence + 1
+		}
+		scratch = appendFastQuote(scratch[:0], p.ChannelID)
+		scratch = append(scratch, '/')
+		scratch = strconv.AppendInt(scratch, ns, 10)
+		scratch = append(scratch, '/')
+		scratch = appendFastQuote(scratch, p.Title)
+		scratch = append(scratch, '/')
+		scratch = strconv.AppendInt(scratch, int64(occurrence), 10)
+		keyArena.Write(scratch)
+		keyStarts[i+1] = keyArena.Len()
+	}
+	allKeys := keyArena.String()
+	for i := range progs {
+		ex.epgRowTimes[i].key = allKeys[keyStarts[i]:keyStarts[i+1]]
 	}
 	ex.epgCacheToday = todayKey
 	ex.epgDays = dayList
@@ -19467,32 +18816,15 @@ func (a *app) renderPlayerEPGDays(dayList []epgDayMeta, dayBuckets map[string][]
 				} else {
 					dayBtn.Style(s.Grow(1)).Style(s.MinWidth(0)).Style(s.MaxWidth(64))
 				}
-				numColor := func(tk *theme.Tokens) s.Color {
-					if selected {
-						return s.Hex("#FFFFFF")
-					}
-					return tk.TextHeading
-				}
-				subColor := func(tk *theme.Tokens) s.Color {
-					if selected {
-						return s.Hex("#FFFFFF")
-					}
-					return tk.TextDescription
-				}
-				if selected {
-					dayBtn.Style(s.Background(s.Hex("#D11F46")))
-				} else {
-					dayBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Hover(s.Background(tk.FillTertiary))
-					}))
-				}
 				dayBtn.Children(func() {
-					ui.Text(dm.dayNum).Style(s.FontSize(16), s.FontWeight(700), theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.TextColor(numColor(tk))
-					}), s.SingleLine(true))
-					ui.Text(dm.weekday).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.TextColor(subColor(tk))
-					}), s.SingleLine(true))
+					dayInk := func(fallback func(*theme.Tokens) s.Color) s.Attr {
+						if selected {
+							return s.TextColor(s.Hex("#FFFFFF"))
+						}
+						return playerInk(fallback)
+					}
+					ui.Text(dm.dayNum).Style(s.FontSize(16), s.FontWeight(700), dayInk(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true))
+					ui.Text(dm.weekday).Style(s.FontSize(11), dayInk(func(tk *theme.Tokens) s.Color { return tk.TextDescription }), s.SingleLine(true))
 				})
 				dayBtn.OnClick(func() {
 					a.selectPlayerEPGDay(dm.key, todayKey, len(dayBuckets[dm.key]) > 0, diy)
@@ -19897,12 +19229,11 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				}
 				if emptyDay {
 					emptyCard := func(key string, children func()) {
-						ui.Column().Key(key).Style(s.Width(s.Fill), s.Radius(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }), s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }), s.Padding(20, 14), s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(children)
+						ui.Column().Key(key).Style(s.Width(s.Fill), s.Radius(12), s.BorderWidth(1), playerCardSurface(), s.Padding(20, 14), s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(children)
 					}
 					if searchNorm != "" {
 						emptyCard("epg-empty-search", func() {
-							ui.Textf(tr("未找到包含「%s」的节目"), strings.TrimSpace(searchSig.Peek())).
-								Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+							ui.Textf(tr("未找到包含「%s」的节目"), strings.TrimSpace(searchSig.Peek())).Style(s.FontSize(12.5), playerInkDesc())
 							playerSmallBtn("epg-search-clear", tr("清除搜索"), action.Default, func() { searchSig.Set("") })
 						})
 						return
@@ -19912,7 +19243,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 						msg = tr("正在拉取 EPG...")
 					}
 					emptyCard("epg-empty-day", func() {
-						ui.Text(msg).Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+						ui.Text(msg).Style(s.FontSize(12.5), playerInkDesc())
 					})
 					return
 				}
@@ -19941,22 +19272,20 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				}
 				rowBox := ui.Column().Key("epg-prog-"+rowKey).Style(
 					s.Width(s.Fill), s.Padding(10, 12), s.Gap(5),
-					s.Radius(topRad, topRad, botRad, botRad), s.BorderWidth(1, 1, botBorder, 1),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+					s.Radius(topRad, topRad, botRad, botRad), s.BorderWidth(1, 1, botBorder, 1), playerCardSurface(),
 				)
 				epgStateInk := func(liveStatus bool) s.Attr {
-					return theme.Style(func(tk *theme.Tokens) s.Attr {
+					return playerInk(func(tk *theme.Tokens) s.Color {
 						if isLive {
 							if liveStatus {
-								return s.TextColor(playerEPGLiveStatusInkFor(tk))
+								return playerEPGLiveStatusInkFor(tk)
 							}
-							return s.TextColor(aptvCoral)
+							return aptvCoral
 						}
 						if isPast {
-							return s.TextColor(tk.TextDescription)
+							return tk.TextDescription
 						}
-						return s.TextColor(tk.TextSecondary)
+						return tk.TextSecondary
 					})
 				}
 				rowBox.Children(func() {
@@ -19966,7 +19295,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
-								ui.Text(prog.Title).Style(s.FontSize(13), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }), s.Grow(1), s.MinWidth(0), s.MaxLines(2))
+								ui.Text(prog.Title).Style(s.FontSize(13), s.FontWeight(600), playerInkHeading(), s.Grow(1), s.MinWidth(0), s.MaxLines(2))
 								ui.Row().Style(s.Width(statusSlotW), s.NoShrink(true), s.Align(s.Center), s.Justify(s.End), s.Gap(5)).Children(func() {
 									status, weight := tr("未播放"), 400
 									switch {
@@ -19982,10 +19311,10 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 								})
 							})
 							if labels.meta != "" {
-								ui.Text(labels.meta).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
+								ui.Text(labels.meta).Style(s.FontSize(11), playerInkDesc(), s.SingleLine(true))
 							}
 							if prog.Desc != "" {
-								ui.Text(prog.Desc).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+								ui.Text(prog.Desc).Style(s.FontSize(11), playerInkDesc())
 							}
 							catchupEligible := func(at time.Time) bool {
 								if !canCatchup || prog.Start.IsZero() || prog.Start.After(at) {
@@ -20002,11 +19331,9 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 								ui.Show(func() bool {
 									return hasCalAction || (mayEverCatchup && catchupEligible(epgNowSig.Get()))
 								}, func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+									cinemaActionRow(6, func() {
 										if mayEverCatchup {
-											ui.Show(func() bool {
-												return catchupEligible(epgNowSig.Get())
-											}, func() {
+											ui.Show(func() bool { return catchupEligible(epgNowSig.Get()) }, func() {
 												playerSmallBtn("epg-replay-"+rowKey, tr("回看"), action.Filled, func() {
 													if a.startCatchupPlaybackWithEffectiveStop(prog, effStop) {
 														a.noteLaunchIntent()
@@ -20024,9 +19351,6 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 											})
 										}
 										if hasCalAction {
-											// A calendar-only row flushes its label with the
-											// title and meta lines; beside 回看/拷贝 it keeps
-											// its hover padding.
 											calBtn := ui.ButtonBase().Key("epg-cal-"+rowKey).Style(
 												s.Padding(func() s.Edges {
 													padRight, padLeft := float32(6), float32(0)
@@ -20039,12 +19363,10 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 													return s.Pad(2, padRight, 2, padLeft)
 												}),
 												s.Radius(5), s.Cursor(s.CursorPointer),
-												theme.Style(func(tk *theme.Tokens) s.Attr {
-													return s.Hover(s.Background(tk.FillTertiary))
-												}),
+												theme.Style(func(tk *theme.Tokens) s.Attr { return s.Hover(s.Background(tk.FillTertiary)) }),
 											).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
 											calBtn.Children(func() {
-												ui.Text(tr("加日历")).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+												ui.Text(tr("加日历")).Style(s.FontSize(11), playerInkDesc())
 											})
 											calBtn.OnClick(func() {
 												chName := ""
@@ -20116,13 +19438,113 @@ func playerEPGLiveStatusInkFor(tk *theme.Tokens) s.Color {
 	return s.Hex("#C51842")
 }
 
+func asciiLowerIfNeeded(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func (ex *playerExtraState) ensureEPGLowerCache(progs []epg.Programme) (combined, titles, descs []string) {
+	if ex.epgCacheResult != nil && ex.epgCacheLen == len(progs) &&
+		ex.epgLowerResult == ex.epgCacheResult && ex.epgLowerLen == len(progs) &&
+		len(ex.epgLowerCombined) == len(progs) {
+		return ex.epgLowerCombined, ex.epgLowerTitles, ex.epgLowerDescs
+	}
+	titles = make([]string, len(progs))
+	descs = make([]string, len(progs))
+	combined = make([]string, len(progs))
+	var arena strings.Builder
+	totalBytes := 0
+	for _, p := range progs {
+		totalBytes += len(p.Title) + len(p.Desc) + 1
+	}
+	arena.Grow(totalBytes)
+	titleOffs := make([]int, len(progs)*3)
+	for i, p := range progs {
+		tStart := arena.Len()
+		arena.WriteString(asciiLowerIfNeeded(p.Title))
+		tEnd := arena.Len()
+		if p.Desc != "" {
+			arena.WriteByte(0)
+			arena.WriteString(asciiLowerIfNeeded(p.Desc))
+		}
+		dEnd := arena.Len()
+		titleOffs[i*3] = tStart
+		titleOffs[i*3+1] = tEnd
+		titleOffs[i*3+2] = dEnd
+	}
+	buf := arena.String()
+	for i := range progs {
+		tStart, tEnd, dEnd := titleOffs[i*3], titleOffs[i*3+1], titleOffs[i*3+2]
+		titles[i] = buf[tStart:tEnd]
+		if dEnd > tEnd {
+			descs[i] = buf[tEnd+1 : dEnd]
+		}
+		combined[i] = buf[tStart:dEnd]
+	}
+	if ex.epgCacheResult != nil && ex.epgCacheLen == len(progs) {
+		ex.epgLowerResult = ex.epgCacheResult
+		ex.epgLowerLen = len(progs)
+		ex.epgLowerCombined = combined
+		ex.epgLowerTitles = titles
+		ex.epgLowerDescs = descs
+	}
+	return combined, titles, descs
+}
+
 func (ex *playerExtraState) filteredEPGProgrammeIndices(day string, progs []epg.Programme, dayIndices []int, allRows bool, query string) []int {
 	key := playerEPGFilterKey{result: ex.epgCacheResult, length: ex.epgCacheLen, day: day, allRows: allRows, query: query}
 	if ex.epgFilterKey != key {
 		ex.epgFilterKey = key
-		ex.epgFilteredIndices = filterEPGProgrammeIndices(progs, dayIndices, allRows, query)
+		if query == "" {
+			ex.epgFilteredIndices = filterEPGProgrammeIndices(progs, dayIndices, allRows, "")
+		} else {
+			combined, lowerTitles, lowerDescs := ex.ensureEPGLowerCache(progs)
+			ex.epgFilteredIndices = filterEPGProgrammeIndicesLowered(combined, lowerTitles, lowerDescs, dayIndices, allRows, query)
+		}
 	}
 	return ex.epgFilteredIndices
+}
+
+func filterEPGProgrammeIndicesLowered(combined, lowerTitles, lowerDescs []string, dayIndices []int, allRows bool, queryLower string) []int {
+	n := len(combined)
+	hasNul := strings.IndexByte(queryLower, 0) >= 0
+	if allRows {
+		out := make([]int, 0, min(n, 128))
+		if !hasNul {
+			for i := range n {
+				if strings.Contains(combined[i], queryLower) {
+					out = append(out, i)
+				}
+			}
+			return out
+		}
+		for i := range n {
+			if strings.Contains(lowerTitles[i], queryLower) || strings.Contains(lowerDescs[i], queryLower) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	out := make([]int, 0, min(len(dayIndices), 64))
+	if !hasNul {
+		for _, i := range dayIndices {
+			if i >= 0 && i < n && strings.Contains(combined[i], queryLower) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	for _, i := range dayIndices {
+		if i >= 0 && i < n && (strings.Contains(lowerTitles[i], queryLower) || strings.Contains(lowerDescs[i], queryLower)) {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // filterEPGProgrammeIndices filters the displayed day's programme indices by a
@@ -20239,7 +19661,7 @@ func (a *app) renderEPGDiagnosticsCard() {
 	tr := i18n.Translator(a.settings.language)
 	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key("card-epg-diag").Style(s.Width(s.Fill), s.Padding(10), s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Text(tr("EPG 加载诊断详情")).Style(s.FontSize(13), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }), s.Grow(1), s.MinWidth(0))
+			ui.Text(tr("EPG 加载诊断详情")).Style(s.FontSize(13), s.FontWeight(600), playerInkHeading(), s.Grow(1), s.MinWidth(0))
 			playerSmallBtn("epg-diag-close", tr("关闭"), action.Text, func() {
 				a.player.epgDiagOpen = false
 				a.playerExtra().guideRev++
@@ -20247,47 +19669,46 @@ func (a *app) renderEPGDiagnosticsCard() {
 			})
 		})
 		if a.player.epgLoading {
-			ui.Text(tr("重新加载中...")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Info) }))
+			ui.Text(tr("重新加载中...")).Style(s.FontSize(11.5), playerInk(func(tk *theme.Tokens) s.Color { return tk.Info }))
 		}
 		if a.player.epgResult == nil {
 			if !a.player.epgLoading {
-				ui.Text(tr("暂无 EPG 诊断记录")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+				ui.Text(tr("暂无 EPG 诊断记录")).Style(s.FontSize(11.5), playerInkDesc())
 			}
 			return
 		}
 		if a.player.epgResult.MatchField != "" {
-			ui.Textf(tr("命中字段：%s = %s"), a.player.epgResult.MatchField, a.player.epgResult.MatchValue).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Success) }))
+			ui.Textf(tr("命中字段：%s = %s"), a.player.epgResult.MatchField, a.player.epgResult.MatchValue).Style(s.FontSize(11.5), playerInk(func(tk *theme.Tokens) s.Color { return tk.Success }))
 		}
 		var matchedEarlier, hasSucceededAttempt, hasFailedAttempt bool
 		for i, att := range a.player.epgResult.Attempts {
 			state := epgAttemptStateLabelForLang(a.settings.language, a.player.epgLoading, att, matchedEarlier)
-			pickStateColor := func(tk *theme.Tokens) s.Color { return tk.TextDescription }
+			stateInk := playerInkDesc()
 			switch {
 			case a.player.epgLoading:
-				pickStateColor = func(tk *theme.Tokens) s.Color { return tk.Info }
+				stateInk = playerInk(func(tk *theme.Tokens) s.Color { return tk.Info })
 			case att.Attempted && att.Success:
-				pickStateColor = func(tk *theme.Tokens) s.Color { return tk.Success }
+				stateInk = playerInk(func(tk *theme.Tokens) s.Color { return tk.Success })
 				matchedEarlier, hasSucceededAttempt = true, true
 			case att.Attempted:
-				pickStateColor = func(tk *theme.Tokens) s.Color { return tk.Error }
+				stateInk = playerInkError()
 				hasFailedAttempt = true
 			}
-			colorPick := pickStateColor
 			layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).Key("epg-att-"+strconv.Itoa(i)).Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4)).Children(func() {
-				ui.Text(epg.RedactURL(att.SourceURL)).Style(s.Width(s.Fill), s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-				ui.Text(state).Style(s.Width(s.Fill), s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(colorPick(tk)) }))
+				ui.Text(epg.RedactURL(att.SourceURL)).Style(s.Width(s.Fill), s.FontSize(11.5), playerInkText())
+				ui.Text(state).Style(s.Width(s.Fill), s.FontSize(11.5), stateInk)
 			})
 		}
 		if !a.player.epgLoading && len(a.player.epgResult.Programs) == 0 && hasFailedAttempt && !hasSucceededAttempt {
 			layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).Key("epg-diag-hints").Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4)).Children(func() {
-				ui.Text(tr("排查建议")).Style(s.FontSize(11.5), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) }))
-				for _, hint := range []string{
+				ui.Text(tr("排查建议")).Style(s.FontSize(11.5), s.FontWeight(600), playerInk(func(tk *theme.Tokens) s.Color { return tk.Warning }))
+				for _, hint := range [...]string{
 					tr("1. 核对频道 tvg-id / tvg-name 与 EPG 节目单是否一致"),
 					tr("2. 检查 EPG 地址可达性与网络代理配置"),
 					tr("3. 核对系统时间与时区设置是否正确"),
 					tr("4. 点击「刷新」强制重建 EPG 缓存"),
 				} {
-					ui.Text(hint).Style(s.FontSize(10.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					ui.Text(hint).Style(s.FontSize(10.5), playerInkDesc())
 				}
 			})
 		}
@@ -20813,9 +20234,9 @@ func playerDrawerSelectCard(key, label, sublabel string, padY, padX float32, sel
 	}
 	row.Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(500), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }), s.SingleLine(true))
+			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(500), playerInkText(), s.SingleLine(true))
 			if sublabel != "" {
-				ui.Text(sublabel).Style(s.FontSize(10.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
+				ui.Text(sublabel).Style(s.FontSize(10.5), playerInkDesc(), s.SingleLine(true))
 			}
 		})
 		trailing()
@@ -20830,7 +20251,7 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 	probeSlotIdxs := changeSlotIndices(changeSettings | changePlayerChrome)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		if len(routes) == 0 {
-			ui.Text(tr("暂无可用线路")).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			ui.Text(tr("暂无可用线路")).Style(s.FontSize(13), playerInkDesc())
 			return
 		}
 		observeProbeDeps := func() {
@@ -20838,7 +20259,7 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 			_ = a.readSlotSum(probeSlotIdxs)
 		}
 		ui.Row().Key("pw-routes-header").Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Textf(tr("共 %d 条线路"), len(routes)).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+			ui.Textf(tr("共 %d 条线路"), len(routes)).Style(s.FontSize(12), playerInkSecondary(), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			ui.DynamicOn(func() playerRoutesHeaderView {
 				observeProbeDeps()
 				cfg := a.findConfigByID(a.player.configID)
@@ -20846,8 +20267,7 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 				anyProbing := false
 				if delayEnabled {
 					for _, route := range routes {
-						t := a.playerRouteProbeTarget(cfg, route)
-						if t.key != "" && a.previewMgr.LatencyPending(t.key) {
+						if t := a.playerRouteProbeTarget(cfg, route); t.key != "" && a.previewMgr.LatencyPending(t.key) {
 							anyProbing = true
 							break
 						}
@@ -20888,7 +20308,7 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 				if selected {
 					lobeTag(tr("当前"), display.TagInfo, display.TagSolid).Style(s.NoShrink(true))
 				} else {
-					ui.Text(tr("切换")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }), s.NoShrink(true), s.SingleLine(true))
+					ui.Text(tr("切换")).Style(s.FontSize(11.5), playerInkSecondary(), s.NoShrink(true), s.SingleLine(true))
 				}
 			}, func() {
 				a.saveActivePlaybackProgress()
@@ -21115,22 +20535,22 @@ func (a *app) renderPlayerChannelListDrawer(w *windowSignals) {
 			ex.filterFocused = ex.filterInputEl.Focused() || ex.filterInputEl.FocusWithin()
 		})
 		if len(a.player.playlist) == 0 {
-			ui.Text(tr("暂无频道列表")).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			ui.Text(tr("暂无频道列表")).Style(s.FontSize(13), playerInkDesc())
 			return
 		}
-		// The filter lives outside the list's own rebuild: typing narrows the
-		// rows without remounting (and blurring) the input, so the empty state
-		// follows the filter signal instead of the build-time value.
 		ui.Show(func() bool {
 			return len(a.playerChannelListVisibleFor(w.player.channelFilter.Get())) == 0
 		}, func() {
-			ui.Text(tr("未找到匹配频道")).Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+			ui.Text(tr("未找到匹配频道")).Style(s.FontSize(12.5), playerInkDesc())
 		})
 		playlist := a.player.playlist
 		chList := ui.List(func() []int {
 			return a.playerChannelListVisibleFor(w.player.channelFilter.Get())
 		}, func(idx int) string {
 			if idx >= 0 && idx < len(playlist) {
+				if id := playlist[idx].EntryID(); id != "" {
+					return id
+				}
 				return playlist[idx].Key()
 			}
 			return ""
@@ -21157,7 +20577,7 @@ func (a *app) renderPlayerChannelListDrawer(w *windowSignals) {
 					}
 					lobeTag(label, display.TagInfo, display.TagSolid).Style(s.NoShrink(true))
 				} else {
-					ui.Text(tr("播放")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }), s.NoShrink(true), s.SingleLine(true))
+					ui.Text(tr("播放")).Style(s.FontSize(11.5), playerInkSecondary(), s.NoShrink(true), s.SingleLine(true))
 				}
 			}, func() {
 				a.switchPlayerChannel(idx-a.player.playlistIdx, false)
@@ -21209,7 +20629,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 	}
 	if !standalone {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-			ui.Text(tr("DLNA 投屏设备")).Style(s.FontSize(15), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+			ui.Text(tr("DLNA 投屏设备")).Style(s.FontSize(15), s.FontWeight(600), playerInkHeading(), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			renderRescan()
 			playerSmallBtn("pw-dlna-close", tr("关闭"), action.Text, func() {
 				a.cancelDLNADiscovery()
@@ -21226,21 +20646,18 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 		if standalone {
 			return ui.Column().Style(s.Width(s.Fill))
 		}
-		return layout.Block(layout.BlockProps{Variant: variant}).Style(s.Width(s.Fill)).Style(s.Padding(padY, padX))
+		return layout.Block(layout.BlockProps{Variant: variant}).Style(s.Width(s.Fill), s.Padding(padY, padX))
 	}
 
-	// 投屏选项 section: relay switch plus the live cast status and its transports.
 	castOptionsBody := func() {
 		castSection(layout.BlockFilled, 10, 12).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text(tr("增强投屏（中继转封装）")).Style(s.FontSize(13), s.FontWeight(500), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }), s.Grow(1), s.MinWidth(0))
+				ui.Text(tr("增强投屏（中继转封装）")).Style(s.FontSize(13), s.FontWeight(500), playerInkText(), s.Grow(1), s.MinWidth(0))
 				enhSig := ui.NewSignal(a.player.dlnaEnhanced)
 				enhSw := choice.Switch(enhSig, choice.SwitchProps{})
 				enhSw.Key("pw-dlna-enhanced").Label(tr("增强投屏（中继转封装）"))
 				enhSw.OnChange(func() {
 					a.player.dlnaEnhanced = enhSig.Peek()
-					// The non-HTTP warning and the relay-owned notice are
-					// projected into this body: republish so they follow.
 					a.publishUI(changePlayerChrome)
 				})
 			})
@@ -21259,10 +20676,10 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 			}
 			status.Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(tr("正在投屏：")+st.DeviceName).Style(s.FontSize(13), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }), s.Grow(1), s.MinWidth(0))
+					ui.Text(tr("正在投屏：")+st.DeviceName).Style(s.FontSize(13), s.FontWeight(600), playerInkHeading(), s.Grow(1), s.MinWidth(0))
 					lobeTag(tr(dlnaCastStateLabel(st.State)), display.TagInfo, display.TagSolid)
 				})
-				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				cinemaActionRow(6, func() {
 					playerSmallBtn("dlna-play", tr("播放"), action.Default, func() {
 						if !controlsDisabled {
 							a.runDLNACommandAsync("投屏播放", a.dlnaCtrl.Play, nil)
@@ -21285,7 +20702,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 						}
 					}).Disabled(controlsDisabled)
 					playerSmallBtn("dlna-stop", tr("停止投屏"), action.Default, a.stopDLNACastAsync).
-						Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })).Disabled(st.State == dlna.CastStopping || a.dlnaCtrl == nil)
+						Style(playerInkError()).Disabled(st.State == dlna.CastStopping || a.dlnaCtrl == nil)
 					openHome := a.activeCastDeviceIsOpenHome(st.DeviceID)
 					preloadTip := tr("让投屏设备提前准备播放列表中的下一个频道")
 					if openHome {
@@ -21298,7 +20715,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 					}).Tooltip(preloadTip).Disabled(controlsDisabled || len(a.player.playlist) < 2 || openHome)
 				})
 				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-					ui.Text(tr("音量")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					ui.Text(tr("音量")).Style(s.FontSize(11.5), playerInkDesc())
 					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 						volSig := ui.NewSignal(a.player.dlnaVolume)
 						a.watchPlayerDLNAVolumeSignal(volSig)
@@ -21316,25 +20733,15 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 				castSeekable, castDur := a.activeDLNACastSeekWindow(isVOD, dur)
 				if castSeekable && castDur > 0 {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-						ui.Text(tr("进度")).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+						ui.Text(tr("进度")).Style(s.FontSize(11.5), playerInkDesc())
 						seekSig := ui.NewSignal(a.player.dlnaSeekPos)
 						a.watchPlayerDLNASeekSignal(seekSig)
-						// The duration is projected, not structural: a renderer
-						// correcting 10:00 to 10:01 updates this readout (and the
-						// seek target) without remounting the slider mid-drag.
 						durSig := ui.NewSignal(castDur)
 						a.watchPlayerDLNACastDurationSignal(durSig)
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							// playerCastStructureKey carries trackGen, so every track
-							// gets its own freshly mounted dlna-seek slider. Record the
-							// generation this slider was mounted for: a change event
-							// from a slider mounted for another track must never seek.
 							mountedTrackGen := a.dlnaCastSeek.trackGen
 							seekSl := choice.Slider(seekSig, choice.SliderProps{Min: 0, Max: 1, Disabled: controlsDisabled})
 							seekSl.Key("dlna-seek").Label(tr("进度"))
-							// The renderer's polled position projects into the slider;
-							// while the user drags it, the projection must wait so the
-							// thumb never fights the pointer.
 							seekSl.OnPress(func(down bool) {
 								a.dlnaCastSeek.dragging = down
 								if down {
@@ -21342,36 +20749,14 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 								}
 							})
 							seekSl.OnChange(func() {
-								if controlsDisabled {
-									return
-								}
-								// A change belongs to the track this slider was mounted
-								// for. Once the renderer advances, the track generation
-								// changes and the panel remounts this slider; a change
-								// event from the retired slider (a held pointer's move
-								// before the new panel paints, or a recycled widget)
-								// must never seek the new track.
-								if mountedTrackGen != a.dlnaCastSeek.trackGen {
-									return
-								}
-								// A held drag pressed on another track must not seek
-								// either. Keyboard changes (the arrows, Home and End)
-								// come with no press, so the mounted generation above
-								// alone admits them; requiring a drag here would reject
-								// them.
-								if a.dlnaCastSeek.dragging && a.dlnaCastSeek.dragGen != a.dlnaCastSeek.trackGen {
+								if controlsDisabled || mountedTrackGen != a.dlnaCastSeek.trackGen ||
+									(a.dlnaCastSeek.dragging && a.dlnaCastSeek.dragGen != a.dlnaCastSeek.trackGen) {
 									return
 								}
 								a.player.dlnaSeekPos = seekSig.Peek()
-								// Seek against the live duration: it is not part of
-								// the panel's key anymore, so the value captured at
-								// mount may be a renderer report or two behind.
 								_, liveDur := a.activeDLNACastSeekWindow(isVOD, dur)
 								a.queueDLNASeekAsync(time.Duration(seekSig.Peek() * float64(liveDur)))
 							})
-							// Defense in depth: unmounting this slider mid-drag
-							// (modal closed, panel remounted) can never strand the
-							// drag gate and block renderer position polls forever.
 							ui.OnCleanup(func() {
 								a.dlnaCastSeek.dragging = false
 								a.dlnaCastSeek.dragChanged = false
@@ -21380,7 +20765,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 						ui.Text(func() string {
 							d := durSig.Get()
 							return formatMediaTimeReadout(time.Duration(seekSig.Get()*float64(d)), d)
-						}).Style(s.FontSize(11.5), s.Font("monospace"), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.NoShrink(true), s.SingleLine(true))
+						}).Style(s.FontSize(11.5), s.Font("monospace"), playerInkDesc(), s.NoShrink(true), s.SingleLine(true))
 					})
 				} else {
 					a.dlnaCastSeek.dragging = false
@@ -21388,11 +20773,6 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 				}
 			})
 		}
-		// Proactive guidance before the user hits a failed cast: a non-HTTP source
-		// cannot be pulled by a renderer, and the enhanced relay owns the stream
-		// for as long as the cast runs. The banners key on their own generation:
-		// a warning or error arriving while the user drags a slider remounts
-		// this subtree alone.
 		ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
 			st := a.player.dlnaStatus
 			castActive := st.State != "" && st.State != dlna.CastIdle
@@ -21411,22 +20791,21 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 		})
 	}
 
-	// 局域网设备 section: discovery progress, empty state, or the device list.
 	devicesBody := func() {
 		if a.player.dlnaScanning {
 			castSection(layout.BlockFilled, 16, 12).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
 					feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(s.AlignSelf(s.Center))
-					ui.Text(tr("正在局域网搜索 UPnP / DLNA 投屏设备...")).Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }))
+					ui.Text(tr("正在局域网搜索 UPnP / DLNA 投屏设备...")).Style(s.FontSize(12.5), playerInkSecondary())
 				})
 			})
 		} else if len(a.player.dlnaDevices) == 0 {
 			castSection(layout.BlockFilled, 16, 12).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
-					ui.Text(tr("未发现局域网 DLNA 设备")).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+					ui.Text(tr("未发现局域网 DLNA 设备")).Style(s.FontSize(13), playerInkDesc())
 					ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
 						if a.player.dlnaScanErr != "" {
-							ui.Text(a.player.dlnaScanErr).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+							ui.Text(a.player.dlnaScanErr).Style(s.FontSize(11.5), playerInkError())
 						}
 					})
 				})
@@ -21440,7 +20819,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 					ui.Row().Key("dlna-dev-"+dev.ID).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 2)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
-								ui.Text(dev.FriendlyName).Style(s.FontSize(12.5), s.FontWeight(500), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+								ui.Text(dev.FriendlyName).Style(s.FontSize(12.5), s.FontWeight(500), playerInkText(), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 								if dev.OpenHomePlaylistControlURL != "" {
 									lobeTag("OpenHome", display.TagInfo, display.TagOutlined)
 								}
@@ -21455,7 +20834,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 								}
 								sub += tr("OpenHome 播放列表设备")
 							}
-							ui.Text(sub).Style(s.FontSize(10.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
+							ui.Text(sub).Style(s.FontSize(10.5), playerInkDesc(), s.SingleLine(true))
 						})
 						playerSmallBtn("dlna-cast-"+dev.ID, tr("投屏"), action.Primary, func() {
 							a.castToDLNADeviceAsync(dev)
@@ -21466,15 +20845,11 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 		}
 	}
 
-	// 接收投屏 section: this machine acting as a DLNA renderer.
 	receiverBody := func() {
 		recvBusy := a.dlnaRecvTransitioning()
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-				ui.Text(tr("本机作为 DLNA 接收端")).Style(s.FontSize(13), s.FontWeight(500), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-				// The receiver's address/error text follows the banner
-				// generation in place, so a status update never remounts the
-				// switch or the cast sliders above it.
+				ui.Text(tr("本机作为 DLNA 接收端")).Style(s.FontSize(13), s.FontWeight(500), playerInkText())
 				ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
 					desc := ""
 					if a.dlnaRecvRunning {
@@ -21486,7 +20861,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 						desc = a.dlnaRecvErr
 					}
 					if desc != "" {
-						ui.Text(desc).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
+						ui.Text(desc).Style(s.FontSize(11), playerInkDesc())
 					}
 				})
 			})
@@ -21494,9 +20869,6 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 			a.watchPlayerDLNAReceiverSignal(recvSig)
 			recvSw := choice.Switch(recvSig, choice.SwitchProps{})
 			recvSw.Key("pw-dlna-recv-sw").Label(tr("本机作为 DLNA 接收端")).Disabled(recvBusy)
-			// OnChange, never OnClick: ChoiceBase owns OnClick to flip the bound
-			// signal, so an OnClick here would overwrite that flip and leave the
-			// switch frozen while the receiver started or stopped.
 			recvSw.OnChange(func() {
 				if recvSig.Peek() == a.dlnaRecvRunning {
 					return
@@ -21505,19 +20877,17 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 			})
 		})
 		if a.dlnaRecvRunning && a.dlnaRecvAddr != "" {
-			// APTV Ch. 9: a running receiver is only useful if senders can find
-			// it, so surface its name and the upload endpoint with a copy action.
 			recvName := tr("饼干TV")
 			if a.dlnaRecv != nil && strings.TrimSpace(a.dlnaRecv.FriendlyName) != "" {
 				recvName = strings.TrimSpace(a.dlnaRecv.FriendlyName)
 			}
 			uploadURL := "http://" + a.dlnaRecvAddr + "/media/upload"
-			ui.Text(tr("接收端名称：")+recvName).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
+			ui.Text(tr("接收端名称：")+recvName).Style(s.FontSize(11), playerInkDesc(), s.SingleLine(true))
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text(uploadURL).Style(s.FontSize(11), s.Font("monospace"), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+				ui.Text(uploadURL).Style(s.FontSize(11), s.Font("monospace"), playerInkDesc(), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 				action.CopyButton(uploadURL, action.CopyButtonProps{Size: theme.Small})
 			})
-			ui.Text(tr("其他设备可向该地址 POST 媒体文件进行推送播放")).Style(s.FontSize(10.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
+			ui.Text(tr("其他设备可向该地址 POST 媒体文件进行推送播放")).Style(s.FontSize(10.5), playerInkDesc(), s.SingleLine(true))
 		}
 	}
 
@@ -21555,33 +20925,16 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 	}).Key("pw-dlna-body-scroll").Style(s.Width(s.Fill)).Style(s.MaxHeight(listMaxH))
 }
 
-// playerHUDLogoMetrics computes APTV-style adaptive dimensions (width, height,
-// corner radius) for a trimmed logo in the player Info HUD:
-//   - TV channels (isChannel == true) render in natural visual balance beside the
-//     15.5px channel title: wide wordmarks (aspect > 1.25) render borderless at 26px
-//     tall (width 42..84px); square/circular badges render at 28x28 with 7px radius.
-//   - Non-channel playback (local files / quick play) stays slightly smaller (20px tall
-//     wide, 22x22 square) so generic icons remain understated.
+// playerHUDLogoMetrics computes adaptive width, height, and radius for HUD logos.
 func playerHUDLogoMetrics(bmpW, bmpH int, isChannel bool) (w, h, radius float32) {
-	if bmpW <= 0 || bmpH <= 0 {
-		if isChannel {
-			return 28, 28, 7
-		}
-		return 22, 22, 6
-	}
-	ratio := float32(bmpW) / float32(bmpH)
+	wideH, wideMin, wideMax, sq, sqRad := float32(20), float32(28), float32(64), float32(22), float32(6)
 	if isChannel {
-		if ratio > 1.25 {
-			h = 26
-			w = max(42, min(84, h*ratio))
-			return w, h, 0
+		wideH, wideMin, wideMax, sq, sqRad = 26, 42, 84, 28, 7
+	}
+	if bmpW > 0 && bmpH > 0 {
+		if ratio := float32(bmpW) / float32(bmpH); ratio > 1.25 {
+			return max(wideMin, min(wideMax, wideH*ratio)), wideH, 0
 		}
-		return 28, 28, 7
 	}
-	if ratio > 1.25 {
-		h = 20
-		w = max(28, min(64, h*ratio))
-		return w, h, 0
-	}
-	return 22, 22, 6
+	return sq, sq, sqRad
 }

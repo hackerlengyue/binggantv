@@ -1981,37 +1981,19 @@ func (run *receiverRun) advanceTransportCmdSeq() {
 	run.transportCmdSeq = run.transportCmdSequence.Add(1)
 }
 
-func (run *receiverRun) applyAction(action string, args map[string]string) (response string, changed bool, fault *SOAPFault) {
-	switch action {
-	case "SetAVTransportURI":
-		raw, exists := args["CurrentURI"]
-		if !exists {
-			return "", false, &SOAPFault{Code: 402, Description: "Invalid Args"}
-		}
-		if len(raw) > maxURILength || hasControlRune(raw) {
-			return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
-		}
-		uri := strings.TrimSpace(raw)
-		if uri != "" && !canReceiveURI(uri) {
-			return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
-		}
-		// Validate the sender's DIDL-Lite before extracting its title for local
-		// UI display via OnReceive. The strict framing checks reject the whole
-		// document so malformed DIDL cannot smuggle a title into the app.
-		// Unauthenticated SOAP replies never echo URIs, titles, or DIDL-Lite.
-		metadata := sanitizeCurrentURIMetaData(args["CurrentURIMetaData"])
-		run.advanceMediaGen()
-		run.advanceTransportCmdSeq()
-		run.media.URL = uri
-		run.media.LocalURL = ""
-		run.media.Title = metadataTitle(metadata)
-		run.media.Position = 0
-		run.duration = 0
-		run.transport = "STOPPED"
-		if uri == "" {
-			run.transport = "NO_MEDIA_PRESENT"
-		}
-	case "Play":
+type receiverActionFunc func(run *receiverRun, args map[string]string) (response string, changed bool, fault *SOAPFault)
+
+var receiverStaticActions = map[string]string{
+	"GetDeviceCapabilities": soapArgument("PlayMedia", "NETWORK") +
+		"<RecMedia>NOT_IMPLEMENTED</RecMedia><RecQualityModes>NOT_IMPLEMENTED</RecQualityModes>",
+	"GetTransportSettings":    "<PlayMode>NORMAL</PlayMode><RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>",
+	"GetProtocolInfo":         "<Source></Source>" + soapArgument("Sink", httpProtocol+","+rtspProtocol),
+	"GetCurrentConnectionIDs": "<ConnectionIDs>0</ConnectionIDs>",
+}
+
+var receiverActionTable = map[string]receiverActionFunc{
+	"SetAVTransportURI": (*receiverRun).actionSetAVTransportURI,
+	"Play": func(run *receiverRun, args map[string]string) (string, bool, *SOAPFault) {
 		if run.media.URL == "" {
 			return "", false, &SOAPFault{Code: 701, Description: "Transition not available"}
 		}
@@ -2020,22 +2002,27 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		}
 		run.advanceTransportCmdSeq()
 		run.transport = "PLAYING"
-	case "Pause":
+		return "", true, nil
+	},
+	"Pause": func(run *receiverRun, _ map[string]string) (string, bool, *SOAPFault) {
 		if run.media.URL == "" || run.transport == "STOPPED" || run.transport == "NO_MEDIA_PRESENT" {
 			return "", false, &SOAPFault{Code: 701, Description: "Transition not available"}
 		}
 		run.advanceTransportCmdSeq()
 		run.transport = "PAUSED_PLAYBACK"
-	case "Stop":
+		return "", true, nil
+	},
+	"Stop": func(run *receiverRun, _ map[string]string) (string, bool, *SOAPFault) {
 		run.advanceMediaGen()
 		run.advanceTransportCmdSeq()
 		if run.media.URL != "" {
 			run.transport = "STOPPED"
 		}
 		run.media.Position = 0
-	case "Seek":
-		unit := args["Unit"]
-		if unit != "REL_TIME" && unit != "ABS_TIME" {
+		return "", true, nil
+	},
+	"Seek": func(run *receiverRun, args map[string]string) (string, bool, *SOAPFault) {
+		if unit := args["Unit"]; unit != "REL_TIME" && unit != "ABS_TIME" {
 			return "", false, &SOAPFault{Code: 710, Description: "Seek mode not supported"}
 		}
 		target, err := parseUPnPTime(strings.TrimSpace(args["Target"]))
@@ -2046,56 +2033,77 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 			return "", false, &SOAPFault{Code: 701, Description: "Transition not available"}
 		}
 		run.media.Position = target
-	case "Next", "Previous":
-		// A single-URI renderer has at most one track, so Next/Previous have no
-		// valid target beyond the single-track boundary (AVTransport:1 Table 2.13/2.14).
-		return "", false, &SOAPFault{Code: 711, Description: "Illegal seek target"}
-	case "GetTransportInfo":
+		return "", true, nil
+	},
+	"Next":     actionSingleTrackBoundaryFault,
+	"Previous": actionSingleTrackBoundaryFault,
+	"GetTransportInfo": func(run *receiverRun, _ map[string]string) (string, bool, *SOAPFault) {
 		return soapArgument("CurrentTransportState", run.transport) +
 			"<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>", false, nil
-	case "GetMediaInfo":
-		// GetMediaInfo is mandatory on AVTransport:1. Report the media the
-		// receiver currently holds without leaking upload bearer tokens or
-		// stream credentials to unrelated peers.
-		media := run.media
+	},
+	"GetMediaInfo": func(run *receiverRun, _ map[string]string) (string, bool, *SOAPFault) {
 		_, duration := run.mediaStateLocked()
-		playMedium := "NONE"
-		tracks := "0"
-		if media.URL != "" {
-			tracks = "1"
-			playMedium = "NETWORK"
+		playMedium, tracks := "NONE", "0"
+		if run.media.URL != "" {
+			tracks, playMedium = "1", "NETWORK"
 		}
 		return soapArgument("NrTracks", tracks) +
 			soapArgument("MediaDuration", formatUPnPTime(duration)) +
 			soapArgument("CurrentURI", run.reportedMediaURILocked()) +
 			soapArgument("CurrentURIMetaData", run.reportedMetaDataLocked()) +
-			"<NextURI>NOT_IMPLEMENTED</NextURI>" +
-			"<NextURIMetaData>NOT_IMPLEMENTED</NextURIMetaData>" +
+			"<NextURI>NOT_IMPLEMENTED</NextURI><NextURIMetaData>NOT_IMPLEMENTED</NextURIMetaData>" +
 			soapArgument("PlayMedium", playMedium) +
-			soapArgument("RecordMedium", "NOT_IMPLEMENTED") +
-			soapArgument("WriteStatus", "NOT_IMPLEMENTED"), false, nil
-	case "GetDeviceCapabilities":
-		return soapArgument("PlayMedia", "NETWORK") +
-			soapArgument("RecMedia", "NOT_IMPLEMENTED") +
-			soapArgument("RecQualityModes", "NOT_IMPLEMENTED"), false, nil
-	case "GetTransportSettings":
-		return soapArgument("PlayMode", "NORMAL") +
-			soapArgument("RecQualityMode", "NOT_IMPLEMENTED"), false, nil
-	case "SetVolume", "SetMute", "GetVolume", "GetMute":
-		return run.renderingAction(action, args)
-	case "GetProtocolInfo":
-		return "<Source></Source>" + soapArgument("Sink", httpProtocol+","+rtspProtocol), false, nil
-	case "GetCurrentConnectionIDs":
-		return "<ConnectionIDs>0</ConnectionIDs>", false, nil
-	case "GetCurrentConnectionInfo":
+			"<RecordMedium>NOT_IMPLEMENTED</RecordMedium><WriteStatus>NOT_IMPLEMENTED</WriteStatus>", false, nil
+	},
+	"GetCurrentConnectionInfo": func(_ *receiverRun, args map[string]string) (string, bool, *SOAPFault) {
 		if args["ConnectionID"] != "0" {
 			return "", false, &SOAPFault{Code: 706, Description: "No Such Connection"}
 		}
 		return "<RcsID>0</RcsID><AVTransportID>0</AVTransportID><ProtocolInfo></ProtocolInfo>" +
 			"<PeerConnectionManager></PeerConnectionManager><PeerConnectionID>-1</PeerConnectionID>" +
 			"<Direction>Input</Direction><Status>OK</Status>", false, nil
-	default:
-		return "", false, &SOAPFault{Code: 401, Description: "Invalid Action"}
+	},
+}
+
+func actionSingleTrackBoundaryFault(_ *receiverRun, _ map[string]string) (string, bool, *SOAPFault) {
+	// Single-URI renderer: Next/Previous have no valid target (AVTransport:1 Table 2.13/2.14).
+	return "", false, &SOAPFault{Code: 711, Description: "Illegal seek target"}
+}
+
+func (run *receiverRun) applyAction(action string, args map[string]string) (response string, changed bool, fault *SOAPFault) {
+	if staticResp, ok := receiverStaticActions[action]; ok {
+		return staticResp, false, nil
+	}
+	if fn, ok := receiverActionTable[action]; ok {
+		return fn(run, args)
+	}
+	switch action {
+	case "SetVolume", "SetMute", "GetVolume", "GetMute":
+		return run.renderingAction(action, args)
+	}
+	return "", false, &SOAPFault{Code: 401, Description: "Invalid Action"}
+}
+
+func (run *receiverRun) actionSetAVTransportURI(args map[string]string) (string, bool, *SOAPFault) {
+	raw, exists := args["CurrentURI"]
+	if !exists {
+		return "", false, &SOAPFault{Code: 402, Description: "Invalid Args"}
+	}
+	if len(raw) > maxURILength || hasControlRune(raw) {
+		return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
+	}
+	uri := strings.TrimSpace(raw)
+	if uri != "" && !canReceiveURI(uri) {
+		return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
+	}
+	metadata := sanitizeCurrentURIMetaData(args["CurrentURIMetaData"])
+	run.advanceMediaGen()
+	run.advanceTransportCmdSeq()
+	run.media.URL, run.media.LocalURL = uri, ""
+	run.media.Title, run.media.Position, run.duration = metadataTitle(metadata), 0, 0
+	run.transport = "STOPPED"
+	if uri == "" {
+		run.transport = "NO_MEDIA_PRESENT"
 	}
 	return "", true, nil
 }

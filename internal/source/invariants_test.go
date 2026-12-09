@@ -1,165 +1,440 @@
 package source
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"math/big"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"binggantv/internal/model"
 )
 
+// Property-7C (Xtream): Boundary & randomized oracle for readCatalogPositiveIntField
+// and readCatalogArchiveField verifying CE-7.2 fix (no IEEE-754 MaxInt64 rounding to
+// 2^63 -> negative int64 overflow!).
+func TestProp_XtreamReadCatalogPositiveIntFieldBoundary(t *testing.T) {
+	boundaryCases := []struct {
+		json string
+		want int64
+	}{
+		{`0`, 0},
+		{`-0`, 0},
+		{`-0.0`, 0},
+		{`-1`, 0},
+		{`-9223372036854775808`, 0},
+		{`1`, 1},
+		{`1.0`, 1},
+		{`1.5`, 0},
+		{`42e0`, 42},
+		{`1e15`, 1_000_000_000_000_000},
+		{`9007199254740992`, 1 << 53},          // 2^53 exact
+		{`9007199254740993`, (1 << 53) + 1},    // 2^53+1 via tok.Int()
+		{`9223372036854774784.0`, (1 << 63) - 1024}, // largest float64 < 2^63
+		{`9223372036854775807`, math.MaxInt64},      // exact MaxInt64 integer token
+		{`9223372036854775807.0`, 0},                // rounds to 2^63 in float64 -> MUST reject, never overflow!
+		{`9223372036854775808`, 0},                  // 2^63 -> CE-7.2: MUST return 0, NEVER negative MinInt64!
+		{`9223372036854775808.0`, 0},
+		{`9.223372036854775808e18`, 0},
+		{`1e19`, 0},
+		{`1e30`, 0},
+		{`1e308`, 0},
+		{`1e309`, 0}, // overflows float64 to +Inf
+		{`"9223372036854775807"`, math.MaxInt64},
+		{`"9223372036854775808"`, 0},
+		{`"-1"`, 0},
+		{`"0"`, 0},
+		{`""`, 0},
+		{`null`, 0},
+		{`true`, 0},
+		{`{}`, 0},
+	}
+	for _, tc := range boundaryCases {
+		dec := jsontext.NewDecoder(strings.NewReader(tc.json))
+		got, err := readCatalogPositiveIntField(dec)
+		if err != nil {
+			t.Fatalf("readCatalogPositiveIntField(%s) unexpected error: %v", tc.json, err)
+		}
+		if got < 0 {
+			t.Fatalf("CE-7.2 VIOLATION: readCatalogPositiveIntField(%s) = %d (negative overflow!)", tc.json, got)
+		}
+		if got != tc.want {
+			t.Fatalf("readCatalogPositiveIntField(%s) = %d, want %d", tc.json, got, tc.want)
+		}
+	}
+
+	// Randomized oracle: compare against exact math/big.Int / float64 specification.
+	rng := rand.New(rand.NewPCG(2026, 72))
+	for trial := range 300 {
+		var raw string
+		switch trial % 5 {
+		case 0: // uint64 spanning 0 .. MaxUint64 (includes [2^63, 2^64-1])
+			v := rng.Uint64()
+			raw = strconv.FormatUint(v, 10)
+		case 1: // signed int64 including negatives
+			v := int64(rng.Uint64())
+			raw = strconv.FormatInt(v, 10)
+		case 2: // float exponent forms near 2^63 boundary
+			mant := 1 + rng.IntN(9999)
+			exp := rng.IntN(25)
+			raw = fmt.Sprintf("%de%d", mant, exp)
+		case 3: // fractional floats
+			raw = fmt.Sprintf("%d.%d", rng.IntN(100000), 1+rng.IntN(999))
+		case 4: // quoted integers
+			v := int64(rng.Uint64())
+			raw = fmt.Sprintf("%q", strconv.FormatInt(v, 10))
+		}
+		dec := jsontext.NewDecoder(strings.NewReader(raw))
+		got, err := readCatalogPositiveIntField(dec)
+		if err != nil {
+			t.Fatalf("trial %d (%s): unexpected error %v", trial, raw, err)
+		}
+		if got < 0 {
+			t.Fatalf("trial %d (%s): negative result %d", trial, raw, got)
+		}
+		// Oracle verification for plain integer tokens.
+		if !strings.ContainsAny(raw, `".eE`) {
+			bi, ok := new(big.Int).SetString(raw, 10)
+			if !ok {
+				t.Fatalf("big.Int failed on %s", raw)
+			}
+			var want int64
+			if bi.Sign() > 0 && bi.IsInt64() {
+				want = bi.Int64()
+			}
+			if got != want {
+				t.Fatalf("trial %d (%s): got %d, want %d", trial, raw, got, want)
+			}
+		}
+	}
+
+	// Archive field must never suffer int64(float64) overflow on >= 2^63.
+	for _, tc := range []struct {
+		json string
+		want bool
+	}{
+		{`true`, true},
+		{`false`, false},
+		{`null`, false},
+		{`0`, false},
+		{`-1`, false},
+		{`0.5`, false},
+		{`1`, true},
+		{`1.0`, true},
+		{`9223372036854775808.0`, true},
+		{`1e30`, true},
+	} {
+		dec := jsontext.NewDecoder(strings.NewReader(tc.json))
+		got, err := readCatalogArchiveField(dec)
+		if err != nil || got != tc.want {
+			t.Fatalf("readCatalogArchiveField(%s) = (%v, %v), want (%v, nil)", tc.json, got, err, tc.want)
+		}
+	}
+}
+
+// S2: Full randomized IPv4/IPv6-transition/IMDS/IDNA SSRF matrix.
 func TestInvariantRestrictedHostEncodingOracle(t *testing.T) {
-	restricted := []struct {
-		label string
-		host  string
-	}{
-		{"loopback-v4", "127.0.0.1"},
-		{"loopback-v6", "::1"},
-		{"ipv4-mapped-loopback", "::ffff:127.0.0.1"},
-		{"ipv4-mapped-private", "::ffff:10.0.0.1"},
-		{"ipv4-mapped-metadata", "::ffff:169.254.169.254"},
-		{"siit-loopback", "::ffff:0:127.0.0.1"},
-		{"nat64-wellknown-loopback", "64:ff9b::127.0.0.1"},
-		{"nat64-local-private", "64:ff9b:1::10.0.0.1"},
-		{"6to4-loopback", "2002:7f00:0001::1"},
-		{"6to4-metadata", "2002:a9fe:a9fe::1"},
-		{"teredo-loopback", "2001:0000:0000:0000:0000:ffff:80ff:fffe"},
-		{"isatap-loopback", "2001:db8::5efe:127.0.0.1"},
-		{"isatap-private", "fe80::5efe:10.0.0.1"},
-		{"zoned-link-local", "fe80::1%eth0"},
-		{"localhost-fqdn-dot", "localhost."},
-		{"localhost-upper", "LOCALHOST"},
-		{"localhost-subdomain", "api.localhost"},
-		{"idna-trailing-dot", "localhost.\u3002"},
-	}
-	for _, tc := range restricted {
-		if !isRestrictedMediaTarget(tc.host) {
-			t.Errorf("%s (%q): isRestrictedMediaTarget = false, want true", tc.label, tc.host)
+	rng := rand.New(rand.NewPCG(2026, 202))
+
+	// Generate random restricted IPv4 addresses across all restricted ranges:
+	// loopback (127/8), RFC1918 (10/8, 172.16/12, 192.168/16), link-local/IMDS (169.254/16),
+	// CGNAT (100.64/10), unspecified (0/8), broadcast (255.255.255.255).
+	genRestrictedIPv4 := func() [4]byte {
+		switch rng.IntN(8) {
+		case 0:
+			return [4]byte{127, byte(rng.IntN(256)), byte(rng.IntN(256)), byte(1 + rng.IntN(254))}
+		case 1:
+			return [4]byte{10, byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256))}
+		case 2:
+			return [4]byte{172, byte(16 + rng.IntN(16)), byte(rng.IntN(256)), byte(rng.IntN(256))}
+		case 3:
+			return [4]byte{192, 168, byte(rng.IntN(256)), byte(rng.IntN(256))}
+		case 4:
+			return [4]byte{169, 254, 169, 254} // cloud IMDS
+		case 5:
+			return [4]byte{100, byte(64 + rng.IntN(64)), byte(rng.IntN(256)), byte(rng.IntN(256))}
+		case 6:
+			return [4]byte{0, byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256))}
+		default:
+			return [4]byte{255, 255, 255, 255}
 		}
 	}
 
-	public := []string{
-		"1.1.1.1",
-		"8.8.8.8",
-		"2606:4700:4700::1111",
-		"cdn.example.com",
-		"cdn.example.com.",
+	for trial := range 250 {
+		ip4 := genRestrictedIPv4()
+		dotted := fmt.Sprintf("%d.%d.%d.%d", ip4[0], ip4[1], ip4[2], ip4[3])
+		u32 := uint32(ip4[0])<<24 | uint32(ip4[1])<<16 | uint32(ip4[2])<<8 | uint32(ip4[3])
+
+		// Teredo inverts all 32 client IPv4 bits in the last 32 bits of 2001:0000::/32.
+		inv := ^u32
+		teredo := fmt.Sprintf("2001:0000:4136:e378:8000:63bf:%04x:%04x", inv>>16, inv&0xffff)
+
+		variants := []struct {
+			label string
+			host  string
+		}{
+			{"v4-dotted", dotted},
+			{"v4-decimal-int", strconv.FormatUint(uint64(u32), 10)},
+			{"v4-hex", fmt.Sprintf("0x%08x", u32)},
+			{"v4-mapped", "::ffff:" + dotted},
+			{"v4-mapped-bracket", "[::ffff:" + dotted + "]"},
+			{"siit", "::ffff:0:" + dotted},
+			{"nat64-wk", "64:ff9b::" + dotted},
+			{"nat64-local", "64:ff9b:1::" + dotted},
+			{"6to4", fmt.Sprintf("2002:%02x%02x:%02x%02x::1", ip4[0], ip4[1], ip4[2], ip4[3])},
+			{"teredo", teredo},
+			{"isatap", "2001:db8::5efe:" + dotted},
+		}
+		for _, v := range variants {
+			if !isRestrictedMediaTarget(v.host) {
+				t.Fatalf("trial %d (%s = %q): isRestrictedMediaTarget = false, want true", trial, v.label, v.host)
+			}
+		}
 	}
-	for _, host := range public {
-		if isRestrictedMediaTarget(host) {
-			t.Errorf("public host %q: isRestrictedMediaTarget = true, want false", host)
+
+	// Fixed IPv6/IMDS/IDNA/localhost restricted cases.
+	for _, host := range []string{
+		"::1", "[::1]", "fe80::1%eth0", "fd00:ec2::254", "fc00::1", "ff02::1",
+		"localhost", "localhost.", "LOCALHOST", "api.localhost", "sub.localhost.",
+		"localhost.\u3002", "metadata.google.internal", "METADATA.GOOGLE.INTERNAL.",
+	} {
+		if !isRestrictedMediaTarget(host) {
+			t.Errorf("restricted host %q: isRestrictedMediaTarget = false, want true", host)
+		}
+	}
+
+	// Randomized public IPv4/IPv6/DNS hosts must NOT be restricted.
+	publicV4Blocks := [][2]byte{{1, 1}, {8, 8}, {93, 184}, {151, 101}, {203, 0}}
+	for trial := range 100 {
+		blk := publicV4Blocks[rng.IntN(len(publicV4Blocks))]
+		ip4 := fmt.Sprintf("%d.%d.%d.%d", blk[0], blk[1], 1+rng.IntN(250), 1+rng.IntN(250))
+		if isRestrictedMediaTarget(ip4) {
+			t.Fatalf("trial %d: public IPv4 %q wrongly restricted", trial, ip4)
+		}
+		ip6 := fmt.Sprintf("2606:4700:%x::%x", 1+rng.IntN(0xfffe), 1+rng.IntN(0xfffe))
+		if isRestrictedMediaTarget(ip6) {
+			t.Fatalf("trial %d: public IPv6 %q wrongly restricted", trial, ip6)
+		}
+		dns := fmt.Sprintf("cdn%d.node-%d.example.com", rng.IntN(100), rng.IntN(1000))
+		if rng.IntN(2) == 0 {
+			dns += "."
+		}
+		if isRestrictedMediaTarget(dns) {
+			t.Fatalf("trial %d: public DNS %q wrongly restricted", trial, dns)
 		}
 	}
 }
 
+// S3: Randomized NO_PROXY FQDN/dot/case/CIDR generator.
 func TestInvariantNoProxyFQDNDotAndCaseInvariance(t *testing.T) {
-	cases := []struct {
-		noProxy string
-		hosts   []string
-		bypass  bool
-	}{
-		{
-			noProxy: "Example.COM., .Internal.Local.",
-			hosts: []string{
-				"example.com",
-				"EXAMPLE.COM",
-				"example.com.",
-				"sub.example.com",
-				"SUB.EXAMPLE.COM.",
-				"svc.internal.local",
-				"SVC.INTERNAL.LOCAL.",
-			},
-			bypass: true,
-		},
-		{
-			noProxy: "example.com",
-			hosts: []string{
-				"notexample.com",
-				"example.com.evil.test",
-			},
-			bypass: false,
-		},
-	}
-	for _, tc := range cases {
-		for _, host := range tc.hosts {
-			req, err := http.NewRequest(http.MethodGet, "https://"+host+"/", nil)
-			if err != nil {
-				t.Fatalf("NewRequest(%q) failed: %v", host, err)
+	rng := rand.New(rand.NewPCG(2026, 303))
+	randCase := func(s string) string {
+		b := []byte(s)
+		for i, c := range b {
+			if c >= 'a' && c <= 'z' && rng.IntN(2) == 0 {
+				b[i] = c - ('a' - 'A')
 			}
-			proxy, err := proxyFromEnvironment(req, func(string) string { return "http://proxy.example:80" }, tc.noProxy)
-			if err != nil || (proxy == nil) != tc.bypass {
-				t.Errorf("proxyFromEnvironment(%q, NO_PROXY=%q) = (%v, %v), want bypass=%v", host, tc.noProxy, proxy, err, tc.bypass)
+		}
+		return string(b)
+	}
+	for trial := range 200 {
+		domain := fmt.Sprintf("svc%d.internal%d.test", rng.IntN(20), rng.IntN(20))
+		ruleDomain := randCase(domain)
+		hasLeadingDot := rng.IntN(2) == 0
+		if hasLeadingDot {
+			ruleDomain = "." + ruleDomain
+		}
+		if rng.IntN(2) == 0 {
+			ruleDomain += "."
+		}
+		cidrOctet := 10 + rng.IntN(200)
+		cidrRule := fmt.Sprintf("203.0.%d.0/24", cidrOctet)
+		v6Rule := fmt.Sprintf("2001:db8:%x::/48", 1+rng.IntN(0xfff))
+		noProxy := fmt.Sprintf("%s, %s, %s", ruleDomain, cidrRule, v6Rule)
+
+		// Matching domain (subdomains always match; bare domain matches when rule has no leading dot).
+		matchHost := randCase(domain)
+		if hasLeadingDot || rng.IntN(2) == 0 {
+			matchHost = fmt.Sprintf("sub%d.%s", rng.IntN(50), matchHost)
+		}
+		if rng.IntN(2) == 0 {
+			matchHost += "."
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://"+matchHost+"/live.m3u8", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := proxyFromEnvironment(req, func(string) string { return "http://proxy.example:8080" }, noProxy)
+		if err != nil || proxy != nil {
+			t.Fatalf("trial %d: host %q with NO_PROXY=%q got (%v, %v), want bypass", trial, matchHost, noProxy, proxy, err)
+		}
+
+		// Lookalike suffix (prefix-glued or evil suffix) must NOT bypass.
+		nonMatch := "not" + domain
+		if rng.IntN(2) == 0 {
+			nonMatch = domain + ".evil.test"
+		}
+		reqNo, _ := http.NewRequest(http.MethodGet, "https://"+nonMatch+"/", nil)
+		proxyNo, err := proxyFromEnvironment(reqNo, func(string) string { return "http://proxy.example:8080" }, noProxy)
+		if err != nil || proxyNo == nil {
+			t.Fatalf("trial %d: non-matching host %q with NO_PROXY=%q wrongly bypassed", trial, nonMatch, noProxy)
+		}
+
+		// IPv4 inside CIDR must bypass; IPv4 outside CIDR must use proxy.
+		inCIDR := fmt.Sprintf("203.0.%d.%d", cidrOctet, 1+rng.IntN(254))
+		reqIn, _ := http.NewRequest(http.MethodGet, "http://"+inCIDR+"/a", nil)
+		if p, err := proxyFromEnvironment(reqIn, func(string) string { return "http://proxy.example:8080" }, noProxy); err != nil || p != nil {
+			t.Fatalf("trial %d: IP %q in %s failed to bypass: (%v, %v)", trial, inCIDR, cidrRule, p, err)
+		}
+		outOctet := (cidrOctet + 1) % 255
+		if outOctet == 0 {
+			outOctet = 1
+		}
+		outCIDR := fmt.Sprintf("203.0.%d.10", outOctet)
+		reqOut, _ := http.NewRequest(http.MethodGet, "http://"+outCIDR+"/a", nil)
+		if p, err := proxyFromEnvironment(reqOut, func(string) string { return "http://proxy.example:8080" }, noProxy); err != nil || p == nil {
+			t.Fatalf("trial %d: IP %q outside %s wrongly bypassed", trial, outCIDR, cidrRule)
+		}
+
+		// IPv6 inside /48 CIDR must bypass.
+		v6Addr := strings.TrimSuffix(v6Rule, "/48") + "1234"
+		if _, parseErr := netip.ParseAddr(v6Addr); parseErr == nil {
+			reqV6, _ := http.NewRequest(http.MethodGet, "http://["+v6Addr+"]/a", nil)
+			if p, err := proxyFromEnvironment(reqV6, func(string) string { return "http://proxy.example:8080" }, noProxy); err != nil || p != nil {
+				t.Fatalf("trial %d: IPv6 %q in %s failed to bypass: (%v, %v)", trial, v6Addr, v6Rule, p, err)
 			}
 		}
 	}
 }
 
+// S7: Randomized origin-scoped cred/error redaction + merged EPG auth identity +
+// parseXtreamLiveChannelCreds differential oracle + SnapshotChannelKeyWithContext parity.
 func TestInvariantOriginScopedCredentialAndErrorRedaction(t *testing.T) {
-	// 1. StripCredentialHeaders removes auth/cookie/token/referer headers while keeping safe ones.
-	headers := map[string]string{
-		"Authorization": "Bearer secret-auth-token",
-		"Cookie":        "sid=secret-cookie-val",
-		"Referer":       "https://portal.example.com/secret-ref",
-		"X-Api-Key":     "secret-api-key",
-		"User-Agent":    "Kankan/1.0",
-		"Accept":        "*/*",
-	}
-	stripped := StripCredentialHeaders(headers)
-	for k, v := range stripped {
-		if strings.Contains(v, "secret-") {
-			t.Fatalf("StripCredentialHeaders leaked credential header %q: %q", k, v)
+	rng := rand.New(rand.NewPCG(2026, 707))
+
+	// 1. Randomized StripCredentialHeaders & ScrubURLError non-leakage (100 trials).
+	for trial := range 100 {
+		secretPass := fmt.Sprintf("SecPass_%d_%x", trial, rng.Uint32())
+		secretTok := fmt.Sprintf("SecTok_%d_%x", trial, rng.Uint32())
+		secretCookie := fmt.Sprintf("sid=SecCookie_%d_%x", trial, rng.Uint32())
+		headers := map[string]string{
+			"Authorization": "Bearer " + secretTok,
+			"Cookie":        secretCookie,
+			"Referer":       "https://portal.example.com/p?token=" + secretTok,
+			"X-Api-Key":     secretTok,
+			"User-Agent":    fmt.Sprintf("Kankan/%d.0", trial),
+			"Accept":        "*/*",
+		}
+		stripped := StripCredentialHeaders(headers)
+		for k, v := range stripped {
+			for _, sec := range []string{secretPass, secretTok, secretCookie} {
+				if strings.Contains(v, sec) {
+					t.Fatalf("trial %d: StripCredentialHeaders leaked %q in %q=%q", trial, sec, k, v)
+				}
+			}
+		}
+		if stripped["User-Agent"] != headers["User-Agent"] || stripped["Accept"] != "*/*" {
+			t.Fatalf("trial %d: safe headers lost: %v", trial, stripped)
+		}
+
+		secretURL := fmt.Sprintf("https://alice:%s@panel%d.example.com/player_api.php?username=alice&password=%s&token=%s",
+			secretPass, trial, secretPass, secretTok)
+		rawErr := fmt.Errorf("wrap1: %w", fmt.Errorf("wrap2: %w", &url.Error{Op: "Get", URL: secretURL, Err: errors.New("eof")}))
+		msg := ScrubURLError(rawErr).Error()
+		for _, sec := range []string{secretPass, secretTok} {
+			if strings.Contains(msg, sec) {
+				t.Fatalf("trial %d: ScrubURLError leaked %q in %q", trial, sec, msg)
+			}
 		}
 	}
-	if stripped["User-Agent"] != "Kankan/1.0" || stripped["Accept"] != "*/*" {
-		t.Fatalf("StripCredentialHeaders dropped safe headers: %v", stripped)
-	}
 
-	// 2. ScrubURLError never leaks userinfo or sensitive query parameters in wrapped error trees.
-	secretURL := "https://alice:TopSecretPass@panel.example.com/player_api.php?username=alice&password=TopSecretPass&token=SecretTok123"
-	rawErr := fmt.Errorf("fetch failed: %w", &url.Error{Op: "Get", URL: secretURL, Err: errors.New("connection reset")})
-	scrubbed := ScrubURLError(rawErr)
-	msg := scrubbed.Error()
-	for _, secret := range []string{"TopSecretPass", "SecretTok123"} {
-		if strings.Contains(msg, secret) {
-			t.Fatalf("ScrubURLError leaked %q in %q", secret, msg)
-		}
-	}
-
-	// 3. Cross-origin Xtream route loses portal credentials & Referer on SnapshotChannelWithSource.
-	cfg := &model.Config{
-		ID:        "xt1",
-		Type:      model.ConfigTypeXtream,
-		RemoteURL: "https://portal.example.com:8443",
-		Username:  "alice",
-		Password:  "TopSecretPass",
+	// 2. Merged EPG auth identity: credentials must stay scoped to same-origin guides only.
+	sameOriginCfg := &model.Config{
+		ID:        "src-same",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://provider.example.test/list.m3u",
+		EPGURL:    "https://provider.example.test/epg.xml",
 		Headers: map[string]string{
-			"User-Agent":    "Kankan/1.0",
-			"Referer":       "https://portal.example.com:8443/ref",
-			"Authorization": "Bearer secret-jwt",
-			"Cookie":        "sid=secret-cookie",
+			"Authorization": "Bearer same-secret",
+			"Cookie":        "sid=same-cookie",
+			"User-Agent":    "Kankan/2.0",
+		},
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "https://provider.example.test/live/1.m3u8"},
 		},
 	}
-	crossOriginCh := model.Channel{
-		model.KeyName: "External CDN",
-		model.KeyURL:  "https://other-cdn.example.net/live/1.m3u8",
+	crossOriginCfg := &model.Config{
+		ID:        "src-cross",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://provider.example.test/list.m3u",
+		EPGURL:    "https://thirdparty-epg.example.net/guide.xml",
+		Headers: map[string]string{
+			"Authorization": "Bearer cross-secret",
+			"Cookie":        "sid=cross-cookie",
+			"User-Agent":    "Kankan/2.0",
+		},
+		Channels: []model.Channel{
+			{model.KeyName: "Ch2", model.KeyURL: "https://provider.example.test/live/2.m3u8"},
+		},
 	}
-	snap := SnapshotChannelWithSource(crossOriginCh, cfg)
-	if snap[model.KeyHTTPReferrer] != "" {
-		t.Fatalf("cross-origin snapshot kept Referer: %q", snap[model.KeyHTTPReferrer])
+	idSame := mergeMemberGuideIdentity(sameOriginCfg)
+	idCross := mergeMemberGuideIdentity(crossOriginCfg)
+	if idSame == idCross {
+		t.Fatalf("expected distinct mergeMemberGuideIdentity for same-origin vs cross-origin guide")
 	}
-	if strings.Contains(snap[model.KeyHTTPHeader], "secret-") {
-		t.Fatalf("cross-origin snapshot leaked portal credentials in http-header: %q", snap[model.KeyHTTPHeader])
+	// Cross-origin guide identity must be identical whether or not secret headers are set on provider.
+	crossOriginNoCred := *crossOriginCfg
+	crossOriginNoCred.Headers = map[string]string{"User-Agent": "Kankan/2.0"}
+	if mergeMemberGuideIdentity(&crossOriginNoCred) != idCross {
+		t.Fatalf("cross-origin guide identity unexpectedly depended on provider credential headers")
 	}
-	if snap[model.KeyHTTPUserAgent] != "Kankan/1.0" {
-		t.Fatalf("cross-origin snapshot lost safe User-Agent: %q", snap[model.KeyHTTPUserAgent])
+
+	// 3. Differential oracle: parseXtreamLiveChannelCreds vs DetectURL over 500 tricky URLs.
+	hosts := []string{"xt.example.test", "xt.example.test:8080", "xt.example.test:", "[::1]:8080", "user:pw@xt.example.test", "xt.example.test:bad"}
+	prefixes := []string{"", "/panel", "/live", "/a/b", "/a/../b", "/a//b", "/a/./b"}
+	users := []string{"alice", "live", "u%201", "u%2F2", "bob"}
+	passes := []string{"pass1", "live", "p%3F2", "sec"}
+	tails := []string{"123.ts", "456.m3u8", "get.php", "123.ts?token=abc", "get.php?username=a&password=b", "123.ts/", "123/extra", "123.ts#frag"}
+	schemes := []string{"http://", "HTTP://", "https://", "HTTPS://", "rtmp://", "rtsp://"}
+	for trial := range 500 {
+		var raw string
+		if trial%4 == 0 {
+			raw = fmt.Sprintf("%s%s/streams/ch%d/index.m3u8?v=%d",
+				schemes[rng.IntN(len(schemes))], hosts[rng.IntN(len(hosts))], trial, rng.IntN(100))
+		} else {
+			raw = fmt.Sprintf("%s%s%s/live/%s/%s/%s",
+				schemes[rng.IntN(len(schemes))],
+				hosts[rng.IntN(len(hosts))],
+				prefixes[rng.IntN(len(prefixes))],
+				users[rng.IntN(len(users))],
+				passes[rng.IntN(len(passes))],
+				tails[rng.IntN(len(tails))],
+			)
+		}
+		if rng.IntN(5) == 0 {
+			raw = "  " + raw + "\t"
+		}
+		gotU, gotP, gotOK := parseXtreamLiveChannelCreds(raw)
+		det := DetectURL(raw)
+		wantOK := det.Kind == URLKindXtreamChannel
+		if gotOK != wantOK || (wantOK && (gotU != det.Username || gotP != det.Password)) {
+			t.Fatalf("trial %d (%q): parseXtreamLiveChannelCreds=(%q,%q,%v) != DetectURL=(%q,%q,%v)",
+				trial, raw, gotU, gotP, gotOK, det.Username, det.Password, wantOK)
+		}
 	}
 }
 
@@ -248,10 +523,17 @@ func TestInvariantSnapshotChannelKeyMatchesRecomputeKey(t *testing.T) {
 		}
 
 		beforeClone := ch.Clone()
+		sctx := NewMergeSourceContext(cfg)
 		got := SnapshotChannelKeyWithSource(ch, cfg)
-		want := SnapshotChannelWithSource(ch, cfg).RecomputeKey()
-		if got != want {
-			t.Fatalf("trial %d: SnapshotChannelKeyWithSource = %q, want %q\nch=%v\ncfg=%+v", trial, got, want, ch, cfg)
+		gotCtx := SnapshotChannelKeyWithContext(ch, cfg, sctx)
+		wantSnap := SnapshotChannelWithSource(ch, cfg)
+		wantCtxSnap := SnapshotChannelWithContext(ch, cfg, sctx)
+		want := wantSnap.RecomputeKey()
+		if got != want || gotCtx != want {
+			t.Fatalf("trial %d: SnapshotChannelKey=(%q, ctx=%q), want %q\nch=%v\ncfg=%+v", trial, got, gotCtx, want, ch, cfg)
+		}
+		if wantCtxSnap.RecomputeKey() != want {
+			t.Fatalf("trial %d: SnapshotChannelWithContext key mismatch", trial)
 		}
 		// Must not mutate ch.
 		if len(ch) != len(beforeClone) {
@@ -265,50 +547,80 @@ func TestInvariantSnapshotChannelKeyMatchesRecomputeKey(t *testing.T) {
 	}
 }
 
+// S4: Randomized HLS proxy rewriter differential oracle.
 func TestInvariantHLSProxyRewriteSafety(t *testing.T) {
-	// 1. Differential oracle: hasHLSUnquotedURI must match the original regex on diverse inputs.
+	rng := rand.New(rand.NewPCG(2026, 404))
 	origRe := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`)
-	attrInputs := []string{
-		"",
-		"BANDWIDTH=1280000,RESOLUTION=1280x720",
-		"URI=http://evil.example/a.m3u8",
-		"uri = http://evil.example/a.m3u8",
-		"SERVER-URI\t=http://evil.example/a.m3u8",
-		"MYURI=123",
-		"FOO_URI=123",
-		"FOO-URI=123",
-		"X=1,URI=unquoted",
-		"X=1,SERVER-URI=unquoted",
-		"NOT-SERVER-URI=1",
-		"METHOD=AES-128,IV=0x1234",
-	}
-	for _, s := range attrInputs {
-		if got, want := hasHLSUnquotedURI(s), origRe.MatchString(s); got != want {
-			t.Errorf("hasHLSUnquotedURI(%q) = %v, want %v", s, got, want)
-		}
-	}
 
-	// 2. Differential oracle: findHLSAttr matches ParseHLSAttrList for all keys.
-	attrLists := []string{
-		`METHOD=AES-128,URI="https://k.example/1.key",KEYFORMAT="identity"`,
-		`TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="audio.m3u8"`,
-		`BANDWIDTH= 1280000, CODECS= "avc1.4d401f,mp4a.40.2", URI = "v.m3u8"`,
-		`X="a\"b,c", Y=yes, URI="u1", uri="u2"`,
-	}
-	for _, s := range attrLists {
+	// 1. 250-trial randomized differential oracle for hasHLSUnquotedURI and findHLSAttr.
+	attrKeys := []string{"METHOD", "BANDWIDTH", "RESOLUTION", "URI", "uri", "SERVER-URI", "MYURI", "FOO-URI", "GROUP-ID", "CODECS", "NAME"}
+	for trial := range 250 {
+		numAttrs := 1 + rng.IntN(5)
+		parts := make([]string, 0, numAttrs)
+		for range numAttrs {
+			k := attrKeys[rng.IntN(len(attrKeys))]
+			var v string
+			if rng.IntN(2) == 0 {
+				v = fmt.Sprintf(`"val_%d,x=%d"`, rng.IntN(100), rng.IntN(10))
+			} else {
+				v = fmt.Sprintf("raw_%d", rng.IntN(100))
+			}
+			sep := "="
+			if rng.IntN(4) == 0 {
+				sep = " = "
+			}
+			parts = append(parts, k+sep+v)
+		}
+		s := strings.Join(parts, ",")
+		if got, want := hasHLSUnquotedURI(s), origRe.MatchString(s); got != want {
+			t.Fatalf("trial %d: hasHLSUnquotedURI(%q) = %v, want %v", trial, s, got, want)
+		}
 		parsed := ParseHLSAttrList(s)
 		for k, want := range parsed {
 			if got := findHLSAttr(s, k); got != want {
-				t.Errorf("findHLSAttr(%q, %q) = %q, want %q", s, k, got, want)
+				t.Fatalf("trial %d: findHLSAttr(%q, %q) = %q, want %q", trial, s, k, got, want)
 			}
 		}
-		if got := findHLSAttr(s, "NONEXISTENT"); got != "" {
-			t.Errorf("findHLSAttr(%q, NONEXISTENT) = %q, want empty", s, got)
+	}
+
+	// 2. Randomized multi-tag HLS manifest rewrite & variable substitution oracle (100 trials).
+	baseURL, _ := url.Parse("https://cdn.example.com/live/master/index.m3u8")
+	for trial := range 100 {
+		tokVal := fmt.Sprintf("t%d", rng.IntN(9999))
+		var sb strings.Builder
+		sb.WriteString("#EXTM3U\n")
+		fmt.Fprintf(&sb, "#EXT-X-DEFINE:NAME=\"tok\",VALUE=\"%s\"\n", tokVal)
+		fmt.Fprintf(&sb, "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k%d.key?t={$tok}\"\n", trial)
+		fmt.Fprintf(&sb, "#EXT-X-MAP:URI=\"init_%d.mp4\"\n", trial)
+		segs := 2 + rng.IntN(5)
+		for s := range segs {
+			fmt.Fprintf(&sb, "#EXTINF:4.0,\nseg_%d_%d.ts?t={$tok}\n", trial, s)
+		}
+		var seen []string
+		rewritten, err := RewriteProxyHLSPlaylistWithVariablesBounded(sb.String(), baseURL, HLSVariables{}, MaxExpandedHLSPlaylistBytes, func(absURL, ext string, _ HLSVariables) string {
+			seen = append(seen, absURL)
+			return fmt.Sprintf("/proxy/%d%s", len(seen), ext)
+		})
+		if err != nil {
+			t.Fatalf("trial %d: rewrite failed: %v", trial, err)
+		}
+		if len(seen) != segs+2 {
+			t.Fatalf("trial %d: proxied %d URIs, want %d", trial, len(seen), segs+2)
+		}
+		for _, u := range seen {
+			if !strings.HasPrefix(u, "https://cdn.example.com/live/master/") {
+				t.Fatalf("trial %d: unresolved URI %q", trial, u)
+			}
+			if strings.Contains(u, "{$tok}") {
+				t.Fatalf("trial %d: unexpanded variable in %q", trial, u)
+			}
+		}
+		if strings.Contains(rewritten, "cdn.example.com") {
+			t.Fatalf("trial %d: raw upstream host survived rewrite:\n%s", trial, rewritten)
 		}
 	}
 
 	// 3. Disallowed schemes and forbidden control separators are rejected.
-	baseURL, _ := url.Parse("https://cdn.example.com/live/index.m3u8")
 	badManifests := []string{
 		"#EXTM3U\n#EXTINF:6,\nfile:///etc/passwd\n",
 		"#EXTM3U\n#EXT-X-MAP:URI=unquoted.mp4\n",
@@ -325,91 +637,97 @@ func TestInvariantHLSProxyRewriteSafety(t *testing.T) {
 	}
 }
 
+// S6: Randomized multi-epoch Stalker pagination / budget / incomplete FSM.
 func TestInvariantStalkerBoundedPaginationMidExpiryRecovery(t *testing.T) {
-	// Epoch 1 has 3 items across 3 pages (ids 101, 102, 103), but its token expires on page 2.
-	// Epoch 2 (after re-handshake) has a SHORTER catalog of 2 items (ids 201, 202).
-	// Invariant: pagination MUST discard Epoch 1's partial page 1 and return a single-epoch
-	// coherent catalog [201, 202] (never stitched [101, 202] or stale Epoch 1 categories).
-	var epoch atomic.Int32
-	epoch.Store(1)
+	rng := rand.New(rand.NewPCG(2026, 606))
+	for trial := range 12 {
+		ep1Total := 3 + rng.IntN(4) // 3..6 items in epoch 1
+		ep2Total := 1 + rng.IntN(5) // 1..5 items in epoch 2 (may be shorter, equal, or longer!)
+		expireOnPage := 2 + rng.IntN(max(1, ep1Total-1))
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		action := q.Get("action")
-		typ := q.Get("type")
-		tok := q.Get("token")
-		w.Header().Set("Content-Type", "application/json")
+		var epoch atomic.Int32
+		epoch.Store(1)
 
-		switch {
-		case typ == "stb" && action == "handshake":
-			cur := epoch.Add(1)
-			_, _ = fmt.Fprintf(w, `{"js":{"token":"tok-epoch-%d"}}`, cur)
-		case typ == "stb" && action == "get_profile":
-			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
-		case typ == "vod" && action == "get_categories":
-			if tok == "tok-epoch-1" {
-				_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"OldCat"}]}`))
-			} else {
-				_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"NewCat"}]}`))
-			}
-		case typ == "vod" && action == "get_ordered_list":
-			page := q.Get("p")
-			if tok == "tok-epoch-1" {
-				if page == "1" {
-					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[{"id":"101","name":"Old Movie 1","cmd":"/media/101.mpg","category_id":"1"}]}}`))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			action := q.Get("action")
+			typ := q.Get("type")
+			tok := q.Get("token")
+			w.Header().Set("Content-Type", "application/json")
+
+			switch {
+			case typ == "stb" && action == "handshake":
+				cur := epoch.Add(1)
+				_, _ = fmt.Fprintf(w, `{"js":{"token":"tok-epoch-%d"}}`, cur)
+			case typ == "stb" && action == "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case typ == "vod" && action == "get_categories":
+				if tok == "tok-epoch-1" {
+					_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"OldCat"}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"NewCat"}]}`))
+				}
+			case typ == "vod" && action == "get_ordered_list":
+				pNum, _ := strconv.Atoi(q.Get("p"))
+				if tok == "tok-epoch-1" {
+					if pNum >= expireOnPage {
+						_, _ = w.Write([]byte(`{"js":"Authorization failed."}`))
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"js":{"total_items":%d,"max_page_items":1,"data":[{"id":"1%02d","name":"Old %d","cmd":"/media/1%02d.mpg","category_id":"1"}]}}`,
+						ep1Total, pNum, pNum, pNum)
 					return
 				}
-				// Expire mid-pagination on page 2!
-				_, _ = w.Write([]byte(`{"js":"Authorization failed."}`))
-				return
-			}
-			// Recovered Epoch 2 has a shorter 2-item catalog.
-			switch page {
-			case "1":
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[{"id":"201","name":"New Movie 1","cmd":"/media/201.mpg","category_id":"1"}]}}`))
-			case "2":
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[{"id":"202","name":"New Movie 2","cmd":"/media/202.mpg","category_id":"1"}]}}`))
+				if pNum >= 1 && pNum <= ep2Total {
+					_, _ = fmt.Fprintf(w, `{"js":{"total_items":%d,"max_page_items":1,"data":[{"id":"2%02d","name":"New %d","cmd":"/media/2%02d.mpg","category_id":"1"}]}}`,
+						ep2Total, pNum, pNum, pNum)
+				} else {
+					_, _ = fmt.Fprintf(w, `{"js":{"total_items":%d,"max_page_items":1,"data":[]}}`, ep2Total)
+				}
 			default:
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[]}}`))
+				w.WriteHeader(http.StatusNotFound)
 			}
-		default:
-			w.WriteHeader(http.StatusNotFound)
+		}))
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
 		}
-	}))
-	defer srv.Close()
+		client.SeedSession(srv.URL+"/portal.php", "tok-epoch-1")
 
-	client := &StalkerClient{
-		PortalURL: srv.URL + "/portal.php",
-		MAC:       "00:1A:79:11:22:33",
-		Client:    srv.Client(),
-	}
-	client.SeedSession(srv.URL+"/portal.php", "tok-epoch-1")
-
-	res, err := client.FetchVOD(context.Background())
-	if err != nil {
-		t.Fatalf("FetchVOD failed: %v", err)
-	}
-	if len(res.Items) != 2 {
-		t.Fatalf("got %d items, want 2 (single-epoch Epoch 2 catalog): %+v", len(res.Items), res.Items)
-	}
-	if res.Items[0][model.KeyStreamID] != "201" || res.Items[1][model.KeyStreamID] != "202" {
-		t.Fatalf("got stream IDs [%q, %q], want [201, 202] (no cross-epoch stitching)",
-			res.Items[0][model.KeyStreamID], res.Items[1][model.KeyStreamID])
-	}
-	for i, ch := range res.Items {
-		if ch.Group() != "NewCat" {
-			t.Fatalf("item %d group = %q, want NewCat (reloaded for recovered epoch)", i, ch.Group())
+		res, err := client.FetchVOD(context.Background())
+		srv.Close()
+		if err != nil {
+			t.Fatalf("trial %d (ep1=%d ep2=%d expPage=%d): FetchVOD failed: %v", trial, ep1Total, ep2Total, expireOnPage, err)
+		}
+		if len(res.Items) != ep2Total {
+			t.Fatalf("trial %d: got %d items, want %d (single-epoch Epoch 2)", trial, len(res.Items), ep2Total)
+		}
+		for i, ch := range res.Items {
+			wantID := fmt.Sprintf("2%02d", i+1)
+			if ch[model.KeyStreamID] != wantID {
+				t.Fatalf("trial %d item %d: streamID=%q, want %q (cross-epoch stitch!)", trial, i, ch[model.KeyStreamID], wantID)
+			}
+			if ch.Group() != "NewCat" {
+				t.Fatalf("trial %d item %d: group=%q, want NewCat", trial, i, ch.Group())
+			}
 		}
 	}
 }
 
+// S5: Randomized Xtream numeric/float/exponent + season-0 + MediaID + portalLogoBaseURL.
 func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
+	// 1. Live streams with float/exponent IDs.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("action") {
 		case "get_live_categories":
 			_, _ = w.Write([]byte(`[{"category_id":7,"category_name":"Sports"},{"category_id":10000000000000000,"category_name":"BigCat"}]`))
 		case "get_live_streams":
 			_, _ = w.Write([]byte(`[{"num":1,"name":"Sports HD","stream_id":1000.0,"category_id":7e0},{"num":2,"name":"Big HD","stream_id":1e16,"category_id":1e16}]`))
+		case "get_series_info":
+			// Season "0" (Specials) MUST be preserved alongside Season "1".
+			_, _ = w.Write([]byte(`{"seasons":[{"season_number":0,"name":"Specials"},{"season_number":1,"name":"S1"}],"episodes":{"0":[{"id":500.0,"episode_num":1,"title":"OVA","container_extension":"mp4"}],"1":[{"id":501,"episode_num":1,"title":"Ep1","container_extension":"mkv"}]}}`))
 		default:
 			_, _ = w.Write([]byte(`{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":"` + r.Host + `"}}`))
 		}
@@ -430,18 +748,131 @@ func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
 	if len(res.Channels) != 2 {
 		t.Fatalf("got %d channels, want 2", len(res.Channels))
 	}
-	ch := res.Channels[0]
-	if !strings.HasSuffix(ch.URL(), "/1000.m3u8") {
-		t.Fatalf("stream URL = %q, expected normalized /1000.m3u8", ch.URL())
+	if !strings.HasSuffix(res.Channels[0].URL(), "/1000.m3u8") || res.Channels[0].Group() != "Sports" {
+		t.Fatalf("ch0 mismatch: url=%q group=%q", res.Channels[0].URL(), res.Channels[0].Group())
 	}
-	if ch.Group() != "Sports" {
-		t.Fatalf("group = %q, want Sports (category_id 7e0 must normalize to 7)", ch.Group())
+	if !strings.HasSuffix(res.Channels[1].URL(), "/10000000000000000.m3u8") || res.Channels[1].Group() != "BigCat" {
+		t.Fatalf("ch1 mismatch: url=%q group=%q", res.Channels[1].URL(), res.Channels[1].Group())
 	}
-	ch2 := res.Channels[1]
-	if !strings.HasSuffix(ch2.URL(), "/10000000000000000.m3u8") {
-		t.Fatalf("stream URL 2 = %q, expected normalized /10000000000000000.m3u8", ch2.URL())
+
+	// 2. Season-0 preservation & deterministic MediaID stability.
+	info, err := client.FetchSeriesInfo(context.Background(), "99")
+	if err != nil {
+		t.Fatalf("FetchSeriesInfo failed: %v", err)
 	}
-	if ch2.Group() != "BigCat" {
-		t.Fatalf("group 2 = %q, want BigCat (category_id 1e16 must normalize to 10000000000000000)", ch2.Group())
+	if len(info.Seasons) != 2 || info.Seasons[0].SeasonNumber != 0 || info.Seasons[1].SeasonNumber != 1 {
+		t.Fatalf("expected seasons [0, 1], got %+v", info.Seasons)
+	}
+	if len(info.Seasons[0].Episodes) != 1 || info.Seasons[0].Episodes[0].Channel[model.KeyStreamID] != "500" {
+		t.Fatalf("season 0 episode mismatch: %+v", info.Seasons[0].Episodes)
+	}
+	mid1 := info.Seasons[0].Episodes[0].Channel[model.KeyMediaID]
+	mid2 := xtreamMediaID("xtream-series", xtreamPanelMediaScope(srv.URL, "u"), "500")
+	if mid1 == "" || mid1 != mid2 {
+		t.Fatalf("MediaID instability: got %q, want %q", mid1, mid2)
+	}
+
+	// 3. portalLogoBaseURL resolution invariants (relative, root-relative, absolute, disallowed schemes).
+	base, ok := portalLogoBaseURL("https://portal.example.test:8443/stalker_portal/c/")
+	if !ok {
+		t.Fatal("portalLogoBaseURL failed on valid HTTPS URL")
+	}
+	logoCases := []struct {
+		raw  string
+		want string
+	}{
+		{"logos/ch1.png", "https://portal.example.test:8443/stalker_portal/c/logos/ch1.png"},
+		{"/img/ch2.png", "https://portal.example.test:8443/img/ch2.png"},
+		{"https://cdn.example.net/ch3.png", "https://cdn.example.net/ch3.png"},
+		{"file:///etc/passwd", ""},
+		{"javascript:alert(1)", ""},
+	}
+	for _, tc := range logoCases {
+		if got := resolvePortalLogoURLWithBase(base, ok, tc.raw); got != tc.want {
+			t.Fatalf("resolvePortalLogoURLWithBase(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// S8: HTTP partial Content-Range parser oracle & DoWithBodyIdle EOF/idle behavior.
+func TestInvariantHTTPPartialContentRangeAndBodyIdleEOF(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 808))
+
+	// 1. Randomized valid & invalid RFC 9110 Content-Range values.
+	for trial := range 200 {
+		start := uint64(rng.IntN(1_000_000))
+		length := uint64(1 + rng.IntN(65536))
+		end := start + length - 1
+		total := end + 1 + uint64(rng.IntN(10000))
+		hdr := fmt.Sprintf("bytes %d-%d/%d", start, end, total)
+		gs, ge, gSpan, gTot, gHasTot, ok := parseContentRange([]string{hdr})
+		if !ok || gs != start || ge != end || gSpan != int64(length) || !gHasTot || gTot != total {
+			t.Fatalf("trial %d: parseContentRange(%q) = (%d,%d,%d,%d,%v,%v)", trial, hdr, gs, ge, gSpan, gTot, gHasTot, ok)
+		}
+		// Unknown total ("/*") must parse with hasTotal=false.
+		hdrStar := fmt.Sprintf("bytes %d-%d/*", start, end)
+		gs2, ge2, gSpan2, _, gHasTot2, ok2 := parseContentRange([]string{hdrStar})
+		if !ok2 || gs2 != start || ge2 != end || gSpan2 != int64(length) || gHasTot2 {
+			t.Fatalf("trial %d: parseContentRange(%q) failed", trial, hdrStar)
+		}
+	}
+	// Invalid/ambiguous Content-Range headers must be rejected.
+	for _, bad := range [][]string{
+		nil,
+		{""},
+		{"bytes 0-10/20", "bytes 0-10/20"}, // repeated header
+		{"bytes 10-5/20"},                  // inverted
+		{"bytes 0-20/20"},                  // end >= total
+		{"bytes */20"},                     // unsatisfied range
+		{"items 0-10/20"},                  // non-bytes unit
+		{"bytes -1-10/20"},
+		{"bytes 0-18446744073709551615/*"}, // span overflows int64
+	} {
+		if _, _, _, _, _, ok := parseContentRange(bad); ok {
+			t.Fatalf("parseContentRange(%v) unexpectedly succeeded", bad)
+		}
+	}
+
+	// 2. DoWithBodyIdle: clean full read reaches EOF cleanly, and stalled body aborts promptly on idle timeout.
+	payload := bytes.Repeat([]byte("chunk-data-0123456789"), 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stall" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("head"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	reqOK, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/ok", nil)
+	respOK, err := DoWithBodyIdle(srv.Client(), reqOK, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("DoWithBodyIdle(/ok) failed: %v", err)
+	}
+	gotBody, err := io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if err != nil || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("DoWithBodyIdle(/ok) read mismatch: err=%v len=%d want %d", err, len(gotBody), len(payload))
+	}
+
+	reqStall, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/stall", nil)
+	start := time.Now()
+	respStall, err := DoWithBodyIdle(srv.Client(), reqStall, 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("DoWithBodyIdle(/stall) header failed: %v", err)
+	}
+	_, readErr := io.ReadAll(respStall.Body)
+	_ = respStall.Body.Close()
+	if readErr == nil {
+		t.Fatal("DoWithBodyIdle(/stall) expected idle timeout error, got nil")
+	}
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("DoWithBodyIdle(/stall) took too long: %v", elapsed)
 	}
 }

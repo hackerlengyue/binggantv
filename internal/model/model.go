@@ -290,6 +290,18 @@ func (ch Channel) LegacyRequestHeaderIdentity() string {
 	return ch.requestHeaderIdentity(true)
 }
 
+// RequestHeaderIdentityForParts computes RequestHeaderIdentity from explicit header fields
+// without requiring a Channel map clone.
+func RequestHeaderIdentityForParts(rawHeader, ua, ref, uaLit string) string {
+	return requestHeaderIdentityParts(rawHeader, ua, ref, uaLit, false)
+}
+
+// LegacyRequestHeaderIdentityForParts computes LegacyRequestHeaderIdentity from explicit header
+// fields without requiring a Channel map clone.
+func LegacyRequestHeaderIdentityForParts(rawHeader, ua, ref, uaLit string) string {
+	return requestHeaderIdentityParts(rawHeader, ua, ref, uaLit, true)
+}
+
 func (ch Channel) requestHeaderIdentity(legacy bool) string {
 	if ch == nil {
 		return ""
@@ -303,7 +315,95 @@ func (ch Channel) requestHeaderIdentity(legacy bool) string {
 	)
 }
 
+type requestHeaderIdentityCacheEntry struct {
+	rawHeader string
+	ua        string
+	ref       string
+	uaLit     string
+	id        string
+}
+
+const requestHeaderIdentityCacheSize = 256
+
+var requestHeaderIdentityCache [requestHeaderIdentityCacheSize]atomic.Pointer[requestHeaderIdentityCacheEntry]
+
+func requestHeaderIdentityCacheIndex(rawHeader, ua, ref, uaLit string) uint32 {
+	var h uint32 = 2166136261
+	if rawHeader != "" {
+		h ^= uint32(len(rawHeader))
+		h *= 16777619
+		h ^= uint32(rawHeader[0])
+		h *= 16777619
+		h ^= uint32(rawHeader[len(rawHeader)>>1])
+		h *= 16777619
+		h ^= uint32(rawHeader[len(rawHeader)-1])
+		h *= 16777619
+	}
+	if ua != "" {
+		h ^= uint32(len(ua)) ^ 0x11
+		h *= 16777619
+		h ^= uint32(ua[0])
+		h *= 16777619
+		h ^= uint32(ua[len(ua)>>1])
+		h *= 16777619
+		h ^= uint32(ua[len(ua)-1])
+		h *= 16777619
+	}
+	if ref != "" {
+		h ^= uint32(len(ref)) ^ 0x22
+		h *= 16777619
+		h ^= uint32(ref[0])
+		h *= 16777619
+		h ^= uint32(ref[len(ref)>>1])
+		h *= 16777619
+		h ^= uint32(ref[len(ref)-1])
+		h *= 16777619
+	}
+	if uaLit == "1" {
+		h ^= 0x55
+		h *= 16777619
+	}
+	return h & (requestHeaderIdentityCacheSize - 1)
+}
+
 func requestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, uaLit string, legacy bool) string {
+	if legacy && rawHeaderIn == "" {
+		// Without http-header, legacy and current formats differ only when
+		// uaLit == "1" (which legacy ignores); reuse the lock-free cache.
+		return requestHeaderIdentityParts("", uaIn, refIn, "", false)
+	}
+	// Zero-alloc lock-free cache for non-legacy requests (common single-UA, UA+Ref,
+	// and shared source header templates across 20k+ channels).
+	if !legacy {
+		if rawHeaderIn == "" && uaIn == "" && refIn == "" {
+			return ""
+		}
+		if len(rawHeaderIn)+len(uaIn)+len(refIn) <= 512 {
+			normLit := ""
+			if uaLit == "1" {
+				normLit = "1"
+			}
+			slot := requestHeaderIdentityCacheIndex(rawHeaderIn, uaIn, refIn, normLit)
+			if e := requestHeaderIdentityCache[slot].Load(); e != nil &&
+				e.ua == uaIn && e.ref == refIn && e.rawHeader == rawHeaderIn && e.uaLit == normLit {
+				return e.id
+			}
+			id := computeRequestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, normLit, false)
+			// Clone keys before storing in global cache so large playlist backing arrays are never retained.
+			requestHeaderIdentityCache[slot].Store(&requestHeaderIdentityCacheEntry{
+				rawHeader: strings.Clone(rawHeaderIn),
+				ua:        strings.Clone(uaIn),
+				ref:       strings.Clone(refIn),
+				uaLit:     normLit,
+				id:        id,
+			})
+			return id
+		}
+	}
+	return computeRequestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, uaLit, legacy)
+}
+
+func computeRequestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, uaLit string, legacy bool) string {
 	// The raw http-header text keeps the request parser's ASCII-only padding rules in the
 	// current format, while dedicated fields match the playback resolver (strings.TrimSpace).
 	trim := headerIdentityASCIITrim
@@ -452,16 +552,9 @@ func requestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, uaLit string, legacy b
 	return b.String()
 }
 
-type channelKeyStamp struct {
-	key              string
-	name             string
+type channelKeyStampExtra struct {
 	tvgName          string
-	url              string
 	streamID         string
-	rawHeader        string
-	ua               string
-	uaLit            string
-	ref              string
 	isFusion         string
 	fusionVideo      string
 	fusionAudio      string
@@ -470,91 +563,198 @@ type channelKeyStamp struct {
 	stalkerMAC       string
 	stalkerMediaType string
 	stalkerSeries    string
+}
+
+type channelKeyStamp struct {
+	key              string
+	name             string
+	url              string
+	rawHeader        string
+	ua               string
+	ref              string
+	uaLit            string
+	extra            *channelKeyStampExtra
 	nameBlank        bool
 	urlBlank         bool
+	exactSimpleCount uint8
+	hasUA            bool
+	hasRef           bool
 }
 
-var channelKeyCache [512]atomic.Pointer[channelKeyStamp]
+const channelKeyCacheSets = 65536
+
+// 2-way set-associative cache (131,072 total slots) indexed by the top 4 hex
+// nibbles of the 16-char SHA-1 channel key (>99.6% hit rate at 20k channels).
+var channelKeyCache [channelKeyCacheSets][2]atomic.Pointer[channelKeyStamp]
+
+func hexNibble(b byte) uint32 {
+	if b <= '9' {
+		return uint32(b-'0') & 0xF
+	}
+	return (uint32(b-'a') + 10) & 0xF
+}
 
 func channelKeyCacheIndex(k string) uint32 {
-	// k is a 16-byte lowercase hex string; combine 3 hex nibbles for 9-bit index.
-	return ((uint32(k[0]) << 6) ^ (uint32(k[1]) << 3) ^ uint32(k[2])) & 511
+	// k is a 16-byte lowercase hex string; decode 4 hex nibbles for a uniform 16-bit index.
+	return (hexNibble(k[0]) << 12) | (hexNibble(k[1]) << 8) | (hexNibble(k[2]) << 4) | hexNibble(k[3])
 }
 
-func (ch Channel) matchesKeyStamp(stored string) bool {
-	if len(stored) != 16 {
-		return false
-	}
-	e := channelKeyCache[channelKeyCacheIndex(stored)].Load()
-	if e == nil || e.key != stored {
-		return false
+func (ch Channel) stampEquals(e *channelKeyStamp) bool {
+	// Fast pigeonhole path: when len(ch) equals the exact count of verified
+	// distinct keys (KeyChannelKey + KeyName + KeyURL [+ KeyHTTPUserAgent] [+ KeyHTTPReferrer]),
+	// no other key-affecting field can possibly exist in the map.
+	if e.exactSimpleCount != 0 && len(ch) == int(e.exactSimpleCount) {
+		if v, ok := ch[KeyName]; !ok || v != e.name {
+			return false
+		}
+		if v, ok := ch[KeyURL]; !ok || v != e.url {
+			return false
+		}
+		if e.hasUA {
+			if v, ok := ch[KeyHTTPUserAgent]; !ok || v != e.ua {
+				return false
+			}
+		}
+		if e.hasRef {
+			if v, ok := ch[KeyHTTPReferrer]; !ok || v != e.ref {
+				return false
+			}
+		}
+		return true
 	}
 	if ch[KeyName] != e.name ||
 		ch[KeyURL] != e.url ||
 		ch[KeyHTTPUserAgent] != e.ua ||
 		ch[KeyHTTPReferrer] != e.ref ||
 		ch[KeyHTTPHeader] != e.rawHeader ||
-		ch[KeyHTTPUserAgentLiteral] != e.uaLit ||
-		ch[KeyFusionAudio] != e.fusionAudio ||
-		ch[KeyStalkerCmd] != e.stalkerCmd {
+		ch[KeyHTTPUserAgentLiteral] != e.uaLit {
 		return false
 	}
-	if e.nameBlank && ch[KeyTvgName] != e.tvgName {
+	var ex *channelKeyStampExtra = e.extra
+	if ex == nil {
+		if ch[KeyFusionAudio] != "" || ch[KeyStalkerCmd] != "" {
+			return false
+		}
+		if e.nameBlank && ch[KeyTvgName] != "" {
+			return false
+		}
+		if e.urlBlank && ch[KeyStreamID] != "" {
+			return false
+		}
+		return true
+	}
+	if ch[KeyFusionAudio] != ex.fusionAudio || ch[KeyStalkerCmd] != ex.stalkerCmd {
 		return false
 	}
-	if e.urlBlank && ch[KeyStreamID] != e.streamID {
+	if e.nameBlank && ch[KeyTvgName] != ex.tvgName {
 		return false
 	}
-	if e.fusionAudio != "" && (ch[KeyIsFusion] != e.isFusion || ch[KeyFusionVideo] != e.fusionVideo) {
+	if e.urlBlank && ch[KeyStreamID] != ex.streamID {
 		return false
 	}
-	if e.stalkerCmd != "" && (ch[KeyStalkerPortal] != e.stalkerPortal ||
-		ch[KeyStalkerMAC] != e.stalkerMAC ||
-		ch[KeyStalkerMediaType] != e.stalkerMediaType ||
-		ch[KeyStalkerSeries] != e.stalkerSeries) {
+	if ex.fusionAudio != "" && (ch[KeyIsFusion] != ex.isFusion || ch[KeyFusionVideo] != ex.fusionVideo) {
+		return false
+	}
+	if ex.stalkerCmd != "" && (ch[KeyStalkerPortal] != ex.stalkerPortal ||
+		ch[KeyStalkerMAC] != ex.stalkerMAC ||
+		ch[KeyStalkerMediaType] != ex.stalkerMediaType ||
+		ch[KeyStalkerSeries] != ex.stalkerSeries) {
 		return false
 	}
 	return true
+}
+
+func (ch Channel) matchesKeyStamp(stored string) bool {
+	if len(stored) != 16 {
+		return false
+	}
+	set := &channelKeyCache[channelKeyCacheIndex(stored)]
+	if e0 := set[0].Load(); e0 != nil && e0.key == stored {
+		return ch.stampEquals(e0)
+	}
+	if e1 := set[1].Load(); e1 != nil && e1.key == stored {
+		return ch.stampEquals(e1)
+	}
+	return false
 }
 
 func (ch Channel) storeKeyStamp(key string) {
 	if len(key) != 16 {
 		return
 	}
-	name := ch[KeyName]
-	rawURL := ch[KeyURL]
+	name, hasName := ch[KeyName]
+	rawURL, hasURL := ch[KeyURL]
+	ua, hasUA := ch[KeyHTTPUserAgent]
+	ref, hasRef := ch[KeyHTTPReferrer]
+	rawHeader := ch[KeyHTTPHeader]
+	uaLit := ch[KeyHTTPUserAgentLiteral]
 	fusionAudio := ch[KeyFusionAudio]
 	stalkerCmd := ch[KeyStalkerCmd]
 	e := &channelKeyStamp{
-		key:         key,
-		name:        name,
-		url:         rawURL,
-		rawHeader:   ch[KeyHTTPHeader],
-		ua:          ch[KeyHTTPUserAgent],
-		uaLit:       ch[KeyHTTPUserAgentLiteral],
-		ref:         ch[KeyHTTPReferrer],
-		fusionAudio: fusionAudio,
-		stalkerCmd:  stalkerCmd,
-		nameBlank:   strings.TrimSpace(name) == "",
-		urlBlank:    strings.TrimSpace(rawURL) == "",
+		key:       key,
+		name:      name,
+		url:       rawURL,
+		rawHeader: rawHeader,
+		ua:        ua,
+		uaLit:     uaLit,
+		ref:       ref,
+		nameBlank: strings.TrimSpace(name) == "",
+		urlBlank:  strings.TrimSpace(rawURL) == "",
 	}
-	if e.nameBlank {
-		e.tvgName = ch[KeyTvgName]
+	if hasName && hasURL && !e.nameBlank && !e.urlBlank &&
+		rawHeader == "" && uaLit == "" && fusionAudio == "" && stalkerCmd == "" {
+		cnt := uint8(3) // KeyChannelKey + KeyName + KeyURL
+		if hasUA {
+			cnt++
+			e.hasUA = true
+		}
+		if hasRef {
+			cnt++
+			e.hasRef = true
+		}
+		if _, hasKey := ch[KeyChannelKey]; hasKey && len(ch) == int(cnt) {
+			e.exactSimpleCount = cnt
+		} else if !hasKey && len(ch)+1 == int(cnt) {
+			// EnsureKey stores ch[KeyChannelKey] immediately after keyForIdentity returns.
+			e.exactSimpleCount = cnt
+		}
 	}
-	if e.urlBlank {
-		e.streamID = ch[KeyStreamID]
+	if e.nameBlank || e.urlBlank || fusionAudio != "" || stalkerCmd != "" {
+		ex := &channelKeyStampExtra{
+			fusionAudio: fusionAudio,
+			stalkerCmd:  stalkerCmd,
+		}
+		if e.nameBlank {
+			ex.tvgName = ch[KeyTvgName]
+		}
+		if e.urlBlank {
+			ex.streamID = ch[KeyStreamID]
+		}
+		if fusionAudio != "" {
+			ex.isFusion = ch[KeyIsFusion]
+			ex.fusionVideo = ch[KeyFusionVideo]
+		}
+		if stalkerCmd != "" {
+			ex.stalkerPortal = ch[KeyStalkerPortal]
+			ex.stalkerMAC = ch[KeyStalkerMAC]
+			ex.stalkerMediaType = ch[KeyStalkerMediaType]
+			ex.stalkerSeries = ch[KeyStalkerSeries]
+		}
+		e.extra = ex
 	}
-	if fusionAudio != "" {
-		e.isFusion = ch[KeyIsFusion]
-		e.fusionVideo = ch[KeyFusionVideo]
+	set := &channelKeyCache[channelKeyCacheIndex(key)]
+	e0 := set[0].Load()
+	if e0 == nil || e0.key == key {
+		set[0].Store(e)
+		return
 	}
-	if stalkerCmd != "" {
-		e.stalkerPortal = ch[KeyStalkerPortal]
-		e.stalkerMAC = ch[KeyStalkerMAC]
-		e.stalkerMediaType = ch[KeyStalkerMediaType]
-		e.stalkerSeries = ch[KeyStalkerSeries]
+	e1 := set[1].Load()
+	if e1 == nil || e1.key == key {
+		set[1].Store(e)
+		return
 	}
-	channelKeyCache[channelKeyCacheIndex(key)].Store(e)
+	set[1].Store(e0)
+	set[0].Store(e)
 }
 
 func appendLowerString(dst []byte, s string) []byte {
@@ -691,6 +891,11 @@ func (ch Channel) KeyWithOverrides(stalkerPortal, stalkerMAC, httpHeader, httpUA
 	sum := sha1.Sum(input)
 	var key [16]byte
 	hex.Encode(key[:], sum[:8])
+	if ch != nil {
+		if stored := ch[KeyChannelKey]; stored == string(key[:]) {
+			return stored
+		}
+	}
 	return string(key[:])
 }
 

@@ -4,62 +4,32 @@ package netx
 
 import (
 	"errors"
-	"net"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// proxyBridgeWatchPeerCloseAfterStage monitors client for peer FIN/RST without consuming
-// additional bytes from the socket receive buffer once the staging buffer is full.
-// It returns true when the peer reports a socket error / TCP RST, or when requireFullBody
-// is true and the peer closes before sending contentLength total body bytes.
-func proxyBridgeWatchPeerCloseAfterStage(client net.Conn, done <-chan struct{}, receivedBytes, contentLength int64, requireFullBody bool) bool {
-	sc, ok := client.(syscall.Conn)
-	if !ok {
-		return false
-	}
-	rawConn, err := sc.SyscallConn()
+type peerCloseProber struct {
+	kq int
+}
+
+func newPeerCloseProber() (peerCloseProber, bool) {
+	kq, err := unix.Kqueue()
 	if err != nil {
-		return false
+		return peerCloseProber{kq: -1}, false
 	}
+	return peerCloseProber{kq: kq}, true
+}
 
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-done:
-			return false
-		default:
-		}
-		abort, stop := proxyBridgeProbePeerClose(rawConn, receivedBytes, contentLength, requireFullBody)
-		if stop {
-			select {
-			case <-done:
-				return false
-			default:
-			}
-			return abort
-		}
-		select {
-		case <-done:
-			return false
-		case <-ticker.C:
-		}
+func (p *peerCloseProber) close() {
+	if p.kq >= 0 {
+		_ = unix.Close(p.kq)
+		p.kq = -1
 	}
 }
 
-func proxyBridgeProbePeerClose(rawConn syscall.RawConn, receivedBytes, contentLength int64, requireFullBody bool) (abort, stop bool) {
+func (p *peerCloseProber) probe(rawConn syscall.RawConn, receivedBytes, contentLength int64, requireFullBody bool) (abort, stop bool) {
 	ctrlErr := rawConn.Control(func(fd uintptr) {
-		kq, err := unix.Kqueue()
-		if err != nil {
-			stop = true
-			return
-		}
-		defer unix.Close(kq)
-
 		changes := []unix.Kevent_t{{
 			Ident:  uint64(fd),
 			Filter: unix.EVFILT_READ,
@@ -67,7 +37,7 @@ func proxyBridgeProbePeerClose(rawConn syscall.RawConn, receivedBytes, contentLe
 		}}
 		var events [1]unix.Kevent_t
 		zero := unix.Timespec{}
-		n, keErr := unix.Kevent(kq, changes, events[:], &zero)
+		n, keErr := unix.Kevent(p.kq, changes, events[:], &zero)
 		if keErr != nil {
 			if errors.Is(keErr, unix.EINTR) {
 				return
@@ -96,18 +66,16 @@ func proxyBridgeProbePeerClose(rawConn syscall.RawConn, receivedBytes, contentLe
 			stop = true
 			return
 		}
-		if ev.Flags&unix.EV_EOF != 0 && requireFullBody {
-			unread, nreadErr := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_NREAD)
-			if nreadErr != nil {
-				abort = true
-				stop = true
-				return
+		if ev.Flags&unix.EV_EOF != 0 {
+			if requireFullBody {
+				unread, nreadErr := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_NREAD)
+				if nreadErr != nil || receivedBytes+int64(unread) < contentLength {
+					abort = true
+				}
 			}
-			if receivedBytes+int64(unread) < contentLength {
-				abort = true
-				stop = true
-				return
-			}
+			// Clean peer half-close (EV_EOF, Fflags == 0): stop watching once the
+			// body completeness check has settled instead of polling every 20ms.
+			stop = true
 		}
 	})
 	if ctrlErr != nil {

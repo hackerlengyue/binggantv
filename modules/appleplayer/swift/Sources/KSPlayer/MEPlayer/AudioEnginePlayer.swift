@@ -17,90 +17,6 @@ public protocol AudioOutput: FrameOutput {
     func prepare(audioFormat: AVAudioFormat)
 }
 
-public protocol AudioDynamicsProcessor {
-    var audioUnitForDynamicsProcessor: AudioUnit { get }
-}
-
-public extension AudioDynamicsProcessor {
-    var attackTime: Float {
-        get {
-            var value = AudioUnitParameterValue(1.0)
-            AudioUnitGetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, &value)
-            return value
-        }
-        set {
-            AudioUnitSetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, AudioUnitParameterValue(newValue), 0)
-        }
-    }
-
-    var releaseTime: Float {
-        get {
-            var value = AudioUnitParameterValue(1.0)
-            AudioUnitGetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_ReleaseTime, kAudioUnitScope_Global, 0, &value)
-            return value
-        }
-        set {
-            AudioUnitSetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_ReleaseTime, kAudioUnitScope_Global, 0, AudioUnitParameterValue(newValue), 0)
-        }
-    }
-
-    var threshold: Float {
-        get {
-            var value = AudioUnitParameterValue(1.0)
-            AudioUnitGetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, &value)
-            return value
-        }
-        set {
-            AudioUnitSetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, AudioUnitParameterValue(newValue), 0)
-        }
-    }
-
-    var expansionRatio: Float {
-        get {
-            var value = AudioUnitParameterValue(1.0)
-            AudioUnitGetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_ExpansionRatio, kAudioUnitScope_Global, 0, &value)
-            return value
-        }
-        set {
-            AudioUnitSetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_ExpansionRatio, kAudioUnitScope_Global, 0, AudioUnitParameterValue(newValue), 0)
-        }
-    }
-
-    var overallGain: Float {
-        get {
-            var value = AudioUnitParameterValue(1.0)
-            AudioUnitGetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_OverallGain, kAudioUnitScope_Global, 0, &value)
-            return value
-        }
-        set {
-            AudioUnitSetParameter(audioUnitForDynamicsProcessor, kDynamicsProcessorParam_OverallGain, kAudioUnitScope_Global, 0, AudioUnitParameterValue(newValue), 0)
-        }
-    }
-}
-
-public final class AudioEngineDynamicsPlayer: AudioEnginePlayer, AudioDynamicsProcessor {
-    private let dynamicsProcessor = AVAudioUnitEffect(audioComponentDescription:
-        AudioComponentDescription(componentType: kAudioUnitType_Effect,
-                                  componentSubType: kAudioUnitSubType_DynamicsProcessor,
-                                  componentManufacturer: kAudioUnitManufacturer_Apple,
-                                  componentFlags: 0,
-                                  componentFlagsMask: 0))
-    public var audioUnitForDynamicsProcessor: AudioUnit {
-        dynamicsProcessor.audioUnit
-    }
-
-    override func audioNodes() -> [AVAudioNode] {
-        var nodes: [AVAudioNode] = [dynamicsProcessor]
-        nodes.append(contentsOf: super.audioNodes())
-        return nodes
-    }
-
-    public required init() {
-        super.init()
-        engine.attach(dynamicsProcessor)
-    }
-}
-
 public class AudioEnginePlayer: AudioOutput {
     public let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
@@ -195,7 +111,6 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     private func observeConfigurationChanges() {
-        #if os(macOS)
         guard configurationChangeObserver == nil else { return }
         let generation = configurationGeneration
         configurationChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
@@ -203,7 +118,6 @@ public class AudioEnginePlayer: AudioOutput {
                 self?.rebuildAfterOutputFormatChange(configurationGeneration: generation)
             }
         }
-        #endif
     }
 
     deinit {
@@ -249,10 +163,6 @@ public class AudioEnginePlayer: AudioOutput {
         }
         guard sourceNodeAudioFormat != audioFormat else { return }
         sourceNodeAudioFormat = audioFormat
-        #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
-        KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
-        #endif
         KSLog("[audio] outputFormat AudioFormat: \(audioFormat)")
         if let channelLayout = audioFormat.channelLayout {
             KSLog("[audio] outputFormat channelLayout \(channelLayout.channelDescriptions)")
@@ -356,12 +266,7 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     private func currentOutputLatency() -> TimeInterval {
-        #if os(macOS)
         let deviceLatency = engine.outputNode.presentationLatency
-        #else
-        // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
-        let deviceLatency = AVAudioSession.sharedInstance().outputLatency
-        #endif
         let pitchLatency = timePitch.bypass ? 0 : timePitch.auAudioUnit.latency
         return deviceLatency + pitchLatency
     }

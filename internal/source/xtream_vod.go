@@ -461,6 +461,52 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	}, nil
 }
 
+// decodeXtreamObjectStream streams a JSON array/object catalog of JSON objects,
+// handling non-object skipping, invalid object-envelope rejection, and object
+// token framing once for both VOD and Series catalogs.
+func decodeXtreamObjectStream(
+	r io.Reader,
+	stage, label string,
+	maxEntries int,
+	maxBytes int64,
+	readFields func(dec *jsontext.Decoder) (validObjEnv bool, itemBytes int64, err error),
+) (bool, error) {
+	return decodeXtreamCatalogStream(r, stage, label, maxEntries, maxBytes, func(dec *jsontext.Decoder, isObjEnv bool) (int64, error) {
+		if dec.PeekKind() != '{' {
+			if err := dec.SkipValue(); err != nil {
+				return 0, err
+			}
+			if isObjEnv {
+				return 0, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"接口返回格式无效")
+			}
+			return 0, nil
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
+		}
+		validObjEnv, itemBytes, err := readFields(dec)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
+		}
+		if isObjEnv && !validObjEnv {
+			return 0, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"接口返回格式无效")
+		}
+		return itemBytes, nil
+	})
+}
+
+func resolveXtreamCatalogGroup(catMap map[string]string, cid string, usedCats map[string]struct{}) string {
+	group := catMap[cid]
+	if group == "" {
+		group = model.DefaultUncategorizedGroup
+	}
+	usedCats[group] = struct{}{}
+	return group
+}
+
 func (x *XtreamClient) decodeVODStreams(
 	r io.Reader,
 	base, streamBase, logoBase string,
@@ -475,25 +521,13 @@ func (x *XtreamClient) decodeVODStreams(
 	mediaScope := xtreamPanelMediaScope(base, x.Username)
 	parsedLogoBase, hasLogoBase := portalLogoBaseURL(logoBase)
 
-	isNull, err := decodeXtreamCatalogStream(r, "vod", "点播", maxEntries, maxBytes, func(dec *jsontext.Decoder, isObjEnv bool) (int64, error) {
-		if dec.PeekKind() != '{' {
-			if err := dec.SkipValue(); err != nil {
-				return 0, err
-			}
-			if isObjEnv {
-				return 0, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
-			}
-			return 0, nil
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return 0, err
-		}
+	isNull, err := decodeXtreamObjectStream(r, "vod", "点播", maxEntries, maxBytes, func(dec *jsontext.Decoder) (bool, int64, error) {
 		var streamID, extRaw, direct, name, cid, streamIcon, ratingA, ratingB, addedRaw, yearRaw, releaseDate, plot string
 		var hasStreamID, hasDirect bool
 		for dec.PeekKind() != '}' {
 			keyTok, err := dec.ReadToken()
 			if err != nil {
-				return 0, err
+				return false, 0, err
 			}
 			switch keyTok.String() {
 			case "stream_id":
@@ -526,31 +560,19 @@ func (x *XtreamClient) decodeVODStreams(
 				err = dec.SkipValue()
 			}
 			if err != nil {
-				return 0, err
+				return false, 0, err
 			}
 		}
-		if _, err := dec.ReadToken(); err != nil {
-			return 0, err
-		}
-		if isObjEnv && !hasStreamID && !hasDirect {
-			return 0, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
-		}
-
+		validObjEnv := hasStreamID || hasDirect
 		ext := sanitizeXtreamContainerExt(extRaw)
 		playURL := resolveXtreamVODPlayURL(portalHost, direct, moviePrefix, streamID, ext)
 		if playURL == "" {
-			return 0, nil
+			return validObjEnv, 0, nil
 		}
-
 		if name == "" {
 			name = model.DefaultUntitledChannel
 		}
-		group := catMap[cid]
-		if group == "" {
-			group = model.DefaultUncategorizedGroup
-		}
-		usedCats[group] = struct{}{}
-
+		group := resolveXtreamCatalogGroup(catMap, cid, usedCats)
 		poster := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, streamIcon)
 		rating := firstNonEmptyXtream(ratingA, ratingB)
 		added := formatXtreamDateValue(addedRaw)
@@ -584,13 +606,10 @@ func (x *XtreamClient) decodeVODStreams(
 		}
 		ch.EnsureKey()
 		channels = append(channels, ch)
-		return approxChannelBytes(ch), nil
+		return validObjEnv, approxChannelBytes(ch), nil
 	})
-	if err != nil {
+	if err != nil || isNull {
 		return nil, nil, err
-	}
-	if isNull {
-		return nil, nil, nil
 	}
 	return channels, usedCats, nil
 }
@@ -632,25 +651,13 @@ func (x *XtreamClient) decodeSeriesCatalog(
 	usedCats := make(map[string]struct{})
 	parsedLogoBase, hasLogoBase := portalLogoBaseURL(logoBase)
 
-	isNull, err := decodeXtreamCatalogStream(r, "series", "剧集", maxEntries, maxBytes, func(dec *jsontext.Decoder, isObjEnv bool) (int64, error) {
-		if dec.PeekKind() != '{' {
-			if err := dec.SkipValue(); err != nil {
-				return 0, err
-			}
-			if isObjEnv {
-				return 0, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
-			}
-			return 0, nil
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return 0, err
-		}
+	isNull, err := decodeXtreamObjectStream(r, "series", "剧集", maxEntries, maxBytes, func(dec *jsontext.Decoder) (bool, int64, error) {
 		var seriesID, name, cid, cover, plot, cast, genre, relA, relB, yearRaw, ratingA, ratingB string
 		var hasSeriesID bool
 		for dec.PeekKind() != '}' {
 			keyTok, err := dec.ReadToken()
 			if err != nil {
-				return 0, err
+				return false, 0, err
 			}
 			switch keyTok.String() {
 			case "series_id":
@@ -682,27 +689,16 @@ func (x *XtreamClient) decodeSeriesCatalog(
 				err = dec.SkipValue()
 			}
 			if err != nil {
-				return 0, err
+				return false, 0, err
 			}
 		}
-		if _, err := dec.ReadToken(); err != nil {
-			return 0, err
-		}
-		if isObjEnv && !hasSeriesID {
-			return 0, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
-		}
 		if seriesID == "" {
-			return 0, nil
+			return hasSeriesID, 0, nil
 		}
 		if name == "" {
 			name = model.DefaultUntitledChannel
 		}
-		group := catMap[cid]
-		if group == "" {
-			group = model.DefaultUncategorizedGroup
-		}
-		usedCats[group] = struct{}{}
-
+		group := resolveXtreamCatalogGroup(catMap, cid, usedCats)
 		si := SeriesItem{
 			SeriesID:     seriesID,
 			Name:         name,
@@ -715,13 +711,10 @@ func (x *XtreamClient) decodeSeriesCatalog(
 			CategoryName: group,
 		}
 		items = append(items, si)
-		return approxSeriesItemBytes(si), nil
+		return hasSeriesID, approxSeriesItemBytes(si), nil
 	})
-	if err != nil {
+	if err != nil || isNull {
 		return nil, nil, err
-	}
-	if isNull {
-		return nil, nil, nil
 	}
 	return items, usedCats, nil
 }

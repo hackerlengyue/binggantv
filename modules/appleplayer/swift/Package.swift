@@ -22,7 +22,6 @@ let package = Package(
             ],
             exclude: [
                 "LICENSE",
-                "SwiftUI",
             ]
         ),
         .target(
@@ -61,6 +60,12 @@ let package = Package(
             name: "AppleplayerSecurityTests",
             dependencies: ["Appleplayer", "PlaybackTestSupport"],
             path: "Tests/Appleplayer",
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-exported_symbol", "-Xlinker", "_*"])]
+        ),
+        .testTarget(
+            name: "KSPlayerTests",
+            dependencies: ["KSPlayer", "Appleplayer", "PlaybackTestSupport"],
+            path: "Tests/KSPlayerTests",
             linkerSettings: [.unsafeFlags(["-Xlinker", "-exported_symbol", "-Xlinker", "_*"])]
         ),
     ],

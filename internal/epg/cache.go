@@ -126,8 +126,11 @@ type Manager struct {
 	warmups     map[string]*guideWarm
 	warmSem     chan struct{}
 	downloadSem chan struct{}
-	// diyp caches parsed DIYP schedules per (URL, channel, date, location) under mu.
+	// diyp caches parsed DIYP schedules per (URL, channel, date, location) under mu,
+	// with diypHead/diypTail maintaining insertion order (tail = oldest) for O(1) eviction.
 	diyp         map[diypScheduleKey]*diypEntry
+	diypHead     *diypEntry
+	diypTail     *diypEntry
 	diypBytes    int64
 	maxDIYPBytes int64 // Immutable after construction.
 	// xtreamZones caches panel timezones by Xtream account under mu.
@@ -226,6 +229,7 @@ type guideWarm struct {
 // made so a later lookup can reject a schedule from a changed route. Entries
 // are immutable after publication.
 type diypEntry struct {
+	key           diypScheduleKey
 	programs      []Programme
 	date          time.Time
 	fetchedAt     time.Time
@@ -233,6 +237,7 @@ type diypEntry struct {
 	nativeHops    map[string]string
 	retainedBytes int64
 	lookup        uint64
+	prev, next    *diypEntry
 }
 
 type diypLookupVersion struct {
@@ -266,15 +271,11 @@ type diypScheduleKey struct {
 	location *time.Location
 }
 
-// cachedDIYPSchedule returns a copy of the cached DIYP schedule for key when it
+// cachedDIYPScheduleContext returns a copy of the cached DIYP schedule for key when it
 // is still fresh and still belongs to spec's proxy route. Today's schedule
 // expires quickly because it grows through the day; past days are immutable and
 // kept for longer. A schedule fetched through a route that is no longer valid is
 // dropped instead of being served.
-func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key diypScheduleKey, now time.Time) ([]Programme, bool) {
-	return m.cachedDIYPScheduleContext(context.Background(), spec, key, now)
-}
-
 func (m *Manager) cachedDIYPScheduleContext(ctx context.Context, spec SourceSpec, key diypScheduleKey, now time.Time) ([]Programme, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
@@ -332,7 +333,7 @@ func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date t
 		return
 	}
 	entry := &diypEntry{
-		programs: cloneDIYPCacheProgrammes(programs), date: date, fetchedAt: time.Now(),
+		key: key, programs: cloneDIYPCacheProgrammes(programs), date: date, fetchedAt: time.Now(),
 		specKey: specKey, nativeHops: maps.Clone(hops), retainedBytes: size, lookup: version.order,
 	}
 	m.mu.Lock()
@@ -348,22 +349,42 @@ func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date t
 	}
 	m.deleteDIYPScheduleLocked(key)
 	m.diyp[key] = entry
+	m.diypPushFrontLocked(entry)
 	m.diypBytes += size
-	for len(m.diyp) > maxDIYPCacheEntries || m.diypBytes > m.maxDIYPBytes {
-		var oldestKey diypScheduleKey
-		var oldest *diypEntry
-		for candidate, entry := range m.diyp {
-			if oldest == nil || entry.fetchedAt.Before(oldest.fetchedAt) ||
-				(entry.fetchedAt.Equal(oldest.fetchedAt) && candidate.digest < oldestKey.digest) {
-				oldestKey, oldest = candidate, entry
-			}
-		}
-		m.deleteDIYPScheduleLocked(oldestKey)
+	for (len(m.diyp) > maxDIYPCacheEntries || m.diypBytes > m.maxDIYPBytes) && m.diypTail != nil {
+		m.deleteDIYPScheduleLocked(m.diypTail.key)
 	}
+}
+
+func (m *Manager) diypPushFrontLocked(e *diypEntry) {
+	e.prev = nil
+	e.next = m.diypHead
+	if m.diypHead != nil {
+		m.diypHead.prev = e
+	} else {
+		m.diypTail = e
+	}
+	m.diypHead = e
+}
+
+func (m *Manager) diypUnlinkLocked(e *diypEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		m.diypHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		m.diypTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
 }
 
 func (m *Manager) deleteDIYPScheduleLocked(key diypScheduleKey) {
 	if entry := m.diyp[key]; entry != nil {
+		m.diypUnlinkLocked(entry)
 		m.diypBytes -= entry.retainedBytes
 		delete(m.diyp, key)
 	}
@@ -969,19 +990,9 @@ func cacheRouteValid(spec SourceSpec) bool {
 	return spec.CacheValid == nil || spec.CacheValid()
 }
 
-// HasFreshCache reports whether any of specs has a fresh (non-expired)
-// cached guide in memory or on disk within maxAge, using each spec's exact
-// cache key (never comparing redacted URLs) and respecting spec.CacheValid.
-// DIYP schedules are considered source-wide; use HasFreshCacheForChannel to
-// scope them to one channel. A nonpositive maxAge reports false.
-func (m *Manager) HasFreshCache(specs []SourceSpec, now time.Time, maxAge time.Duration) bool {
-	return m.HasFreshCacheForChannel(specs, nil, time.Time{}, now, maxAge)
-}
-
 // HasFreshCacheForChannel reports whether any of specs has a fresh cached
 // guide the player could serve for ch on day (defaulting to now when
-// day.IsZero()) within maxAge. A nil ch keeps the source-wide behavior of
-// HasFreshCache.
+// day.IsZero()) within maxAge. A nil ch checks source-wide freshness.
 //
 // XMLTV guides are source-wide, but a guide loaded in memory is only accepted
 // when it actually carries programmes for ch on day: an XMLTV endpoint can fall
@@ -3534,6 +3545,8 @@ func (m *Manager) ClearCache() error {
 	// expects the drawer to refetch them too. Advance the DIYP generation so a
 	// fetch already in flight cannot repopulate the cache after this clear.
 	clear(m.diyp)
+	m.diypHead = nil
+	m.diypTail = nil
 	m.diypBytes = 0
 	clear(m.xtreamZones)
 	m.cacheGen++

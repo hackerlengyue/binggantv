@@ -5,38 +5,10 @@
 //  Created by kintan on 2018/3/9.
 //
 
+import AppKit
 import AVFoundation
 import CryptoKit
-import SwiftUI
 import UniformTypeIdentifiers
-
-#if canImport(UIKit)
-import UIKit
-#else
-import AppKit
-#endif
-open class LayerContainerView: UIView {
-    #if canImport(UIKit)
-    override open class var layerClass: AnyClass {
-        CAGradientLayer.self
-    }
-    #else
-    override public init(frame: CGRect) {
-        super.init(frame: frame)
-        layer = CAGradientLayer()
-    }
-
-    @available(*, unavailable)
-    public required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-    #endif
-    public var gradientLayer: CAGradientLayer {
-        // swiftlint:disable force_cast
-        layer as! CAGradientLayer
-        // swiftlint:enable force_cast
-    }
-}
 
 class GIFCreator {
     private let destination: CGImageDestination?
@@ -86,6 +58,9 @@ public extension String {
     /// - Parameter fromStr: srt 00:02:52,184 ass 0:30:11.56 vtt 00:00.430
     /// - Returns: 秒
     func parseDuration() -> TimeInterval {
+        if let fast = parseDurationASCII(utf8) {
+            return fast
+        }
         let scanner = Scanner(string: self)
 
         var hour: Double = 0
@@ -116,15 +91,14 @@ public extension String {
 
 public extension UIColor {
     convenience init?(assColor: String) {
-        var colorString = assColor
-        // 移除颜色字符串中的前缀 &H 和后缀 &
-        if colorString.hasPrefix("&H") {
-            colorString = String(colorString.dropFirst(2))
+        var slice = assColor[...]
+        if slice.hasPrefix("&H") {
+            slice = slice.dropFirst(2)
         }
-        if colorString.hasSuffix("&") {
-            colorString = String(colorString.dropLast())
+        if slice.hasSuffix("&") {
+            slice = slice.dropLast()
         }
-        if let hex = Scanner(string: colorString).scanInt(representation: .hexadecimal) {
+        if let hex = parseLeadingHexInt(slice.utf8) {
             self.init(abgr: hex)
         } else {
             return nil
@@ -147,22 +121,11 @@ public extension UIColor {
     }
 
     func createImage(size: CGSize = CGSize(width: 1, height: 1)) -> UIImage {
-        #if canImport(UIKit)
-        let rect = CGRect(origin: .zero, size: size)
-        UIGraphicsBeginImageContext(rect.size)
-        let context = UIGraphicsGetCurrentContext()
-        context?.setFillColor(cgColor)
-        context?.fill(rect)
-        let image = UIGraphicsGetImageFromCurrentImageContext()
-        UIGraphicsEndImageContext()
-        return image!
-        #else
         let image = NSImage(size: size)
         image.lockFocus()
         drawSwatch(in: CGRect(origin: .zero, size: size))
         image.unlockFocus()
         return image
-        #endif
     }
 }
 
@@ -331,37 +294,6 @@ extension AVAsset {
         try exportMp4(beginTime: beginTime, endTime: endTime, outputURL: exportURL, progress: progress, completion: completion)
     }
 }
-
-extension UIImageView {
-    func image(url: URL?) {
-        guard let url else { return }
-        DispatchQueue.global().async { [weak self] in
-            guard let self else { return }
-            let data = try? Data(contentsOf: url)
-            let image = data.flatMap { UIImage(data: $0) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.image = image
-            }
-        }
-    }
-}
-
-#if canImport(UIKit)
-extension AVPlayer.HDRMode {
-    var dynamicRange: DynamicRange {
-        if contains(.dolbyVision) {
-            return .dolbyVision
-        } else if contains(.hlg) {
-            return .hlg
-        } else if contains(.hdr10) {
-            return .hdr10
-        } else {
-            return .sdr
-        }
-    }
-}
-#endif
 
 public extension FourCharCode {
     var string: String {
@@ -1242,179 +1174,13 @@ extension HTTPURLResponse {
 
 public extension Double {
     var kmFormatted: String {
-        //        return .formatted(.number.notation(.compactName))
         if self >= 1_000_000 {
             return String(format: "%.1fM", locale: Locale.current, self / 1_000_000)
-            //                .replacingOccurrences(of: ".0", with: "")
         } else if self >= 10000, self <= 999_999 {
             return String(format: "%.1fK", locale: Locale.current, self / 1000)
-            //                .replacingOccurrences(of: ".0", with: "")
         } else {
             return String(format: "%.0f", locale: Locale.current, self)
         }
-    }
-}
-
-extension TextAlignment: @retroactive RawRepresentable {
-    public typealias RawValue = String
-    public init?(rawValue: RawValue) {
-        if rawValue == "Leading" {
-            self = .leading
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Trailing" {
-            self = .trailing
-        } else {
-            return nil
-        }
-    }
-
-    public var rawValue: RawValue {
-        switch self {
-        case .leading:
-            return "Leading"
-        case .center:
-            return "Center"
-        case .trailing:
-            return "Trailing"
-        }
-    }
-}
-
-extension TextAlignment: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-extension HorizontalAlignment: @retroactive Hashable, @retroactive RawRepresentable {
-    public typealias RawValue = String
-    public init?(rawValue: RawValue) {
-        if rawValue == "Leading" {
-            self = .leading
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Trailing" {
-            self = .trailing
-        } else {
-            return nil
-        }
-    }
-
-    public var rawValue: RawValue {
-        switch self {
-        case .leading:
-            return "Leading"
-        case .center:
-            return "Center"
-        case .trailing:
-            return "Trailing"
-        default:
-            return ""
-        }
-    }
-}
-
-extension HorizontalAlignment: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-extension VerticalAlignment: @retroactive Hashable, @retroactive RawRepresentable {
-    public typealias RawValue = String
-    public init?(rawValue: RawValue) {
-        if rawValue == "Top" {
-            self = .top
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Bottom" {
-            self = .bottom
-        } else {
-            return nil
-        }
-    }
-
-    public var rawValue: RawValue {
-        switch self {
-        case .top:
-            return "Top"
-        case .center:
-            return "Center"
-        case .bottom:
-            return "Bottom"
-        default:
-            return ""
-        }
-    }
-}
-
-extension VerticalAlignment: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-extension Color: @retroactive RawRepresentable {
-    public typealias RawValue = String
-    public init?(rawValue: RawValue) {
-        guard let data = Data(base64Encoded: rawValue) else {
-            self = .black
-            return
-        }
-
-        do {
-            let color = try NSKeyedUnarchiver.unarchivedObject(ofClass: UIColor.self, from: data) ?? .black
-            self = Color(color)
-        } catch {
-            self = .black
-        }
-    }
-
-    public var rawValue: RawValue {
-        do {
-            if #available(macOS 11.0, iOS 14, tvOS 14, *) {
-                let data = try NSKeyedArchiver.archivedData(withRootObject: UIColor(self), requiringSecureCoding: false) as Data
-                return data.base64EncodedString()
-            } else {
-                return ""
-            }
-        } catch {
-            return ""
-        }
-    }
-}
-
-extension Array: @retroactive RawRepresentable where Element: Codable {
-    public init?(rawValue: String) {
-        guard let data = rawValue.data(using: .utf8),
-              let result = try? JSONDecoder().decode([Element].self, from: data)
-        else { return nil }
-        self = result
-    }
-
-    public var rawValue: String {
-        guard let data = try? JSONEncoder().encode(self),
-              let result = String(data: data, encoding: .utf8)
-        else {
-            return "[]"
-        }
-        return result
-    }
-}
-
-extension Date: @retroactive RawRepresentable {
-    public typealias RawValue = String
-    public init?(rawValue: RawValue) {
-        guard let data = rawValue.data(using: .utf8),
-              let date = try? JSONDecoder().decode(Date.self, from: data)
-        else {
-            return nil
-        }
-        self = date
-    }
-
-    public var rawValue: RawValue {
-        guard let data = try? JSONEncoder().encode(self),
-              let result = String(data: data, encoding: .utf8)
-        else {
-            return ""
-        }
-        return result
     }
 }
 
@@ -1507,37 +1273,6 @@ public extension AVFileType {
     static let jpeg2000 = AVFileType("public.jpeg-2000")
 }
 
-extension URL: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-extension String: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-extension Float: @retroactive Identifiable {
-    public var id: Self { self }
-}
-
-public enum Either<Left, Right> {
-    case left(Left), right(Right)
-}
-
-public extension Either {
-    init(_ left: Left, or _: Right.Type) { self = .left(left) }
-    init(_ left: Left) { self = .left(left) }
-    init(_ right: Right) { self = .right(right) }
-}
-
-/// Allows to "box" another value.
-final class Box<T> {
-    let value: T
-
-    init(_ value: T) {
-        self.value = value
-    }
-}
-
 extension Array {
     init(tuple: (Element, Element, Element, Element, Element, Element, Element, Element)) {
         self.init([tuple.0, tuple.1, tuple.2, tuple.3, tuple.4, tuple.5, tuple.6, tuple.7])
@@ -1545,59 +1280,5 @@ extension Array {
 
     init(tuple: (Element, Element, Element, Element)) {
         self.init([tuple.0, tuple.1, tuple.2, tuple.3])
-    }
-
-    var tuple8: (Element, Element, Element, Element, Element, Element, Element, Element) {
-        (self[0], self[1], self[2], self[3], self[4], self[5], self[6], self[7])
-    }
-
-    var tuple4: (Element, Element, Element, Element) {
-        (self[0], self[1], self[2], self[3])
-    }
-
-    // 归并排序才是稳定排序。系统默认是快排
-    func mergeSortBottomUp(isOrderedBefore: (Element, Element) -> Bool) -> [Element] {
-        let n = count
-        var z = [self, self] // the two working arrays
-        var d = 0 // z[d] is used for reading, z[1 - d] for writing
-        var width = 1
-        while width < n {
-            var i = 0
-            while i < n {
-                var j = i
-                var l = i
-                var r = i + width
-
-                let lmax = Swift.min(l + width, n)
-                let rmax = Swift.min(r + width, n)
-
-                while l < lmax, r < rmax {
-                    if isOrderedBefore(z[d][l], z[d][r]) {
-                        z[1 - d][j] = z[d][l]
-                        l += 1
-                    } else {
-                        z[1 - d][j] = z[d][r]
-                        r += 1
-                    }
-                    j += 1
-                }
-                while l < lmax {
-                    z[1 - d][j] = z[d][l]
-                    j += 1
-                    l += 1
-                }
-                while r < rmax {
-                    z[1 - d][j] = z[d][r]
-                    j += 1
-                    r += 1
-                }
-
-                i += width * 2
-            }
-
-            width *= 2 // in each step, the subarray to merge becomes larger
-            d = 1 - d // swap active array
-        }
-        return z[d]
     }
 }

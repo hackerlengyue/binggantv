@@ -17,6 +17,8 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+
+	"binggantv/internal/source"
 )
 
 // ParseXtreamEPG parses the Xtream get_simple_data_table response using time.Local
@@ -79,45 +81,7 @@ func ParseXtreamTimezone(raw string) *time.Location {
 }
 
 func parseXtreamTimezoneOffset(name string) (int, bool) {
-	prefixed := len(name) >= 3 && (strings.EqualFold(name[:3], "UTC") || strings.EqualFold(name[:3], "GMT"))
-	if prefixed {
-		name = name[3:]
-		if name == "" {
-			return 0, true
-		}
-	}
-	if len(name) < 2 || (name[0] != '+' && name[0] != '-') {
-		return 0, false
-	}
-	sign := name[0]
-	hours, minutes, hasColon := strings.Cut(name[1:], ":")
-	if !prefixed && !hasColon {
-		if len(hours) != 4 {
-			return 0, false
-		}
-		hours, minutes = hours[:2], hours[2:]
-	}
-	if len(hours) == 0 || len(hours) > 2 || (!prefixed && len(hours) != 2) ||
-		(hasColon && len(minutes) != 2) || !isASCIIDigits(hours) || (minutes != "" && !isASCIIDigits(minutes)) {
-		return 0, false
-	}
-	h, errH := strconv.Atoi(hours)
-	m := 0
-	if minutes != "" {
-		var errM error
-		m, errM = strconv.Atoi(minutes)
-		if errM != nil {
-			return 0, false
-		}
-	}
-	if errH != nil || m >= 60 || h > 14 || (h == 14 && m != 0) {
-		return 0, false
-	}
-	offset := h*3600 + m*60
-	if sign == '-' {
-		offset = -offset
-	}
-	return offset, true
+	return source.ParseXtreamTimezoneOffset(name)
 }
 
 // xtreamRow is one listing held until every row has been read. sortStart and

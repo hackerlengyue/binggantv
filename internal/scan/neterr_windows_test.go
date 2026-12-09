@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"binggantv/internal/netx"
 )
 
 func TestWindowsCompletionErrorClassification(t *testing.T) {
@@ -24,7 +26,7 @@ func TestWindowsCompletionErrorClassification(t *testing.T) {
 		{windows.WSAENETDOWN, syscall.ENETUNREACH, ProbeReasonRequestFailed},
 	} {
 		err := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", opaqueSocketError{tc.completion})}
-		if !matchesSocketError(err, tc.socket) || probeErrorReason(err) != tc.reason {
+		if !netx.MatchesSocketError(err, tc.socket) || probeErrorReason(err) != tc.reason {
 			t.Errorf("completion %d: got %v, want socket %d and reason %v", tc.completion, probeErrorReason(err), tc.socket, tc.reason)
 		}
 	}

@@ -8,9 +8,6 @@
 import AVFoundation
 import CoreMedia
 import Libavcodec
-#if canImport(UIKit)
-import UIKit
-#endif
 
 // MARK: enum
 
@@ -584,12 +581,10 @@ public final class VideoVTBFrame: PlaybackFrame {
 }
 
 extension VideoVTBFrame {
-    #if !os(tvOS)
-    @available(iOS 16, *)
     var edrMetadata: CAEDRMetadata? {
         let transfer = corePixelBuffer?.transferFunction
         if transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG || edrMetaData?.ambientViewingEnvironment != nil && transfer == nil {
-            if #available(macOS 14.0, iOS 17.0, *),
+            if #available(macOS 14.0, *),
                let data = edrMetaData?.ambientInfo ?? attachedMetadata(kCVImageBufferAmbientViewingEnvironmentKey)
             {
                 return CAEDRMetadata.hlg(ambientViewingEnvironment: data)
@@ -607,11 +602,11 @@ extension VideoVTBFrame {
         }
         return nil
     }
+
     private func attachedMetadata(_ key: CFString) -> Data? {
         guard let buffer = corePixelBuffer?.cvPixelBuffer else { return nil }
         return CVBufferCopyAttachment(buffer, key, nil) as? Data
     }
-    #endif
 }
 
 public struct EDRMetaData {

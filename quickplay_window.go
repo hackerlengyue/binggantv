@@ -282,6 +282,49 @@ func (a *app) submitQuickPlayForm(q *quickSignals, edits *quickPlayFormEdits) {
 	a.publishUI(changeQuick)
 }
 
+func quickPlayCardBlock(key string, children func()) {
+	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key(key).Style(
+		s.Width(s.Fill), s.Padding(14, 16), s.Gap(10), a9RadiusLGStyle(),
+	).Children(children)
+}
+
+func (a *app) renderQuickPlaySectionHeader(w *windowSignals, confirm *ui.Signal[int], titleKey string, hasItems func() bool, clearKey string, scope int, onClear func()) {
+	tr := trFunc(w)
+	ui.Row().Style(s.Align(s.Center)).Children(func() {
+		ui.Text(tr(titleKey)).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.Grow(1), a9HeadingTextStyle())
+		ui.Show(hasItems, func() {
+			a.renderQuickPlayClearButton(w, confirm, clearKey, scope, onClear)
+		})
+	})
+}
+
+func quickPlayListSection(empty func() bool, emptyText func() string, listContent func()) {
+	ui.Show(empty, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(28, 12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Text(emptyText).Style(s.FontSize(13), a9DescriptionTextStyle())
+		})
+	}, func() {
+		layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
+			s.Width(s.Fill), s.Overflow(s.Clip), a9RadiusLGStyle(),
+		).Children(listContent)
+	})
+}
+
+func renderQuickPlayItemRow(showDivider func() bool, rowKey, label string, onRowClick, rowContent, actions func(), delKey string, delTitle func() string, onDelete func()) {
+	ui.Show(showDivider, func() { layout.Divider(layout.DividerProps{}) })
+	ui.Row().Key(rowKey).Style(
+		s.Width(s.Fill), s.Padding(4, 14, 4, 8), s.Align(s.Center), s.Gap(8),
+	).Children(func() {
+		quickPlayHistoryRowButton(label, onRowClick, rowContent)
+		actions()
+		action.ActionIcon(lucide.X(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			Size:      theme.Small,
+			TitleText: delTitle,
+		}).Key(delKey).OnClick(onDelete)
+	})
+}
+
 func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confirm *ui.Signal[int], edits *quickPlayFormEdits, rootEl *ui.Element, didInitialURLFocus *bool) {
 	c := ui.Current()
 	tr := trFunc(w)
@@ -318,15 +361,19 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			})
 		})
 	}
+	routingInputField := func(labelKey, placeholderKey string, sig *ui.Signal[string], edited *bool, dst *string) {
+		quickField(labelKey, func() ui.Element {
+			in := lobeInput(sig, tr(placeholderKey), staticBool(false), staticBool(false))
+			in.OnChange(func() {
+				*edited = true
+				commitRouting(func() { *dst = sig.Peek() })
+			})
+			in.OnSubmit(submit)
+			return in.Element
+		}).Style(s.Grow(1), s.MinWidth(0))
+	}
 
-	layout.Block(layout.BlockProps{
-		Variant: layout.BlockOutlined,
-	}).Key("qp-net-card").Style(
-		s.Width(s.Fill),
-		s.Padding(14, 16),
-		s.Gap(10),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
-	).Children(func() {
+	quickPlayCardBlock("qp-net-card", func() {
 		ui.Column().Style(s.Gap(6), s.MinWidth(0)).Children(func() {
 			label := ui.Text(tr("播放地址 *")).Style(s.FontWeight(s.Medium))
 			ui.Column().Style(s.Gap(6)).Children(func() {
@@ -381,34 +428,18 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 
 		ui.Show(checking, func() {
-			ui.Text(tr("正在检测链接...")).Style(
-				s.FontSize(11.5),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-			)
+			ui.Text(tr("正在检测链接...")).Style(s.FontSize(11.5), s.SingleLine(true), a9DescriptionTextStyle())
 		})
 
 		// A playlist cannot be played as one channel: offer to import it as a subscription
 		// config instead of letting the player fail on it.
 		ui.Show(func() bool { return bannerURL() != "" }, func() {
-			layout.Block(layout.BlockProps{
-				Variant: layout.BlockFilled,
-			}).Style(s.Width(s.Fill), s.Padding(8, 10)).Children(func() {
+			layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).Style(s.Width(s.Fill), s.Padding(8, 10)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Icon(lucide.ListVideo()).Style(
-						s.FontSize(14),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-					)
-					ui.Text(tr("该地址是订阅播放列表，请导入为配置后播放")).Style(
-						s.FontSize(12),
-						s.Grow(1),
-						s.MinWidth(0),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-					)
-					action.Button(tr("导入为订阅配置"), action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Small,
-					}).Key("qp-import-playlist").OnClick(func() {
+					ui.Icon(lucide.ListVideo()).Style(s.FontSize(14), a9SecondaryTextStyle())
+					ui.Text(tr("该地址是订阅播放列表，请导入为配置后播放")).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0), a9PrimaryTextStyle())
+					action.Button(tr("导入为订阅配置"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
+						Key("qp-import-playlist").OnClick(func() {
 						a.importQuickPlayPlaylist(bannerURL())
 						a.publishUI(changeQuick)
 					})
@@ -430,24 +461,8 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			quickField("User-Agent", func() ui.Element {
-				in := lobeInput(q.ua, tr("Mozilla/5.0（可选）"), staticBool(false), staticBool(false))
-				in.OnChange(func() {
-					edits.ua = true
-					commitRouting(func() { a.quickPlayUA = q.ua.Peek() })
-				})
-				in.OnSubmit(submit)
-				return in.Element
-			}).Style(s.Grow(1), s.MinWidth(0))
-			quickField("Referer", func() ui.Element {
-				in := lobeInput(q.referer, tr("https://example.com（可选）"), staticBool(false), staticBool(false))
-				in.OnChange(func() {
-					edits.referer = true
-					commitRouting(func() { a.quickPlayReferer = q.referer.Peek() })
-				})
-				in.OnSubmit(submit)
-				return in.Element
-			}).Style(s.Grow(1), s.MinWidth(0))
+			routingInputField("User-Agent", "Mozilla/5.0（可选）", q.ua, &edits.ua, &a.quickPlayUA)
+			routingInputField("Referer", "https://example.com（可选）", q.referer, &edits.referer, &a.quickPlayReferer)
 		})
 
 		quickField("HTTP 请求头", func() ui.Element {
@@ -460,24 +475,8 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			quickField("HTTP 代理", func() ui.Element {
-				in := lobeInput(q.httpProxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
-				in.OnChange(func() {
-					edits.httpProxy = true
-					commitRouting(func() { a.quickPlayHTTPProxy = q.httpProxy.Peek() })
-				})
-				in.OnSubmit(submit)
-				return in.Element
-			}).Style(s.Grow(1), s.MinWidth(0))
-			quickField("SOCKS5 代理", func() ui.Element {
-				in := lobeInput(q.socks5Proxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
-				in.OnChange(func() {
-					edits.socks5Proxy = true
-					commitRouting(func() { a.quickPlaySOCKS5Proxy = q.socks5Proxy.Peek() })
-				})
-				in.OnSubmit(submit)
-				return in.Element
-			}).Style(s.Grow(1), s.MinWidth(0))
+			routingInputField("HTTP 代理", "host:port（可选）", q.httpProxy, &edits.httpProxy, &a.quickPlayHTTPProxy)
+			routingInputField("SOCKS5 代理", "host:port（可选）", q.socks5Proxy, &edits.socks5Proxy, &a.quickPlaySOCKS5Proxy)
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Margin(2, 0, 0, 0)).Children(func() {
@@ -523,17 +522,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Align(s.Center)).Children(func() {
-			ui.Text(tr("播放历史")).Style(
-				s.FontSize(13.5),
-				s.FontWeight(s.Semibold),
-				s.Grow(1),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
-			)
-			ui.Show(func() bool { return len(q.history.Get()) > 0 }, func() {
-				a.renderQuickPlayClearButton(w, confirm, "qp-clear-hist", 1, clearHistory)
-			})
-		})
+		a.renderQuickPlaySectionHeader(w, confirm, "播放历史", func() bool { return len(q.history.Get()) > 0 }, "qp-clear-hist", 1, clearHistory)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			in := field.SearchBar(q.historyQuery, field.SearchBarProps{
 				PlaceholderText: tr("搜索播放历史"),
@@ -556,28 +545,20 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 	})
 
-	ui.Show(func() bool { return len(filtered.Get()) == 0 }, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(28, 12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Text(func() string {
-				if len(q.history.Get()) > 0 {
-					return tr("暂无匹配频道")()
-				}
-				return tr("暂无播放历史")()
-			}).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-		})
-	}, func() {
-		layout.Block(layout.BlockProps{
-			Variant: layout.BlockOutlined,
-		}).Style(
-			s.Width(s.Fill),
-			s.Overflow(s.Clip),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
-		).Children(func() {
+	quickPlayListSection(
+		func() bool { return len(filtered.Get()) == 0 },
+		func() string {
+			if len(q.history.Get()) > 0 {
+				return tr("暂无匹配频道")()
+			}
+			return tr("暂无播放历史")()
+		},
+		func() {
 			ui.For(filtered, quickPlayRecordRowID, func(rec quickPlayRecord) {
 				a.renderQuickPlayHistoryRow(w, rec, filtered)
 			})
-		})
-	})
+		},
+	)
 }
 
 // quickPlayRowTextEls, when a test sets it, receives each network-tab history
@@ -590,60 +571,40 @@ var quickPlayRowTextEls func(name string, nameEl, urlEl ui.Element)
 func (a *app) renderQuickPlayHistoryRow(w *windowSignals, rec quickPlayRecord, rows *ui.Memo[[]quickPlayRecord]) {
 	tr := trFunc(w)
 	rowID := quickPlayRecordRowID(rec)
-	ui.Show(func() bool {
-		list := rows.Get()
-		return len(list) > 0 && quickPlayRecordRowID(list[0]) != rowID
-	}, func() {
-		layout.Divider(layout.DividerProps{})
-	})
-	ui.Row().Key("qp-hist-"+rowID).Style(
-		s.Width(s.Fill),
-		s.Padding(4, 14, 4, 8),
-		s.Align(s.Center),
-		s.Gap(8),
-	).Children(func() {
-		fill := func() {
-			a.fillQuickPlayRecord(rec)
-			a.publishUI(changeQuick)
-		}
-		quickPlayHistoryRowButton(rec.Name, fill, func() {
-			nameText := ui.Text(rec.Name).Style(
-				s.FontSize(13),
-				s.FontWeight(s.Medium),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-			)
+	fill := func() {
+		a.fillQuickPlayRecord(rec)
+		a.publishUI(changeQuick)
+	}
+	renderQuickPlayItemRow(
+		func() bool {
+			list := rows.Get()
+			return len(list) > 0 && quickPlayRecordRowID(list[0]) != rowID
+		},
+		"qp-hist-"+rowID, rec.Name, fill,
+		func() {
+			nameText := ui.Text(rec.Name).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true), a9PrimaryTextStyle())
 			nameText.TooltipTruncated()
-			urlText := ui.Text(redactDisplayURL(rec.URL)).Style(
-				s.FontSize(11),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-			)
+			urlText := ui.Text(redactDisplayURL(rec.URL)).Style(s.FontSize(11), s.SingleLine(true), a9DescriptionTextStyle())
 			urlText.TooltipTruncated()
 			if quickPlayRowTextEls != nil {
 				quickPlayRowTextEls(rec.Name, nameText, urlText)
 			}
-		})
-		action.Button(tr("填入"), action.ButtonProps{
-			Variant: action.Default,
-			Size:    theme.Small,
-		}).Key("qp-hist-fill-" + rowID).OnClick(fill)
-		action.Button(tr("播放"), action.ButtonProps{
-			Variant: action.Filled,
-			Size:    theme.Small,
-		}).Key("qp-hist-play-" + rowID).OnClick(func() {
-			a.submitQuickPlayRecord(rec)
-			a.publishUI(changeQuick)
-		})
-		action.ActionIcon(lucide.X(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			Size:      theme.Small,
-			TitleText: tr("删除记录"),
-		}).Key("qp-hist-del-" + rowID).OnClick(func() {
+		},
+		func() {
+			action.Button(tr("填入"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+				Key("qp-hist-fill-" + rowID).OnClick(fill)
+			action.Button(tr("播放"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}).
+				Key("qp-hist-play-" + rowID).OnClick(func() {
+				a.submitQuickPlayRecord(rec)
+				a.publishUI(changeQuick)
+			})
+		},
+		"qp-hist-del-"+rowID, tr("删除记录"),
+		func() {
 			a.deleteQuickPlayRecord(rec)
 			a.publishUI(changeQuick)
-		})
-	})
+		},
+	)
 }
 
 // quickPlayHistoryRowButton renders the name/address block of a history row as a
@@ -677,12 +638,8 @@ func (a *app) renderQuickPlayClearButton(w *windowSignals, confirm *ui.Signal[in
 			Variant: action.Text,
 			Size:    theme.Small,
 		}).Key(key + "-cancel").OnClick(func() { confirm.Set(0) })
-		action.Button(tr("清空全部"), action.ButtonProps{
-			Variant: action.Default,
-			Size:    theme.Small,
-		}).Key(key + "-confirm").Style(
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }),
-		).OnClick(func() {
+		action.Button(tr("清空全部"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+			Key(key + "-confirm").Style(a9ErrorTextStyle()).OnClick(func() {
 			confirm.Set(0)
 			clear()
 		})
@@ -705,25 +662,11 @@ func (a *app) renderQuickPlayLocalTab(w *windowSignals, q *quickSignals, confirm
 	// immediately.
 	a.pruneLocalVideoSizeCache()
 
-	layout.Block(layout.BlockProps{
-		Variant: layout.BlockOutlined,
-	}).Key("qp-local-card").Style(
-		s.Width(s.Fill),
-		s.Padding(14, 16),
-		s.Gap(10),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
-	).Children(func() {
+	quickPlayCardBlock("qp-local-card", func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
-				ui.Text(tr("本地视频")).Style(
-					s.FontSize(14),
-					s.FontWeight(s.Semibold),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
-				)
-				ui.Text(tr("所选视频只记录在此设备，不会同步到其他设备。")).Style(
-					s.FontSize(12),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
+				ui.Text(tr("本地视频")).Style(s.FontSize(14), s.FontWeight(s.Semibold), a9HeadingTextStyle())
+				ui.Text(tr("所选视频只记录在此设备，不会同步到其他设备。")).Style(s.FontSize(12), a9DescriptionTextStyle())
 			})
 			chooseBtn := action.StyleButton(ui.ButtonBase().Key("qp-choose-video"), staticStr(""), action.ButtonProps{
 				Variant: action.Primary,
@@ -753,35 +696,17 @@ func (a *app) renderQuickPlayLocalTab(w *windowSignals, q *quickSignals, confirm
 		a.publishUI(changeQuick)
 	}
 
-	ui.Row().Style(s.Align(s.Center)).Children(func() {
-		ui.Text(tr("已添加视频")).Style(
-			s.FontSize(13.5),
-			s.FontWeight(s.Semibold),
-			s.Grow(1),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
-		)
-		ui.Show(func() bool { return len(q.localHistory.Get()) > 0 }, func() {
-			a.renderQuickPlayClearButton(w, confirm, "qp-clear-local", 2, clearLocal)
-		})
-	})
+	a.renderQuickPlaySectionHeader(w, confirm, "已添加视频", func() bool { return len(q.localHistory.Get()) > 0 }, "qp-clear-local", 2, clearLocal)
 
-	ui.Show(func() bool { return len(q.localHistory.Get()) == 0 }, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(28, 12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Text(tr("暂无已添加视频")).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
-		})
-	}, func() {
-		layout.Block(layout.BlockProps{
-			Variant: layout.BlockOutlined,
-		}).Style(
-			s.Width(s.Fill),
-			s.Overflow(s.Clip),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
-		).Children(func() {
+	quickPlayListSection(
+		func() bool { return len(q.localHistory.Get()) == 0 },
+		tr("暂无已添加视频"),
+		func() {
 			ui.For(q.localHistory, func(v localVideoRecord) string { return v.Path }, func(v localVideoRecord) {
 				a.renderQuickPlayLocalRow(w, q, v, post)
 			})
-		})
-	})
+		},
+	)
 }
 
 // renderQuickPlayLocalRow renders one local-video row: the size label follows
@@ -794,77 +719,49 @@ func (a *app) renderQuickPlayLocalRow(w *windowSignals, q *quickSignals, v local
 		q.probeRev.Get()
 		return a.localVideoFileSizeLabel(path, post)
 	})
-	ui.Show(func() bool {
-		list := q.localHistory.Get()
-		return len(list) > 0 && list[0].Path != path
-	}, func() {
-		layout.Divider(layout.DividerProps{})
-	})
-	ui.Row().Key("qp-local-"+path).Style(
-		s.Width(s.Fill),
-		s.Padding(4, 14, 4, 8),
-		s.Align(s.Center),
-		s.Gap(8),
-	).Children(func() {
-		play := func() {
-			a.playQuickLocalVideoPath(path)
-			a.publishUI(changeQuick)
-		}
-		quickPlayHistoryRowButton(v.Name, play, func() {
+	play := func() {
+		a.playQuickLocalVideoPath(path)
+		a.publishUI(changeQuick)
+	}
+	renderQuickPlayItemRow(
+		func() bool {
+			list := q.localHistory.Get()
+			return len(list) > 0 && list[0].Path != path
+		},
+		"qp-local-"+path, v.Name, play,
+		func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 				ui.Icon(lucide.Film()).Style(
-					s.FontSize(15),
-					s.NoShrink(true),
+					s.FontSize(15), s.NoShrink(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 				)
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					nameText := ui.Text(v.Name).Style(
-						s.FontSize(13),
-						s.FontWeight(s.Medium),
-						s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-					)
+					nameText := ui.Text(v.Name).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true), a9PrimaryTextStyle())
 					nameText.TooltipTruncated()
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						pathText := ui.Text(v.Path).Style(
-							s.FontSize(11),
-							s.SingleLine(true),
-							s.Shrink(1),
-							s.MinWidth(0),
-							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-						)
+						pathText := ui.Text(v.Path).Style(s.FontSize(11), s.SingleLine(true), s.Shrink(1), s.MinWidth(0), a9DescriptionTextStyle())
 						pathText.TooltipTruncated()
 						ui.Show(func() bool { return sizeLabel.Get() != "" }, func() {
 							ui.Text("·").Style(
-								s.FontSize(11),
-								s.SingleLine(true),
-								s.NoShrink(true),
+								s.FontSize(11), s.SingleLine(true), s.NoShrink(true),
 								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 							)
-							ui.Text(sizeLabel).Style(
-								s.FontSize(11),
-								s.SingleLine(true),
-								s.NoShrink(true),
-								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-							)
+							ui.Text(sizeLabel).Style(s.FontSize(11), s.SingleLine(true), s.NoShrink(true), a9DescriptionTextStyle())
 						})
 					})
 				})
 			})
-		})
-		action.Button(tr("播放"), action.ButtonProps{
-			Variant: action.Filled,
-			Size:    theme.Small,
-		}).Key("qp-local-play-" + path).OnClick(play)
-		action.ActionIcon(lucide.X(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			Size:      theme.Small,
-			TitleText: tr("移除视频"),
-		}).Key("qp-local-del-" + path).OnClick(func() {
+		},
+		func() {
+			action.Button(tr("播放"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}).
+				Key("qp-local-play-" + path).OnClick(play)
+		},
+		"qp-local-del-"+path, tr("移除视频"),
+		func() {
 			a.deleteLocalVideoRecord(path)
 			a.publishUI(changeQuick)
-		})
-	})
+		},
+	)
 }
 
 func (a *app) fillQuickPlayRecord(rec quickPlayRecord) {

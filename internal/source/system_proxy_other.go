@@ -12,3 +12,7 @@ import (
 func defaultNativeSystemProxy(req *http.Request) (*url.URL, error) {
 	return netproxy.Proxy(req)
 }
+
+// InvalidateSystemProxyCaches clears any cached OS proxy settings and PAC scripts.
+// Non-Darwin platforms query netproxy directly without a local proxy cache.
+func InvalidateSystemProxyCaches() {}

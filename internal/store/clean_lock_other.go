@@ -2,7 +2,10 @@
 
 package store
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 type cleanStampLock struct{}
 
@@ -17,3 +20,19 @@ func (*cleanStampLock) tryUpgradeToExclusive() (bool, error) { return false, err
 func (*cleanStampLock) Close() error                         { return nil }
 func fileHasSingleHardLink(*os.File) bool                    { return false }
 func checkSingleHardLinkPath(string) error                   { return nil }
+
+func openRegularNoFollow(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("path is not a regular file")
+	}
+	return f, nil
+}

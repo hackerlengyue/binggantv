@@ -1420,8 +1420,10 @@ func (iface ssdpInterface) localAddrForPeerWithHint(peer, hint netip.Addr) (neti
 // off-LAN or spoofed announcement cannot steer discovery at an arbitrary host.
 // fallback is the listener's own scope when the kernel reports no ingress
 // interface; a matching per-packet ingress interface overrides it.
-func readSSDPAnnouncements(ctx context.Context, reader ssdpDatagramReader, fallback discoveryScope,
-	sink *discoveryLocationSink, allowLoopback bool, interfaces []ssdpInterface) {
+// readSSDPDatagrams runs the common lifecycle and read loop shared by passive
+// SSDP announcement listeners and active M-SEARCH response sockets.
+func readSSDPDatagrams(ctx context.Context, reader ssdpDatagramReader,
+	handle func(packet []byte, control *ipv4.ControlMessage, fromUDP *net.UDPAddr) bool) {
 	if reader == nil {
 		return
 	}
@@ -1450,19 +1452,25 @@ func readSSDPAnnouncements(ctx context.Context, reader ssdpDatagramReader, fallb
 		if ctx.Err() != nil {
 			return
 		}
-		announcement, ok := ParseSSDPNotify(packet[:n])
-		if !ok || announcement.Kind != SSDPAlive || strings.TrimSpace(announcement.Location) == "" {
-			continue
-		}
-		scope := discoveryScopeForIngress(control, fallback, interfaces)
-		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(announcement.Location, fromUDP.IP) {
-			continue
-		}
-		link := peerLinkFor(fromUDP.IP, scope)
-		if !sink.offer(discoveryCandidate{location: announcement.Location, link: link}) {
+		if !handle(packet[:n], control, fromUDP) {
 			return
 		}
 	}
+}
+
+func readSSDPAnnouncements(ctx context.Context, reader ssdpDatagramReader, fallback discoveryScope,
+	sink *discoveryLocationSink, allowLoopback bool, interfaces []ssdpInterface) {
+	readSSDPDatagrams(ctx, reader, func(packet []byte, control *ipv4.ControlMessage, fromUDP *net.UDPAddr) bool {
+		announcement, ok := ParseSSDPNotify(packet)
+		if !ok || announcement.Kind != SSDPAlive || strings.TrimSpace(announcement.Location) == "" {
+			return true
+		}
+		scope := discoveryScopeForIngress(control, fallback, interfaces)
+		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(announcement.Location, fromUDP.IP) {
+			return true
+		}
+		return sink.offer(discoveryCandidate{location: announcement.Location, link: peerLinkFor(fromUDP.IP, scope)})
+	})
 }
 
 // readSearchResponses reads M-SEARCH responses (and ssdp:alive announcements
@@ -1477,40 +1485,13 @@ func readSearchResponses(ctx context.Context, reader ssdpDatagramReader, sink *d
 
 func readSearchResponsesForProbe(ctx context.Context, reader ssdpDatagramReader, probe msearchProbeSocket, sink *discoveryLocationSink,
 	allowLoopback bool, interfaces []ssdpInterface) {
-	if reader == nil {
-		return
-	}
-	defer reader.Close()
-	if ctx.Err() != nil {
-		return
-	}
-	stop := context.AfterFunc(ctx, func() { _ = reader.Close() })
-	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = reader.SetReadDeadline(deadline)
-	}
-	packet := make([]byte, 65535)
-	for {
-		n, control, from, err := reader.ReadFrom(packet)
-		if err != nil {
-			if errors.Is(err, errDatagramTruncated) {
-				continue
-			}
-			return
-		}
-		fromUDP, ok := from.(*net.UDPAddr)
-		if !ok || fromUDP == nil {
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		location := ssdpLocation(packet[:n])
+	readSSDPDatagrams(ctx, reader, func(packet []byte, control *ipv4.ControlMessage, fromUDP *net.UDPAddr) bool {
+		location := ssdpLocation(packet)
 		if location == "" {
 			// Some renderers send an ssdp:alive on the search socket.
-			announcement, ok := ParseSSDPNotify(packet[:n])
+			announcement, ok := ParseSSDPNotify(packet)
 			if !ok || announcement.Kind != SSDPAlive {
-				continue
+				return true
 			}
 			location = announcement.Location
 		}
@@ -1520,7 +1501,7 @@ func readSearchResponsesForProbe(ctx context.Context, reader ssdpDatagramReader,
 		// bounded resolver that it names the announcing peer.
 		scope := discoveryScopeForIngress(control, discoveryScope{}, interfaces)
 		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(location, fromUDP.IP) {
-			continue
+			return true
 		}
 		link := peerLinkForProbe(fromUDP.IP, scope, probe)
 		cand := discoveryCandidate{location: location, link: link}
@@ -1528,10 +1509,8 @@ func readSearchResponsesForProbe(ctx context.Context, reader ssdpDatagramReader,
 			cand.probeInterfaceIndex = probe.iface.device.Index
 			cand.probeInterfaceName = probe.iface.device.Name
 		}
-		if !sink.offer(cand) {
-			return
-		}
-	}
+		return sink.offer(cand)
+	})
 }
 
 // msearchProbeSet is the socket surface used to emit one M-SEARCH probe set.

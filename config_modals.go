@@ -102,14 +102,18 @@ func (a *app) clearPlaylistSniffers() {
 	}
 }
 
-func (a *app) playlistSnifferCache() *playlistSnifferCache {
-	if v, ok := playlistSnifferCaches.Load(a); ok {
-		return v.(*playlistSnifferCache)
+func loadOrStoreAppState[T any](m *sync.Map, a *app, mk func() *T) *T {
+	if v, ok := m.Load(a); ok {
+		return v.(*T)
 	}
-	actual, _ := playlistSnifferCaches.LoadOrStore(a, &playlistSnifferCache{
-		entries: make(map[string]*playlistSnifferEntry),
+	actual, _ := m.LoadOrStore(a, mk())
+	return actual.(*T)
+}
+
+func (a *app) playlistSnifferCache() *playlistSnifferCache {
+	return loadOrStoreAppState(&playlistSnifferCaches, a, func() *playlistSnifferCache {
+		return &playlistSnifferCache{entries: make(map[string]*playlistSnifferEntry)}
 	})
-	return actual.(*playlistSnifferCache)
 }
 
 // playlistSnifferForPolicyKey returns the sniffer cached for one transport policy key,
@@ -127,18 +131,24 @@ func (a *app) playlistSnifferForPolicyKey(key string, client *http.Client) *sour
 // another route's classification).
 func (a *app) playlistSnifferForPolicyKeyValidated(key, probeURL string, cacheValid func(string) bool, buildClient func() (*http.Client, func())) *source.PlaylistSniffer {
 	cache := a.playlistSnifferCache()
-	var driftedCleanup func()
-	cache.mu.Lock()
-	if entry, ok := cache.entries[key]; ok {
-		if entry.cacheValid == nil || probeURL == "" || entry.cacheValid(probeURL) {
-			cache.mu.Unlock()
-			return entry.sniffer
+	lookupValid := func() (*source.PlaylistSniffer, func()) {
+		entry, ok := cache.entries[key]
+		if !ok {
+			return nil, nil
 		}
-		driftedCleanup = entry.cleanup
+		if entry.cacheValid == nil || probeURL == "" || entry.cacheValid(probeURL) {
+			return entry.sniffer, nil
+		}
 		delete(cache.entries, key)
 		cache.keys = slices.DeleteFunc(cache.keys, func(k string) bool { return k == key })
+		return nil, entry.cleanup
 	}
+	cache.mu.Lock()
+	existing, driftedCleanup := lookupValid()
 	cache.mu.Unlock()
+	if existing != nil {
+		return existing
+	}
 	if driftedCleanup != nil {
 		driftedCleanup()
 	}
@@ -160,18 +170,11 @@ func (a *app) playlistSnifferForPolicyKeyValidated(key, probeURL string, cacheVa
 		cleanup()
 		return sniffer
 	}
-	if entry, ok := cache.entries[key]; ok {
-		if entry.cacheValid == nil || probeURL == "" || entry.cacheValid(probeURL) {
-			// Another caller stored a valid policy while the client was being built.
-			cache.mu.Unlock()
-			cleanup()
-			return entry.sniffer
-		}
-		if entry.cleanup != nil {
-			driftedCleanup = entry.cleanup
-		}
-		delete(cache.entries, key)
-		cache.keys = slices.DeleteFunc(cache.keys, func(k string) bool { return k == key })
+	if existing, driftedCleanup = lookupValid(); existing != nil {
+		// Another caller stored a valid policy while the client was being built.
+		cache.mu.Unlock()
+		cleanup()
+		return existing
 	}
 	var evicted []func()
 	if driftedCleanup != nil {
@@ -271,11 +274,7 @@ type duplicateConfigPrompt struct {
 var duplicateConfigPrompts sync.Map // map[*app]*duplicateConfigPrompt
 
 func (a *app) duplicateConfigPromptForApp() *duplicateConfigPrompt {
-	if v, ok := duplicateConfigPrompts.Load(a); ok {
-		return v.(*duplicateConfigPrompt)
-	}
-	actual, _ := duplicateConfigPrompts.LoadOrStore(a, &duplicateConfigPrompt{})
-	return actual.(*duplicateConfigPrompt)
+	return loadOrStoreAppState(&duplicateConfigPrompts, a, func() *duplicateConfigPrompt { return &duplicateConfigPrompt{} })
 }
 
 // consumeDuplicateConfigApproval reports whether the user already chose 仍然添加 for this
@@ -444,11 +443,7 @@ func (a *app) mountDuplicateConfigAlert(w *windowSignals, f *modalFormSignals) {
 }
 
 func (a *app) linkProbes() *appLinkProbes {
-	if v, ok := appLinkProbesByApp.Load(a); ok {
-		return v.(*appLinkProbes)
-	}
-	actual, _ := appLinkProbesByApp.LoadOrStore(a, &appLinkProbes{})
-	return actual.(*appLinkProbes)
+	return loadOrStoreAppState(&appLinkProbesByApp, a, func() *appLinkProbes { return &appLinkProbes{} })
 }
 
 func (a *app) setAddLinkProbe(probe modalLinkProbe) {
@@ -731,42 +726,18 @@ func (a *app) detectRemoteLinkAsync() {
 const configFormStackWidth float32 = 580
 
 // Per-mount window-bound token styles.
-func a9PrimaryTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) })
-}
-func a9SecondaryTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) })
-}
-func a9DescriptionTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) })
-}
-func a9HeadingTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) })
-}
-func a9ErrorTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })
-}
-func a9WarningTextStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) })
-}
-func a9RadiusStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) })
-}
-func a9RadiusLGStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) })
-}
-func a9ContainerBgStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) })
-}
-func a9BorderLineStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) })
-}
-func a9InfoFillBgStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.InfoFillTertiary) })
-}
-func a9InfoBorderColorStyle() s.Attr {
-	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.InfoBorder) })
-}
+func a9PrimaryTextStyle() s.Attr     { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }) }
+func a9SecondaryTextStyle() s.Attr   { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }) }
+func a9DescriptionTextStyle() s.Attr { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }) }
+func a9HeadingTextStyle() s.Attr     { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }) }
+func a9ErrorTextStyle() s.Attr       { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }) }
+func a9WarningTextStyle() s.Attr     { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) }) }
+func a9RadiusStyle() s.Attr          { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }) }
+func a9RadiusLGStyle() s.Attr        { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }) }
+func a9ContainerBgStyle() s.Attr     { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }) }
+func a9BorderLineStyle() s.Attr      { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }) }
+func a9InfoFillBgStyle() s.Attr      { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.InfoFillTertiary) }) }
+func a9InfoBorderColorStyle() s.Attr { return theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.InfoBorder) }) }
 
 // a9ClampedWidth fits a sheet's desired content width inside the window with a
 // physical margin on each side, following the window as it resizes.
@@ -851,38 +822,14 @@ func modalSetSignal[T any](a *app, mode int, sig *ui.Signal[T], add, edit *T, ad
 	a.clearFormError(addErr)
 }
 
-func (a *app) cfgSetString(f *modalFormSignals, sig *ui.Signal[string], add, edit *string) {
-	modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError)
-}
-func (a *app) cfgSetBool(f *modalFormSignals, sig *ui.Signal[bool], add, edit *bool) {
-	modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError)
-}
-func (a *app) cfgSetFloat(f *modalFormSignals, sig *ui.Signal[float64], add, edit *float64) {
-	modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError)
-}
-func (a *app) chSetString(f *modalFormSignals, sig *ui.Signal[string], add, edit *string) {
-	modalSetSignal(a, f.chMode.Peek(), sig, add, edit, &a.channelFormError, &a.editChError)
-}
-func (a *app) addSetString(f *modalFormSignals, sig *ui.Signal[string], add *string) {
-	if f.cfgMode.Peek() != 2 && add != nil {
-		modalSetSignal(a, 1, sig, add, nil, &a.formError, nil)
-	}
-}
-func (a *app) editSetString(f *modalFormSignals, sig *ui.Signal[string], edit *string) {
-	if f.cfgMode.Peek() == 2 && edit != nil {
-		modalSetSignal(a, 2, sig, nil, edit, nil, &a.editCfgError)
-	}
-}
-func (a *app) chAddSetString(f *modalFormSignals, sig *ui.Signal[string], add *string) {
-	if f.chMode.Peek() != 2 && add != nil {
-		modalSetSignal(a, 1, sig, add, nil, &a.channelFormError, nil)
-	}
-}
-func (a *app) chAddSetFloat(f *modalFormSignals, sig *ui.Signal[float64], add *float64) {
-	if f.chMode.Peek() != 2 && add != nil {
-		modalSetSignal(a, 1, sig, add, nil, &a.channelFormError, nil)
-	}
-}
+func (a *app) cfgSetString(f *modalFormSignals, sig *ui.Signal[string], add, edit *string)   { modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError) }
+func (a *app) cfgSetBool(f *modalFormSignals, sig *ui.Signal[bool], add, edit *bool)           { modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError) }
+func (a *app) cfgSetFloat(f *modalFormSignals, sig *ui.Signal[float64], add, edit *float64)    { modalSetSignal(a, f.cfgMode.Peek(), sig, add, edit, &a.formError, &a.editCfgError) }
+func (a *app) chSetString(f *modalFormSignals, sig *ui.Signal[string], add, edit *string)      { modalSetSignal(a, f.chMode.Peek(), sig, add, edit, &a.channelFormError, &a.editChError) }
+func (a *app) addSetString(f *modalFormSignals, sig *ui.Signal[string], add *string)           { if f.cfgMode.Peek() != 2 && add != nil { modalSetSignal(a, 1, sig, add, nil, &a.formError, nil) } }
+func (a *app) editSetString(f *modalFormSignals, sig *ui.Signal[string], edit *string)         { if f.cfgMode.Peek() == 2 && edit != nil { modalSetSignal(a, 2, sig, nil, edit, nil, &a.editCfgError) } }
+func (a *app) chAddSetString(f *modalFormSignals, sig *ui.Signal[string], add *string)         { if f.chMode.Peek() != 2 && add != nil { modalSetSignal(a, 1, sig, add, nil, &a.channelFormError, nil) } }
+func (a *app) chAddSetFloat(f *modalFormSignals, sig *ui.Signal[float64], add *float64)        { if f.chMode.Peek() != 2 && add != nil { modalSetSignal(a, 1, sig, add, nil, &a.channelFormError, nil) } }
 
 func (a *app) clearFormError(err *string) {
 	if err != nil && *err != "" {
@@ -1333,16 +1280,10 @@ func (a *app) openEditConfigModal(cfg *model.Config) {
 func (a *app) loadEditConfigFields(cfg *model.Config) {
 	defer a.publishUI(changeModal)
 	defer a.bumpConfigFormRev()
-	a.editCfgType = cfg.Type
-	a.editCfgTitle = cfg.DisplayTitle()
-	a.editCfgURL = cfg.RemoteURL
 	ua, ref, rest := splitStandardHeaders(cfg.Headers)
-	a.editCfgUA = ua
-	a.editCfgReferer = ref
-	a.editCfgHeaders = rest
-	a.editCfgUsername = cfg.Username
-	a.editCfgPassword = cfg.Password
-	a.editCfgEPGURL = cfg.EPGURL
+	a.editCfgType, a.editCfgTitle, a.editCfgURL = cfg.Type, cfg.DisplayTitle(), cfg.RemoteURL
+	a.editCfgUA, a.editCfgReferer, a.editCfgHeaders = ua, ref, rest
+	a.editCfgUsername, a.editCfgPassword, a.editCfgEPGURL = cfg.Username, cfg.Password, cfg.EPGURL
 	if cfg.DirectProxy() {
 		a.editCfgProxyID = proxyChoiceDirect
 	} else {
@@ -1355,16 +1296,10 @@ func (a *app) loadEditConfigFields(cfg *model.Config) {
 		mins = model.DefaultRefreshIntervalMinutes
 	}
 	a.editCfgRefreshMins = float64(mins)
-	a.editCfgAutoRefresh = cfg.AutoRefresh
-	a.editCfgAutoRefreshPreview = cfg.AutoRefreshPreview
-	a.editCfgNoPreview = cfg.NoPreview
-	a.editCfgHideDelay = cfg.HideDelay
-	a.editCfgHideBuiltinLogo = cfg.HideBuiltinLogo()
-	a.editCfgHideGroup = cfg.HideGroup()
-	a.editCfgFetchWithHeaders = cfg.FetchWithHeaders()
+	a.editCfgAutoRefresh, a.editCfgAutoRefreshPreview, a.editCfgNoPreview, a.editCfgHideDelay = cfg.AutoRefresh, cfg.AutoRefreshPreview, cfg.NoPreview, cfg.HideDelay
+	a.editCfgHideBuiltinLogo, a.editCfgHideGroup, a.editCfgFetchWithHeaders = cfg.HideBuiltinLogo(), cfg.HideGroup(), cfg.FetchWithHeaders()
 	a.editCfgAdvancedOpen = ua != "" || ref != "" || rest != "" || a.editCfgProxyID != "" || cfg.EPGURL != ""
-	a.editCfgMergeSelectedIDs = slices.Clone(cfg.MergeSourceIDs)
-	a.mergeSearchQuery = ""
+	a.editCfgMergeSelectedIDs, a.mergeSearchQuery = slices.Clone(cfg.MergeSourceIDs), ""
 }
 
 func formatHeadersString(h map[string]string) string {
@@ -1629,42 +1564,6 @@ func (a *app) confirmPendingLANUpload() {
 		a.lanError = tr("导入保存失败：") + saveErr.Error()
 		a.setNotice(a.lanError, true)
 	}
-	if !a.hasDispatcher() {
-		if a.store != nil {
-			finish, err := a.beginUIStoreBarrier("")
-			if err != nil {
-				if a.storeRestorePending.Load() {
-					refuseRestore()
-				} else {
-					onErr(err)
-				}
-				return
-			}
-			defer finish()
-			// Re-read the flag under the restore read lock: a restore that
-			// committed just before admission is visible here.
-			if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
-				refuseRestore()
-				return
-			}
-			prepared.AutoAssignSeq = true
-			prepared.Config.Selected = false
-			prepared.Config.ProxyID = a.resolveNamedProxyChoice(prepared.Config.ProxyID)
-			if err := a.store.SavePreparedConfigWithDeps(prepared, nil); err != nil {
-				if errors.Is(err, errStoreRestorePending) {
-					refuseRestore()
-					return
-				}
-				onErr(err)
-				return
-			}
-		} else if a.findConfigByID(prepared.Config.ID) == nil {
-			prepared.Config.Seq = a.nextConfigSeq()
-		}
-		a.applyCommittedNewConfig(prepared.Config, false)
-		onOK(prepared.Config)
-		return
-	}
 	if a.store == nil {
 		if a.findConfigByID(prepared.Config.ID) == nil {
 			prepared.Config.Seq = a.nextConfigSeq()
@@ -1676,6 +1575,35 @@ func (a *app) confirmPendingLANUpload() {
 	prepared.AutoAssignSeq = true
 	prepared.Config.Selected = false
 	prepared.Config.ProxyID = a.resolveNamedProxyChoice(prepared.Config.ProxyID)
+	if !a.hasDispatcher() {
+		finish, err := a.beginUIStoreBarrier("")
+		if err != nil {
+			if a.storeRestorePending.Load() {
+				refuseRestore()
+			} else {
+				onErr(err)
+			}
+			return
+		}
+		defer finish()
+		// Re-read the flag under the restore read lock: a restore that
+		// committed just before admission is visible here.
+		if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
+			refuseRestore()
+			return
+		}
+		if err := a.store.SavePreparedConfigWithDeps(prepared, nil); err != nil {
+			if errors.Is(err, errStoreRestorePending) {
+				refuseRestore()
+			} else {
+				onErr(err)
+			}
+			return
+		}
+		a.applyCommittedNewConfig(prepared.Config, false)
+		onOK(prepared.Config)
+		return
+	}
 	st := a.store
 	beforeWrite := a.testBeforeStoreWrite
 	if !a.beginStoreWrite() {
@@ -1851,6 +1779,7 @@ func (a *app) requestDeleteConfig(cfg *model.Config) {
 type favoriteEditSnapshotState struct {
 	source model.Favorite
 	rows   []model.Favorite
+	byKey  map[string]int
 }
 
 var (
@@ -1868,7 +1797,10 @@ func (a *app) favoriteEditSnapshot() (model.Favorite, bool) {
 	favoriteEditSnapMu.Lock()
 	st, ok := favoriteEditSnaps[a]
 	favoriteEditSnapMu.Unlock()
-	return st.source, ok
+	if !ok {
+		return model.Favorite{}, false
+	}
+	return cloneFavoriteRow(st.source), true
 }
 
 func (a *app) favoriteEditDestinationSnapshot(key string) *model.Favorite {
@@ -1877,18 +1809,39 @@ func (a *app) favoriteEditDestinationSnapshot(key string) *model.Favorite {
 	}
 	favoriteEditSnapMu.Lock()
 	st, ok := favoriteEditSnaps[a]
-	favoriteEditSnapMu.Unlock()
 	if !ok {
+		favoriteEditSnapMu.Unlock()
 		return nil
 	}
-	for i := range st.rows {
-		if st.rows[i].Key == key {
-			cp := st.rows[i]
-			cp.Channel = st.rows[i].Channel.Clone()
-			return &cp
-		}
+	if key == st.source.Key {
+		src := st.source
+		favoriteEditSnapMu.Unlock()
+		cp := cloneFavoriteRow(src)
+		return &cp
 	}
-	return nil
+	if st.byKey == nil && len(st.rows) > 0 {
+		byKey := make(map[string]int, len(st.rows))
+		for i := range st.rows {
+			if _, exists := byKey[st.rows[i].Key]; !exists {
+				byKey[st.rows[i].Key] = i
+			}
+		}
+		st.byKey = byKey
+		favoriteEditSnaps[a] = st
+	}
+	idx, found := st.byKey[key]
+	var row model.Favorite
+	if found && idx >= 0 && idx < len(st.rows) && st.rows[idx].Key == key {
+		row = st.rows[idx]
+	} else {
+		found = false
+	}
+	favoriteEditSnapMu.Unlock()
+	if !found {
+		return nil
+	}
+	cp := cloneFavoriteRow(row)
+	return &cp
 }
 
 func (a *app) clearFavoriteEditSnapshot() {
@@ -1906,10 +1859,12 @@ func (a *app) snapshotFavoriteForEdit(favKey string) {
 		if a.favorites[i].Key != favKey {
 			continue
 		}
-		rows := make([]model.Favorite, len(a.favorites))
-		for j := range a.favorites {
-			rows[j] = cloneFavoriteRow(a.favorites[j])
-		}
+		// Clone only the single edited favorite row. Store-backed reloads, backup
+		// restores, reorders, and edits replace a.favorites with a new slice and treat
+		// Channel maps as copy-on-write, so retaining a capped view of a.favorites avoids
+		// cloning N-1 untouched rows upfront; favoriteEditDestinationSnapshot indexes
+		// rows lazily in O(1) on save only if the edited key changes.
+		rows := a.favorites[:len(a.favorites):len(a.favorites)]
 		a.setFavoriteEditSnapshot(cloneFavoriteRow(a.favorites[i]), rows)
 		return
 	}
@@ -2359,33 +2314,56 @@ type mergeSourceItem struct {
 	count     int
 }
 
+type modalDraftBind[T comparable] struct {
+	sig       *ui.Signal[T]
+	add, edit T
+}
+
+func projectModalDraftBinds[T comparable](edit bool, binds []modalDraftBind[T]) {
+	for _, b := range binds {
+		if edit {
+			b.sig.Set(b.edit)
+		} else {
+			b.sig.Set(b.add)
+		}
+	}
+}
+
 func newModalFormSignals() *modalFormSignals {
-	s0 := func() *ui.Signal[string] { return ui.NewSignal("") }
-	b0 := func() *ui.Signal[bool] { return ui.NewSignal(false) }
-	i0 := func() *ui.Signal[int] { return ui.NewSignal(0) }
 	f := &modalFormSignals{
-		cfgMode: i0(), cfgTab: i0(), cfgType: ui.NewSignal(model.ConfigTypeRemote),
-		title: s0(), url: s0(), pasteText: s0(), username: s0(), password: s0(), mac: s0(), epgURL: s0(),
-		ua: s0(), referer: s0(), headers: s0(), proxyChoice: s0(),
-		refreshMins: ui.NewSignal(float64(model.DefaultRefreshIntervalMinutes)),
-		autoRefresh: ui.NewSignal(true), noPreview: b0(), autoRefreshPreview: b0(), autoPreviewView: b0(),
-		hideDelay: b0(), hideBuiltinLogo: b0(), hideGroup: b0(), fetchWithHeaders: b0(), advancedOpen: b0(),
-		mergeSelected: ui.NewSignalFunc([]string(nil), slices.Equal), mergeQuery: s0(),
-		mergeItems: ui.NewSignalFunc([]mergeSourceItem(nil), slices.Equal),
-		cfgError:   s0(), cfgBusy: b0(), cfgRefreshBusy: b0(), cfgCanRefresh: b0(),
-		chMode: i0(), chTab: i0(),
-		chURL: s0(), chName: s0(), chGroup: s0(), chTvgID: s0(), chTvgName: s0(), chTvgShift: s0(),
-		chLogo: s0(), chUA: s0(), chReferer: s0(), chHeaders: s0(),
-		chCatchup: s0(), chCatchupSource: s0(), chHTTPProxy: s0(), chSOCKS5Proxy: s0(),
-		chBatchText: s0(), chFusVideo: s0(), chFusAudio: s0(), chVDelay: s0(), chADelay: s0(),
-		fusVDelay: ui.NewSignal(float64(0)), fusADelay: ui.NewSignal(float64(0)),
-		chFusion: b0(), chEditIsFav: b0(), chError: s0(), chBusy: b0(),
-		favorites: ui.NewSignalFunc([]model.Favorite(nil), favoritesLookEqual), favAdded: ui.NewSet[string](),
-		probeChecking: b0(), probeKind: ui.NewSignal(source.SniffOutcomeKind("")),
-		probeDetail: s0(), probeURL: s0(), detKind: ui.NewSignal(source.URLKindRemote),
-		configWindowPresent: b0(), guideTitle: s0(), deleteOpen: b0(), deleteTitle: s0(), dupOpen: b0(), dupTitle: s0(),
-		lanURL: s0(), lanStatus: s0(), lanError: s0(), lanConfirmBusy: b0(), lanPending: b0(),
-		lanPendingTitle: s0(), lanPendingCount: i0(), lanPendingQueueLen: i0(),
+		cfgType:       ui.NewSignal(model.ConfigTypeRemote),
+		refreshMins:   ui.NewSignal(float64(model.DefaultRefreshIntervalMinutes)),
+		autoRefresh:   ui.NewSignal(true),
+		mergeSelected: ui.NewSignalFunc([]string(nil), slices.Equal),
+		mergeItems:    ui.NewSignalFunc([]mergeSourceItem(nil), slices.Equal),
+		fusVDelay:     ui.NewSignal(float64(0)),
+		fusADelay:     ui.NewSignal(float64(0)),
+		favorites:     ui.NewSignalFunc([]model.Favorite(nil), favoritesLookEqual),
+		favAdded:      ui.NewSet[string](),
+		probeKind:     ui.NewSignal(source.SniffOutcomeKind("")),
+		detKind:       ui.NewSignal(source.URLKindRemote),
+	}
+	for _, p := range []**ui.Signal[int]{&f.cfgMode, &f.cfgTab, &f.chMode, &f.chTab, &f.lanPendingCount, &f.lanPendingQueueLen} {
+		*p = ui.NewSignal(0)
+	}
+	for _, p := range []**ui.Signal[bool]{
+		&f.noPreview, &f.autoRefreshPreview, &f.autoPreviewView, &f.hideDelay, &f.hideBuiltinLogo, &f.hideGroup,
+		&f.fetchWithHeaders, &f.advancedOpen, &f.cfgBusy, &f.cfgRefreshBusy, &f.cfgCanRefresh,
+		&f.chFusion, &f.chEditIsFav, &f.chBusy, &f.probeChecking,
+		&f.configWindowPresent, &f.deleteOpen, &f.dupOpen, &f.lanConfirmBusy, &f.lanPending,
+	} {
+		*p = ui.NewSignal(false)
+	}
+	for _, p := range []**ui.Signal[string]{
+		&f.title, &f.url, &f.pasteText, &f.username, &f.password, &f.mac, &f.epgURL,
+		&f.ua, &f.referer, &f.headers, &f.proxyChoice, &f.mergeQuery, &f.cfgError,
+		&f.chURL, &f.chName, &f.chGroup, &f.chTvgID, &f.chTvgName, &f.chTvgShift,
+		&f.chLogo, &f.chUA, &f.chReferer, &f.chHeaders, &f.chCatchup, &f.chCatchupSource,
+		&f.chHTTPProxy, &f.chSOCKS5Proxy, &f.chBatchText, &f.chFusVideo, &f.chFusAudio,
+		&f.chVDelay, &f.chADelay, &f.chError, &f.probeDetail, &f.probeURL,
+		&f.guideTitle, &f.deleteTitle, &f.dupTitle, &f.lanURL, &f.lanStatus, &f.lanError, &f.lanPendingTitle,
+	} {
+		*p = ui.NewSignal("")
 	}
 	f.mergeSelectedIdx = ui.NewMemoFunc(func() map[string]int {
 		sel := f.mergeSelected.Get()
@@ -2604,25 +2582,45 @@ func (a *app) projectModalSignals(w *windowSignals, f *modalFormSignals) {
 	if cfgMode != 0 {
 		f.cfgTab.Set(a.addTabIndex)
 		f.mergeQuery.Set(a.mergeSearchQuery)
-		if cfgMode == 2 {
+		editCfg := cfgMode == 2
+		if editCfg {
 			a.editCfgProxyID = a.resolveNamedProxyChoice(a.editCfgProxyID)
 			a.editCfgMergeSelectedIDs = a.pruneMergeSelection(a.editCfgMergeSelectedIDs, a.editCfgID)
-			projectConfigDraftFields(f, a.editCfgType, a.editCfgTitle, a.editCfgURL, "", a.editCfgUsername, a.editCfgPassword, a.editCfgPassword,
-				a.editCfgEPGURL, a.editCfgUA, a.editCfgReferer, a.editCfgHeaders, a.editCfgProxyID, a.editCfgRefreshMins,
-				a.editCfgAutoRefresh, a.editCfgNoPreview, a.editCfgAutoRefreshPreview, a.editCfgHideDelay, a.editCfgHideBuiltinLogo,
-				a.editCfgHideGroup, a.editCfgFetchWithHeaders, a.editCfgAdvancedOpen, a.editCfgMergeSelectedIDs,
-				a.editCfgError, a.editConfigSaveOwnedBy(a.addModalGen), a.busyMessage != "", a.editConfigCanRefresh())
+			f.cfgType.Set(a.editCfgType)
+			f.refreshMins.Set(a.editCfgRefreshMins)
+			f.mergeSelected.Set(slices.Clone(a.editCfgMergeSelectedIDs))
 		} else {
 			a.formProxyChoice = a.resolveNamedProxyChoice(a.formProxyChoice)
 			a.mergeSelectedIDs = a.pruneMergeSelection(a.mergeSelectedIDs, "")
-			projectConfigDraftFields(f, model.ConfigTypeRemote, a.formTitle, a.formURL, a.formPasteText, a.formUsername, a.formPassword, a.formMAC,
-				a.formEPGURL, a.formUA, a.formReferer, a.formHeaders, a.formProxyChoice, a.formRefreshMins,
-				a.formAutoRefresh, a.formNoPreview, a.formAutoRefreshPreview, a.formHideDelay, a.formHideBuiltinLogo,
-				a.formHideGroup, a.formFetchWithHeaders, a.formAdvancedOpen, a.mergeSelectedIDs,
-				a.formError, a.addModalBusy, false, false)
+			f.cfgType.Set(model.ConfigTypeRemote)
+			f.pasteText.Set(a.formPasteText)
+			f.refreshMins.Set(a.formRefreshMins)
+			f.mergeSelected.Set(slices.Clone(a.mergeSelectedIDs))
 		}
+		projectModalDraftBinds(editCfg, []modalDraftBind[string]{
+			{f.title, a.formTitle, a.editCfgTitle}, {f.url, a.formURL, a.editCfgURL},
+			{f.username, a.formUsername, a.editCfgUsername}, {f.password, a.formPassword, a.editCfgPassword},
+			{f.mac, a.formMAC, a.editCfgPassword}, {f.epgURL, a.formEPGURL, a.editCfgEPGURL},
+			{f.ua, a.formUA, a.editCfgUA}, {f.referer, a.formReferer, a.editCfgReferer},
+			{f.headers, a.formHeaders, a.editCfgHeaders}, {f.proxyChoice, a.formProxyChoice, a.editCfgProxyID},
+			{f.cfgError, a.formError, a.editCfgError},
+		})
+		projectModalDraftBinds(editCfg, []modalDraftBind[bool]{
+			{f.autoRefresh, a.formAutoRefresh, a.editCfgAutoRefresh},
+			{f.noPreview, a.formNoPreview, a.editCfgNoPreview},
+			{f.autoRefreshPreview, a.formAutoRefreshPreview, a.editCfgAutoRefreshPreview},
+			{f.autoPreviewView, a.formAutoRefreshPreview && !a.formNoPreview, a.editCfgAutoRefreshPreview && !a.editCfgNoPreview},
+			{f.hideDelay, a.formHideDelay, a.editCfgHideDelay},
+			{f.hideBuiltinLogo, a.formHideBuiltinLogo, a.editCfgHideBuiltinLogo},
+			{f.hideGroup, a.formHideGroup, a.editCfgHideGroup},
+			{f.fetchWithHeaders, a.formFetchWithHeaders, a.editCfgFetchWithHeaders},
+			{f.advancedOpen, a.formAdvancedOpen, a.editCfgAdvancedOpen},
+			{f.cfgBusy, a.addModalBusy, a.editConfigSaveOwnedBy(a.addModalGen)},
+			{f.cfgRefreshBusy, false, a.busyMessage != ""},
+			{f.cfgCanRefresh, false, a.editConfigCanRefresh()},
+		})
 		var merge *model.Config
-		if cfgMode == 2 {
+		if editCfg {
 			merge = a.findConfigByID(a.editCfgID)
 		}
 		items := make([]mergeSourceItem, 0, len(a.configs))
@@ -2643,17 +2641,30 @@ func (a *app) projectModalSignals(w *windowSignals, f *modalFormSignals) {
 
 	if chMode != 0 {
 		f.chTab.Set(a.channelModalTab)
-		if chMode == 2 {
-			projectChannelDraftFields(f, a.editChName, a.editChURL, a.editChGroup, a.editChTvgID, a.editChTvgName, a.editChTvgShift,
-				a.editChLogo, a.editChUA, a.editChReferer, a.editChHeaders, a.editChCatchup, a.editChCatchupSource,
-				a.editChHTTPProxy, a.editChSOCKS5Proxy, "", a.editChFusionVideo, a.editChFusionAudio, 0, 0,
-				a.editChVideoDelay, a.editChAudioDelay, a.editChIsFusion, a.editChIsFav, a.editChError, a.editChannelModalWriteInFlight())
+		editCh := chMode == 2
+		projectModalDraftBinds(editCh, []modalDraftBind[string]{
+			{f.chName, a.chFormName, a.editChName}, {f.chURL, a.chFormURL, a.editChURL},
+			{f.chGroup, a.chFormGroup, a.editChGroup}, {f.chTvgID, a.chFormTvgID, a.editChTvgID},
+			{f.chTvgName, a.chFormTvgName, a.editChTvgName}, {f.chTvgShift, "", a.editChTvgShift},
+			{f.chLogo, a.chFormLogo, a.editChLogo}, {f.chUA, a.chFormUA, a.editChUA},
+			{f.chReferer, a.chFormReferer, a.editChReferer}, {f.chHeaders, a.chFormHeaders, a.editChHeaders},
+			{f.chCatchup, a.chFormCatchup, a.editChCatchup}, {f.chCatchupSource, a.chFormCatchupSource, a.editChCatchupSource},
+			{f.chHTTPProxy, a.chFormHTTPProxy, a.editChHTTPProxy}, {f.chSOCKS5Proxy, a.chFormSOCKS5Proxy, a.editChSOCKS5Proxy},
+			{f.chFusVideo, a.chFusionVideoURL, a.editChFusionVideo}, {f.chFusAudio, a.chFusionAudioURL, a.editChFusionAudio},
+			{f.chVDelay, "", a.editChVideoDelay}, {f.chADelay, "", a.editChAudioDelay},
+			{f.chError, a.channelFormError, a.editChError},
+		})
+		if editCh {
+			f.chFusion.Set(a.editChIsFusion)
+			f.chEditIsFav.Set(a.editChIsFav)
+			f.chBusy.Set(a.editChannelModalWriteInFlight())
 		} else {
-			projectChannelDraftFields(f, a.chFormName, a.chFormURL, a.chFormGroup, a.chFormTvgID, a.chFormTvgName, "",
-				a.chFormLogo, a.chFormUA, a.chFormReferer, a.chFormHeaders, a.chFormCatchup, a.chFormCatchupSource,
-				a.chFormHTTPProxy, a.chFormSOCKS5Proxy, a.chFormBatchText, a.chFusionVideoURL, a.chFusionAudioURL,
-				a.chFusionVideoDelay, a.chFusionAudioDelay, "", "", false, false, a.channelFormError,
-				a.channelModalBusy || a.addChannelModalWriteInFlight())
+			f.chBatchText.Set(a.chFormBatchText)
+			f.fusVDelay.Set(a.chFusionVideoDelay)
+			f.fusADelay.Set(a.chFusionAudioDelay)
+			f.chFusion.Set(false)
+			f.chEditIsFav.Set(false)
+			f.chBusy.Set(a.channelModalBusy || a.addChannelModalWriteInFlight())
 		}
 		if f.chGen != a.channelModalGen {
 			f.chGen = a.channelModalGen
@@ -2704,75 +2715,6 @@ func (a *app) watchModalSignals(w *windowSignals, f *modalFormSignals) {
 	})
 	a.watchModalSeed(w, w.modal.configFormRev, func() { a.projectModalSignals(w, f) })
 	a.watchModalSeed(w, w.modal.channelFormRev, func() { a.projectModalSignals(w, f) })
-}
-
-func projectConfigDraftFields(
-	f *modalFormSignals, cfgType model.ConfigType, title, url, paste, user, pass, mac, epgURL, ua, ref, hdrs, proxy string,
-	refreshMins float64, autoRef, noPrev, autoPrev, hideDelay, hideLogo, hideGrp, fetchHdrs, advOpen bool,
-	mergeSel []string, errMsg string, busy, refBusy, canRef bool,
-) {
-	f.cfgType.Set(cfgType)
-	f.title.Set(title)
-	f.url.Set(url)
-	if paste != "" || f.cfgMode.Peek() != 2 {
-		f.pasteText.Set(paste)
-	}
-	f.username.Set(user)
-	f.password.Set(pass)
-	f.mac.Set(mac)
-	f.epgURL.Set(epgURL)
-	f.ua.Set(ua)
-	f.referer.Set(ref)
-	f.headers.Set(hdrs)
-	f.proxyChoice.Set(proxy)
-	f.refreshMins.Set(refreshMins)
-	f.autoRefresh.Set(autoRef)
-	f.noPreview.Set(noPrev)
-	f.autoRefreshPreview.Set(autoPrev)
-	f.autoPreviewView.Set(autoPrev && !noPrev)
-	f.hideDelay.Set(hideDelay)
-	f.hideBuiltinLogo.Set(hideLogo)
-	f.hideGroup.Set(hideGrp)
-	f.fetchWithHeaders.Set(fetchHdrs)
-	f.advancedOpen.Set(advOpen)
-	f.mergeSelected.Set(slices.Clone(mergeSel))
-	f.cfgError.Set(errMsg)
-	f.cfgBusy.Set(busy)
-	f.cfgRefreshBusy.Set(refBusy)
-	f.cfgCanRefresh.Set(canRef)
-}
-
-func projectChannelDraftFields(
-	f *modalFormSignals, name, url, grp, tvgID, tvgName, tvgShift, logo, ua, ref, hdrs, catchup, catchupSrc, httpP, socks5P, batch, fusV, fusA string,
-	fusVD, fusAD float64, vDelay, aDelay string, fusion, isFav bool, errMsg string, busy bool,
-) {
-	f.chName.Set(name)
-	f.chURL.Set(url)
-	f.chGroup.Set(grp)
-	f.chTvgID.Set(tvgID)
-	f.chTvgName.Set(tvgName)
-	f.chTvgShift.Set(tvgShift)
-	f.chLogo.Set(logo)
-	f.chUA.Set(ua)
-	f.chReferer.Set(ref)
-	f.chHeaders.Set(hdrs)
-	f.chCatchup.Set(catchup)
-	f.chCatchupSource.Set(catchupSrc)
-	f.chHTTPProxy.Set(httpP)
-	f.chSOCKS5Proxy.Set(socks5P)
-	if f.chMode.Peek() != 2 {
-		f.chBatchText.Set(batch)
-		f.fusVDelay.Set(fusVD)
-		f.fusADelay.Set(fusAD)
-	}
-	f.chFusVideo.Set(fusV)
-	f.chFusAudio.Set(fusA)
-	f.chVDelay.Set(vDelay)
-	f.chADelay.Set(aDelay)
-	f.chFusion.Set(fusion)
-	f.chEditIsFav.Set(isFav)
-	f.chError.Set(errMsg)
-	f.chBusy.Set(busy)
 }
 
 func (a *app) initModalFormHost(w *windowSignals) *modalFormSignals {
@@ -2854,52 +2796,45 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 	tr := trFunc(w)
 
 	type switchItem struct {
-		key      string
-		label    func() string
-		val      *ui.Signal[bool]
-		disabled func() bool
-		muted    func() bool
+		label          func() string
+		val            *ui.Signal[bool]
+		disabled, muted func() bool
+		onChange       func()
 	}
 	var items []switchItem
+	add := func(labelKey string, val *ui.Signal[bool], addPtr, editPtr *bool) {
+		items = append(items, switchItem{
+			label: tr(labelKey), val: val, disabled: disabled, muted: staticBool(false),
+			onChange: func() { a.cfgSetBool(f, val, addPtr, editPtr) },
+		})
+	}
 	if showAutoRefresh {
-		items = append(items, switchItem{key: keyPrefix + "-auto-ref", label: tr("自动刷新配置"), val: f.autoRefresh, disabled: disabled, muted: staticBool(false)})
+		add("自动刷新配置", f.autoRefresh, &a.formAutoRefresh, &a.editCfgAutoRefresh)
 	}
 	if showPreviewSwitches {
 		items = append(items,
-			switchItem{key: keyPrefix + "-no-prev", label: tr("关闭预览图"), val: f.noPreview, disabled: disabled, muted: staticBool(false)},
-			switchItem{key: keyPrefix + "-auto-prev", label: tr("自动刷新预览图"), val: f.autoPreviewView,
-				disabled: func() bool { return disabled() || f.noPreview.Get() }, muted: func() bool { return f.noPreview.Get() }},
+			switchItem{
+				label: tr("关闭预览图"), val: f.noPreview, disabled: disabled, muted: staticBool(false),
+				onChange: func() {
+					a.cfgSetBool(f, f.noPreview, &a.formNoPreview, &a.editCfgNoPreview)
+					f.autoPreviewView.Set(f.autoRefreshPreview.Peek() && !f.noPreview.Peek())
+				},
+			},
+			switchItem{
+				label: tr("自动刷新预览图"), val: f.autoPreviewView,
+				disabled: func() bool { return disabled() || f.noPreview.Get() }, muted: f.noPreview.Get,
+				onChange: func() {
+					f.autoRefreshPreview.Set(f.autoPreviewView.Peek())
+					a.cfgSetBool(f, f.autoRefreshPreview, &a.formAutoRefreshPreview, &a.editCfgAutoRefreshPreview)
+				},
+			},
 		)
 	}
 	if showHideDelay {
-		items = append(items, switchItem{key: keyPrefix + "-hide-delay", label: tr("关闭延迟检测"), val: f.hideDelay, disabled: disabled, muted: staticBool(false)})
+		add("关闭延迟检测", f.hideDelay, &a.formHideDelay, &a.editCfgHideDelay)
 	}
-	items = append(items,
-		switchItem{key: keyPrefix + "-hide-logo", label: tr("关闭内置台标"), val: f.hideBuiltinLogo, disabled: disabled, muted: staticBool(false)},
-		switchItem{key: keyPrefix + "-hide-grp", label: tr("不显示分组"), val: f.hideGroup, disabled: disabled, muted: staticBool(false)},
-	)
-
-	commit := func(it switchItem) func() {
-		return func() {
-			switch it.key {
-			case keyPrefix + "-auto-ref":
-				a.cfgSetBool(f, f.autoRefresh, &a.formAutoRefresh, &a.editCfgAutoRefresh)
-			case keyPrefix + "-no-prev":
-				a.cfgSetBool(f, f.noPreview, &a.formNoPreview, &a.editCfgNoPreview)
-				f.autoPreviewView.Set(f.autoRefreshPreview.Peek() && !f.noPreview.Peek())
-			case keyPrefix + "-auto-prev":
-				on := f.autoPreviewView.Peek()
-				f.autoRefreshPreview.Set(on)
-				a.cfgSetBool(f, f.autoRefreshPreview, &a.formAutoRefreshPreview, &a.editCfgAutoRefreshPreview)
-			case keyPrefix + "-hide-delay":
-				a.cfgSetBool(f, f.hideDelay, &a.formHideDelay, &a.editCfgHideDelay)
-			case keyPrefix + "-hide-logo":
-				a.cfgSetBool(f, f.hideBuiltinLogo, &a.formHideBuiltinLogo, &a.editCfgHideBuiltinLogo)
-			case keyPrefix + "-hide-grp":
-				a.cfgSetBool(f, f.hideGroup, &a.formHideGroup, &a.editCfgHideGroup)
-			}
-		}
-	}
+	add("关闭内置台标", f.hideBuiltinLogo, &a.formHideBuiltinLogo, &a.editCfgHideBuiltinLogo)
+	add("不显示分组", f.hideGroup, &a.formHideGroup, &a.editCfgHideGroup)
 
 	renderCell := func(it switchItem) {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(9, 16), s.Gap(10)).Children(func() {
@@ -2927,7 +2862,7 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 			choice.Switch(it.val, choice.SwitchProps{Size: theme.Middle, LabelText: it.label}).
 				Style(s.NoShrink(true)).
 				Disabled(it.disabled).
-				OnChange(commit(it))
+				OnChange(it.onChange)
 		})
 	}
 
@@ -2991,17 +2926,10 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 
 	configured := func() int {
 		n := 0
-		if strings.TrimSpace(f.ua.Get()) != "" {
-			n++
-		}
-		if strings.TrimSpace(f.referer.Get()) != "" {
-			n++
-		}
-		if strings.TrimSpace(f.headers.Get()) != "" {
-			n++
-		}
-		if strings.TrimSpace(f.epgURL.Get()) != "" {
-			n++
+		for _, sig := range []*ui.Signal[string]{f.ua, f.referer, f.headers, f.epgURL} {
+			if strings.TrimSpace(sig.Get()) != "" {
+				n++
+			}
 		}
 		if showFetchConsent && f.fetchWithHeaders.Get() {
 			n++
@@ -3059,41 +2987,29 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 			ui.Show(open.Get, func() {
 				a9DividerLine()
 				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16, 16, 16), s.Gap(12)).Children(func() {
+					onHdrChange := func(sig *ui.Signal[string], addPtr, editPtr *string) func() {
+						return func() {
+							a.cfgSetString(f, sig, addPtr, editPtr)
+							if !edit {
+								a.invalidateAddLinkProbe()
+								a.publishUI(changeModal)
+							}
+						}
+					}
 					configFormFieldRow(w, func() {
 						ui.Field("User-Agent", func() {
-							lobeInput(f.ua, tr("可选"), disabled, staticBool(false)).
-								Label("User-Agent").
-								OnChange(func() {
-									a.cfgSetString(f, f.ua, &a.formUA, &a.editCfgUA)
-									if !edit {
-										a.invalidateAddLinkProbe()
-										a.publishUI(changeModal)
-									}
-								})
+							lobeInput(f.ua, tr("可选"), disabled, staticBool(false)).Label("User-Agent").OnChange(onHdrChange(f.ua, &a.formUA, &a.editCfgUA))
 						})
 					}, func() {
 						ui.Field("Referer", func() {
-							lobeInput(f.referer, tr("可选"), disabled, staticBool(false)).
-								OnChange(func() {
-									a.cfgSetString(f, f.referer, &a.formReferer, &a.editCfgReferer)
-									if !edit {
-										a.invalidateAddLinkProbe()
-										a.publishUI(changeModal)
-									}
-								})
+							lobeInput(f.referer, tr("可选"), disabled, staticBool(false)).OnChange(onHdrChange(f.referer, &a.formReferer, &a.editCfgReferer))
 						})
 					})
 
 					invalidHeaders := cfgErrMatches(w, f.cfgError, "自定义请求头 (每行 Key: Value)")
 					ui.Field(t("自定义 Header"), func() {
 						lobeTextArea(f.headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, invalidHeaders).
-							OnChange(func() {
-								a.cfgSetString(f, f.headers, &a.formHeaders, &a.editCfgHeaders)
-								if !edit {
-									a.invalidateAddLinkProbe()
-									a.publishUI(changeModal)
-								}
-							})
+							OnChange(onHdrChange(f.headers, &a.formHeaders, &a.editCfgHeaders))
 					}).Error(errTextWhen(f.cfgError, invalidHeaders))
 
 					invalidEPG := cfgErrMatches(w, f.cfgError, "专属 EPG 地址必须为有效的 http:// 或 https:// 地址")
@@ -3517,6 +3433,19 @@ func (a *app) commitAddModalPreparedConfig(
 	})
 }
 
+func (a *app) failAddConfigSubmit(submitSeq uint64, msg string) {
+	a.addModalBusy = false
+	a.endAddConfigSubmit(submitSeq)
+	a.formError = msg
+}
+
+func (a *app) adoptLoadedConfig(dst, src *model.Config) {
+	src.Selected, src.Seq = dst.Selected, dst.Seq
+	*dst = *src
+	a.markConfigChannelsLoaded(dst.ID)
+	a.bumpConfigRev(dst.ID)
+}
+
 func (a *app) submitRefreshedAddConfig(draft *model.Config, failPrefix string, noticeFn func(*model.Config) string) {
 	a.applyFormOptionsToConfig(draft, true)
 	explicitHeaders := draft.Headers
@@ -3528,8 +3457,7 @@ func (a *app) submitRefreshedAddConfig(draft *model.Config, failPrefix string, n
 	reqCtx := a.addConfigRequestContext()
 	myGen, seq, epoch := a.addModalGen, a.nextConfigSeq(), a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
-	a.formError = ""
-	a.addModalBusy = true
+	a.formError, a.addModalBusy = "", true
 	reqCfg := a.withEffectiveRequestHeaders(draft)
 
 	go func() {
@@ -3537,9 +3465,7 @@ func (a *app) submitRefreshedAddConfig(draft *model.Config, failPrefix string, n
 		reqCfg.Headers = explicitHeaders
 		var prepared *store.PreparedConfigSave
 		if err == nil {
-			reqCfg.ID = store.NewID("cfg")
-			reqCfg.Seq = seq
-			reqCfg.Selected = true
+			reqCfg.ID, reqCfg.Seq, reqCfg.Selected = store.NewID("cfg"), seq, true
 			prepared, err = store.PrepareConfigSaveNormalized(reqCfg)
 		}
 		a.dispatchUI(changeModal|changeCatalog|changeNotices, func() {
@@ -3547,9 +3473,7 @@ func (a *app) submitRefreshedAddConfig(draft *model.Config, failPrefix string, n
 				return
 			}
 			if err != nil {
-				a.addModalBusy = false
-				a.endAddConfigSubmit(submitSeq)
-				a.formError = failPrefix + scrubModalErrorCredentials(err.Error())
+				a.failAddConfigSubmit(submitSeq, failPrefix+scrubModalErrorCredentials(err.Error()))
 				return
 			}
 			a.commitAddModalPreparedConfig(epoch, myGen, submitSeq, prepared, nil, true, "", noticeFn)
@@ -3766,9 +3690,7 @@ func (a *app) submitLocalPasteConfig() {
 				return
 			}
 			if parseErr != nil {
-				a.addModalBusy = false
-				a.endAddConfigSubmit(submitSeq)
-				a.formError = scrubModalErrorCredentials(parseErr.Error())
+				a.failAddConfigSubmit(submitSeq, scrubModalErrorCredentials(parseErr.Error()))
 				return
 			}
 			a.commitAddModalPreparedConfig(epoch, myGen, submitSeq, prepared, nil, false, "", func(saved *model.Config) string {
@@ -4043,6 +3965,27 @@ func (a *app) validateAddConfigEPGURL() bool {
 	return false
 }
 
+func (a *app) applyProxyChoiceToConfig(cfg *model.Config, choice string) {
+	if choice == proxyChoiceDirect {
+		cfg.ProxyID = ""
+		cfg.SetDirectProxy(true)
+		return
+	}
+	// The bound named proxy may have been deleted in Settings while this form
+	// stayed open: never resurrect a dangling ProxyID, fall back to the global proxy.
+	cfg.ProxyID = a.resolveNamedProxyChoice(choice)
+	cfg.SetDirectProxy(false)
+}
+
+func (a *app) applyConfigDisplayOptions(cfg *model.Config, noPreview, autoRefreshPreview, hideDelay, hideBuiltinLogo, hideGroup, fetchWithHeaders bool) {
+	cfg.NoPreview = noPreview || cfg.Type == model.ConfigTypeStalker
+	cfg.AutoRefreshPreview = !cfg.NoPreview && autoRefreshPreview
+	cfg.HideDelay = hideDelay
+	cfg.SetHideBuiltinLogo(hideBuiltinLogo)
+	cfg.SetHideGroup(hideGroup)
+	cfg.SetFetchWithHeaders(fetchWithHeaders)
+}
+
 func (a *app) applyFormOptionsToConfig(cfg *model.Config, allowProxy bool) {
 	if cfg == nil {
 		return
@@ -4053,20 +3996,9 @@ func (a *app) applyFormOptionsToConfig(cfg *model.Config, allowProxy bool) {
 	if mins := int(a.formRefreshMins); mins >= 30 {
 		cfg.RefreshInterval = mins
 	}
-	cfg.NoPreview = a.formNoPreview || cfg.Type == model.ConfigTypeStalker
-	cfg.AutoRefreshPreview = !cfg.NoPreview && a.formAutoRefreshPreview
-	cfg.HideDelay = a.formHideDelay
-	cfg.SetHideBuiltinLogo(a.formHideBuiltinLogo)
-	cfg.SetHideGroup(a.formHideGroup)
-	cfg.SetFetchWithHeaders(a.formFetchWithHeaders)
+	a.applyConfigDisplayOptions(cfg, a.formNoPreview, a.formAutoRefreshPreview, a.formHideDelay, a.formHideBuiltinLogo, a.formHideGroup, a.formFetchWithHeaders)
 	if allowProxy {
-		if a.formProxyChoice == proxyChoiceDirect {
-			cfg.ProxyID = ""
-			cfg.SetDirectProxy(true)
-		} else {
-			cfg.ProxyID = a.resolveNamedProxyChoice(a.formProxyChoice)
-			cfg.SetDirectProxy(false)
-		}
+		a.applyProxyChoiceToConfig(cfg, a.formProxyChoice)
 	}
 }
 
@@ -4181,22 +4113,20 @@ func (a *app) submitMergeConfigAsync() {
 			}
 			stale := a.storeEpoch.Load() != epoch
 			if buildErr != nil || stale {
-				a.addModalBusy = false
-				finishSubmit()
+				msg := ""
 				if errors.Is(buildErr, store.ErrConfigConflict) || stale {
-					a.formError = tr("所选来源配置在聚合期间已变更、归档或删除，请重试")
+					msg = tr("所选来源配置在聚合期间已变更、归档或删除，请重试")
 				} else {
-					a.formError = buildErr.Error()
+					msg = buildErr.Error()
 				}
+				a.failAddConfigSubmit(submitSeq, msg)
 				return
 			}
 			for depID, want := range expectedDeps {
 				cur := a.findConfigByID(depID)
 				if cur == nil || cur.Archive || cur.Type == model.ConfigTypeMerge ||
 					(st == nil && (a.configRevs[depID] != startDepRevs[depID] || cur.Rev != want.Rev)) {
-					a.addModalBusy = false
-					finishSubmit()
-					a.formError = tr("所选来源配置在聚合期间已变更、归档或删除，请重试")
+					a.failAddConfigSubmit(submitSeq, tr("所选来源配置在聚合期间已变更、归档或删除，请重试"))
 					return
 				}
 			}
@@ -4207,25 +4137,75 @@ func (a *app) submitMergeConfigAsync() {
 	}()
 }
 
+type addPortalFormSpec struct {
+	keyPrefix           string
+	scrollKey           string
+	urlLabelKey         string
+	urlPlaceholder      func() string
+	urlErrKey           string
+	missingErrKey       string
+	busyKey             string
+	showPreviewSwitches bool
+	showHideDelay       bool
+	switchNoteKey       string
+	onSubmit            func()
+	extraExcluded       []func() bool
+	renderCredentials   func(onSub func(), missing func() bool)
+}
+
+func (a *app) renderAddPortalForm(w *windowSignals, f *modalFormSignals, inWindow bool, spec addPortalFormSpec) {
+	tr := trFunc(w)
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
+	urlBad := cfgErrMatches(w, f.cfgError, spec.urlErrKey)
+	missing := cfgErrMatches(w, f.cfgError, spec.missingErrKey)
+	urlInvalid := func() bool { return urlBad() || missing() && strings.TrimSpace(f.url.Get()) == "" }
+	onSub := func() {
+		if !f.cfgBusy.Get() {
+			spec.onSubmit()
+		}
+	}
+	excluded := append([]func() bool{urlBad}, spec.extraExcluded...)
+	a.renderConfigFormShellWithAlert(w, f, spec.scrollKey, inWindow, a.cfgBannerExcluding(w, f, excluded...), func() {
+		configFormColumns(func() {
+			ui.Field(langNow(spec.urlLabelKey), func() {
+				lobeInput(f.url, spec.urlPlaceholder, f.cfgBusy.Get, urlInvalid).
+					OnChange(func() { a.addSetString(f, f.url, &a.formURL) }).OnSubmit(onSub)
+			}).Invalid(urlInvalid).Error(errTextWhen(f.cfgError, urlBad))
+			spec.renderCredentials(onSub, missing)
+			ui.Field(langNow("配置名称"), func() {
+				lobeInput(f.title, tr("可选"), f.cfgBusy.Get, staticBool(false)).
+					OnChange(func() { a.addSetString(f, f.title, &a.formTitle) })
+			})
+		}, func() {
+			renderSwitches := func() {
+				a.renderConfigDisplaySwitches(w, f, spec.keyPrefix, true, spec.showPreviewSwitches, spec.showHideDelay, f.cfgBusy.Get)
+			}
+			if spec.switchNoteKey == "" {
+				renderSwitches()
+				return
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				renderSwitches()
+				ui.Text(tr(spec.switchNoteKey)).Style(s.FontSize(11.5), a9DescriptionTextStyle(), s.Padding(0, 4))
+			})
+		})
+		a.renderConfigAdvancedSection(w, f, spec.keyPrefix, f.advancedOpen, true, true, f.cfgBusy.Get, false)
+	}, func() {
+		a.renderAddConfigPrimaryFooter(w, f, spec.busyKey, "保存", spec.onSubmit)
+	})
+}
+
 func (a *app) renderAddXtreamForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
 	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
-	urlBad := cfgErrMatches(w, f.cfgError, "请输入有效的 http:// 或 https:// 服务地址")
-	missing := cfgErrMatches(w, f.cfgError, "请完整填写服务地址、用户名和密码")
-	urlInvalid := func() bool { return urlBad() || missing() && strings.TrimSpace(f.url.Get()) == "" }
-	userMissing := func() bool { return missing() && strings.TrimSpace(f.username.Get()) == "" }
-	passMissing := func() bool { return missing() && strings.TrimSpace(f.password.Get()) == "" }
-	onSub := func() {
-		if !f.cfgBusy.Get() {
-			a.submitXtreamConfig()
-		}
-	}
-	a.renderConfigFormShellWithAlert(w, f, "add-xt-scroll", inWindow, a.cfgBannerExcluding(w, f, urlBad), func() {
-		configFormColumns(func() {
-			ui.Field(langNow("服务地址 *"), func() {
-				lobeInput(f.url, tr("http://域名或IP:端口"), f.cfgBusy.Get, urlInvalid).
-					OnChange(func() { a.addSetString(f, f.url, &a.formURL) }).OnSubmit(onSub)
-			}).Invalid(urlInvalid).Error(errTextWhen(f.cfgError, urlBad))
+	a.renderAddPortalForm(w, f, inWindow, addPortalFormSpec{
+		keyPrefix: "add-xt", scrollKey: "add-xt-scroll", urlLabelKey: "服务地址 *",
+		urlPlaceholder: tr("http://域名或IP:端口"), urlErrKey: "请输入有效的 http:// 或 https:// 服务地址",
+		missingErrKey: "请完整填写服务地址、用户名和密码", busyKey: "正在连接...",
+		showPreviewSwitches: true, showHideDelay: true, onSubmit: a.submitXtreamConfig,
+		renderCredentials: func(onSub func(), missing func() bool) {
+			userMissing := func() bool { return missing() && strings.TrimSpace(f.username.Get()) == "" }
+			passMissing := func() bool { return missing() && strings.TrimSpace(f.password.Get()) == "" }
 			configFormFieldRow(w, func() {
 				ui.Field(langNow("用户名 *"), func() {
 					lobeInput(f.username, staticStr("username"), f.cfgBusy.Get, userMissing).
@@ -4237,55 +4217,26 @@ func (a *app) renderAddXtreamForm(w *windowSignals, f *modalFormSignals, inWindo
 						OnChange(func() { a.addSetString(f, f.password, &a.formPassword) }).OnSubmit(onSub)
 				}).Invalid(passMissing)
 			})
-			ui.Field(langNow("配置名称"), func() {
-				lobeInput(f.title, tr("可选"), f.cfgBusy.Get, staticBool(false)).
-					OnChange(func() { a.addSetString(f, f.title, &a.formTitle) })
-			})
-		}, func() {
-			a.renderConfigDisplaySwitches(w, f, "add-xt", true, true, true, f.cfgBusy.Get)
-		})
-		a.renderConfigAdvancedSection(w, f, "add-xt", f.advancedOpen, true, true, f.cfgBusy.Get, false)
-	}, func() {
-		a.renderAddConfigPrimaryFooter(w, f, "正在连接...", "保存", a.submitXtreamConfig)
+		},
 	})
 }
 
 func (a *app) renderAddStalkerForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
-	tr := trFunc(w)
 	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
-	urlBad := cfgErrMatches(w, f.cfgError, "请输入有效的 http:// 或 https:// Portal 地址")
-	missing := cfgErrMatches(w, f.cfgError, "请填写 Portal 地址和 MAC 地址")
 	macBad := cfgErrMatches(w, f.cfgError, "请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
-	urlInvalid := func() bool { return urlBad() || missing() && strings.TrimSpace(f.url.Get()) == "" }
-	macInvalid := func() bool { return macBad() || missing() && normalizeStalkerMAC(strings.TrimSpace(f.mac.Get())) == "" }
-	onSub := func() {
-		if !f.cfgBusy.Get() {
-			a.submitStalkerConfig()
-		}
-	}
-	a.renderConfigFormShellWithAlert(w, f, "add-sp-scroll", inWindow, a.cfgBannerExcluding(w, f, urlBad, macBad), func() {
-		configFormColumns(func() {
-			ui.Field(langNow("Portal 地址 *"), func() {
-				lobeInput(f.url, staticStr("http://portal.example.com/c/"), f.cfgBusy.Get, urlInvalid).
-					OnChange(func() { a.addSetString(f, f.url, &a.formURL) }).OnSubmit(onSub)
-			}).Invalid(urlInvalid).Error(errTextWhen(f.cfgError, urlBad))
+	a.renderAddPortalForm(w, f, inWindow, addPortalFormSpec{
+		keyPrefix: "add-sp", scrollKey: "add-sp-scroll", urlLabelKey: "Portal 地址 *",
+		urlPlaceholder: staticStr("http://portal.example.com/c/"), urlErrKey: "请输入有效的 http:// 或 https:// Portal 地址",
+		missingErrKey: "请填写 Portal 地址和 MAC 地址", busyKey: "正在握手...",
+		switchNoteKey: "Stalker Portal 协议限制：默认关闭实时预览图。",
+		onSubmit:      a.submitStalkerConfig, extraExcluded: []func() bool{macBad},
+		renderCredentials: func(onSub func(), missing func() bool) {
+			macInvalid := func() bool { return macBad() || missing() && normalizeStalkerMAC(strings.TrimSpace(f.mac.Get())) == "" }
 			ui.Field(langNow("MAC 地址 *"), func() {
 				lobeInput(f.mac, staticStr("00:1A:79:XX:XX:XX"), f.cfgBusy.Get, macInvalid).
 					OnChange(func() { a.addSetString(f, f.mac, &a.formMAC) }).OnSubmit(onSub)
 			}).Invalid(macInvalid).Error(errTextWhen(f.cfgError, macBad))
-			ui.Field(langNow("配置名称"), func() {
-				lobeInput(f.title, tr("可选"), f.cfgBusy.Get, staticBool(false)).
-					OnChange(func() { a.addSetString(f, f.title, &a.formTitle) })
-			})
-		}, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				a.renderConfigDisplaySwitches(w, f, "add-sp", true, false, false, f.cfgBusy.Get)
-				ui.Text(tr("Stalker Portal 协议限制：默认关闭实时预览图。")).Style(s.FontSize(11.5), a9DescriptionTextStyle(), s.Padding(0, 4))
-			})
-		})
-		a.renderConfigAdvancedSection(w, f, "add-sp", f.advancedOpen, true, true, f.cfgBusy.Get, false)
-	}, func() {
-		a.renderAddConfigPrimaryFooter(w, f, "正在握手...", "保存", a.submitStalkerConfig)
+		},
 	})
 }
 
@@ -4436,9 +4387,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 				return
 			}
 			if err != nil {
-				a.addModalBusy = false
-				finishSubmit()
-				a.formError = refreshFailurePrefix + scrubModalErrorCredentials(err.Error())
+				a.failAddConfigSubmit(submitSeq, refreshFailurePrefix+scrubModalErrorCredentials(err.Error()))
 				return
 			}
 			a.commitAddModalPreparedConfig(epoch, myGen, submitSeq, prepared, nil, true, "", func(saved *model.Config) string {
@@ -4448,38 +4397,43 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 	}()
 }
 
-func (a *app) submitXtreamConfig() {
-	defer a.publishUI(changeModal | changeCatalog | changeNotices)
-	if a.addConfigSubmitBlocked() || !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
-		return
-	}
+func (a *app) submitAddPortalConfig(kind, rawURL, urlErrKey, dupUser, dupMAC, fpSuffix, defaultTitle, failPrefixKey, okFmtKey string, buildCfg func(title string) *model.Config) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	serverURL, user, pass := strings.TrimSpace(a.formURL), strings.TrimSpace(a.formUsername), strings.TrimSpace(a.formPassword)
-	if serverURL == "" || user == "" || pass == "" {
-		a.formError = tr("请完整填写服务地址、用户名和密码")
+	if !m3u.IsValidHTTPURL(rawURL) {
+		a.formError = tr(urlErrKey)
 		return
 	}
-	if !m3u.IsValidHTTPURL(serverURL) {
-		a.formError = tr("请输入有效的 http:// 或 https:// 服务地址")
-		return
-	}
-	urlKey := configRemoteURLKey(serverURL)
-	fingerprint := urlKey + "\x00" + strings.ToLower(user)
-	if !a.consumeDuplicateConfigApproval("xtream", fingerprint) {
-		if dup := a.findDuplicateConfig("xtream", urlKey, user, ""); dup != nil {
-			a.promptDuplicateConfig("xtream", fingerprint, dup.DisplayTitle())
+	urlKey := configRemoteURLKey(rawURL)
+	fingerprint := urlKey + "\x00" + fpSuffix
+	if !a.consumeDuplicateConfigApproval(kind, fingerprint) {
+		if dup := a.findDuplicateConfig(kind, urlKey, dupUser, dupMAC); dup != nil {
+			a.promptDuplicateConfig(kind, fingerprint, dup.DisplayTitle())
 			return
 		}
 	}
 	title := strings.TrimSpace(a.formTitle)
 	if title == "" {
-		title = "Xtream - " + user
+		title = defaultTitle
 	}
-	a.submitRefreshedAddConfig(&model.Config{
-		Title: title, Type: model.ConfigTypeXtream, RemoteURL: serverURL, Username: user, Password: pass,
-	}, tr("Xtream 导入失败："), func(saved *model.Config) string {
-		return fmt.Sprintf(tr("已导入 Xtream「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount)
+	a.submitRefreshedAddConfig(buildCfg(title), tr(failPrefixKey), func(saved *model.Config) string {
+		return fmt.Sprintf(tr(okFmtKey), saved.DisplayTitle(), saved.ChannelCount)
 	})
+}
+
+func (a *app) submitXtreamConfig() {
+	defer a.publishUI(changeModal | changeCatalog | changeNotices)
+	if a.addConfigSubmitBlocked() || !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
+		return
+	}
+	serverURL, user, pass := strings.TrimSpace(a.formURL), strings.TrimSpace(a.formUsername), strings.TrimSpace(a.formPassword)
+	if serverURL == "" || user == "" || pass == "" {
+		a.formError = i18n.T(a.settings.language, "请完整填写服务地址、用户名和密码")
+		return
+	}
+	a.submitAddPortalConfig("xtream", serverURL, "请输入有效的 http:// 或 https:// 服务地址", user, "", strings.ToLower(user),
+		"Xtream - "+user, "Xtream 导入失败：", "已导入 Xtream「%s」（%d 个频道）", func(title string) *model.Config {
+			return &model.Config{Title: title, Type: model.ConfigTypeXtream, RemoteURL: serverURL, Username: user, Password: pass}
+		})
 }
 
 func (a *app) submitStalkerConfig() {
@@ -4487,38 +4441,24 @@ func (a *app) submitStalkerConfig() {
 	if a.addConfigSubmitBlocked() || !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	portalURL, mac := strings.TrimSpace(a.formURL), strings.TrimSpace(a.formMAC)
 	if portalURL == "" || mac == "" {
-		a.formError = tr("请填写 Portal 地址和 MAC 地址")
+		a.formError = i18n.T(a.settings.language, "请填写 Portal 地址和 MAC 地址")
 		return
 	}
 	if !m3u.IsValidHTTPURL(portalURL) {
-		a.formError = tr("请输入有效的 http:// 或 https:// Portal 地址")
+		a.formError = i18n.T(a.settings.language, "请输入有效的 http:// 或 https:// Portal 地址")
 		return
 	}
 	mac = normalizeStalkerMAC(mac)
 	if mac == "" {
-		a.formError = tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
+		a.formError = i18n.T(a.settings.language, "请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
 		return
 	}
-	urlKey := configRemoteURLKey(portalURL)
-	fingerprint := urlKey + "\x00" + mac
-	if !a.consumeDuplicateConfigApproval("stalker", fingerprint) {
-		if dup := a.findDuplicateConfig("stalker", urlKey, "", mac); dup != nil {
-			a.promptDuplicateConfig("stalker", fingerprint, dup.DisplayTitle())
-			return
-		}
-	}
-	title := strings.TrimSpace(a.formTitle)
-	if title == "" {
-		title = "Stalker"
-	}
-	a.submitRefreshedAddConfig(&model.Config{
-		Title: title, Type: model.ConfigTypeStalker, RemoteURL: portalURL, Password: mac, NoPreview: true,
-	}, tr("Stalker 导入失败："), func(saved *model.Config) string {
-		return fmt.Sprintf(tr("已导入 Stalker「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount)
-	})
+	a.submitAddPortalConfig("stalker", portalURL, "请输入有效的 http:// 或 https:// Portal 地址", "", mac, mac,
+		"Stalker", "Stalker 导入失败：", "已导入 Stalker「%s」（%d 个频道）", func(title string) *model.Config {
+			return &model.Config{Title: title, Type: model.ConfigTypeStalker, RemoteURL: portalURL, Password: mac, NoPreview: true}
+		})
 }
 
 // editConfigTypeKey keys the Edit Config form's type-dependent subtrees: the
@@ -4673,15 +4613,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	meta := *cur
 	meta.MetaData = maps.Clone(cur.MetaData)
 	meta.Title, meta.EPGURL = title, epgURL
-	if a.editCfgProxyID == proxyChoiceDirect {
-		meta.ProxyID = ""
-		meta.SetDirectProxy(true)
-	} else {
-		// The bound named proxy may have been deleted in Settings while this edit form
-		// stayed open: never resurrect a dangling ProxyID, fall back to the global proxy.
-		meta.ProxyID = a.resolveNamedProxyChoice(a.editCfgProxyID)
-		meta.SetDirectProxy(false)
-	}
+	a.applyProxyChoiceToConfig(&meta, a.editCfgProxyID)
 	meta.RefreshInterval = int(a.editCfgRefreshMins)
 	if meta.RefreshInterval <= 0 {
 		meta.RefreshInterval = model.DefaultRefreshIntervalMinutes
@@ -4690,12 +4622,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker, model.ConfigTypeMerge:
 		meta.AutoRefresh = a.editCfgAutoRefresh
 	}
-	meta.NoPreview = a.editCfgNoPreview || meta.Type == model.ConfigTypeStalker
-	meta.AutoRefreshPreview = !meta.NoPreview && a.editCfgAutoRefreshPreview
-	meta.HideDelay = a.editCfgHideDelay
-	meta.SetHideBuiltinLogo(a.editCfgHideBuiltinLogo)
-	meta.SetHideGroup(a.editCfgHideGroup)
-	meta.SetFetchWithHeaders(a.editCfgFetchWithHeaders)
+	a.applyConfigDisplayOptions(&meta, a.editCfgNoPreview, a.editCfgAutoRefreshPreview, a.editCfgHideDelay, a.editCfgHideBuiltinLogo, a.editCfgHideGroup, a.editCfgFetchWithHeaders)
 	if !validCustomHeaderLines(a.editCfgHeaders, true) {
 		a.editCfgError = tr("自定义请求头 (每行 Key: Value)")
 		a.editCfgAdvancedOpen = true
@@ -4980,45 +4907,15 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			}
 			formCurrent := a.editCfgModalOpen && a.editCfgID == id && a.addModalGen == formGen
 			if err != nil {
-				if formCurrent {
-					if errors.Is(err, store.ErrConfigConflict) {
-						a.reloadAfterEditConfigConflict()
-					} else {
-						a.editCfgError = tr("保存失败：") + err.Error()
-					}
-				}
+				a.handleEditedConfigAsyncErr(lang, formCurrent, err)
 				return
 			}
 			for _, member := range members {
 				if current := a.findConfigByID(member.ID); current != nil && current.Rev < member.Rev {
-					member.Selected, member.Seq = current.Selected, current.Seq
-					*current = *member
-					a.markConfigChannelsLoaded(current.ID)
-					a.bumpConfigRev(current.ID)
+					a.adoptLoadedConfig(current, member)
 				}
 			}
-			current := a.findConfigByID(id)
-			if current == nil {
-				return
-			}
-			if current.Rev <= rebuilt.Rev {
-				prevEPGState := captureEPGSourceState(current)
-				rebuilt.Selected, rebuilt.Seq = current.Selected, current.Seq
-				*current = *rebuilt
-				a.markConfigChannelsLoaded(current.ID)
-				a.bumpConfigRev(current.ID)
-				a.reloadEditedConfigEPG(current, prevEPGState)
-			}
-			if formCurrent {
-				a.closeEditConfigModal()
-			}
-			a.updateAutoRefreshAvailability()
-			prefix := tr("已更新聚合配置「")
-			a.setNotice(prefix+current.DisplayTitle()+playerClosingQuote(prefix), false)
-
-			if formCurrent && andRefresh {
-				a.refreshConfigInScopeAsync(current, configLoadForTarget)
-			}
+			a.finishEditedConfigAsync(lang, id, rebuilt, true, formCurrent, andRefresh, "已更新聚合配置「")
 		})
 	}
 	if a.hasDispatcher() {
@@ -5172,6 +5069,44 @@ func (a *app) saveEditedStalkerConnection(cur, meta *model.Config) error {
 	return nil
 }
 
+func (a *app) handleEditedConfigAsyncErr(lang string, formCurrent bool, err error) {
+	if !formCurrent {
+		return
+	}
+	if errors.Is(err, store.ErrConfigConflict) {
+		a.reloadAfterEditConfigConflict()
+		return
+	}
+	a.editCfgError = i18n.T(lang, "保存失败：") + err.Error()
+}
+
+func (a *app) finishEditedConfigAsync(lang, id string, written *model.Config, allowEqualRev, formCurrent, andRefresh bool, noticePrefixKey string) {
+	live := a.findConfigByID(id)
+	if live == nil {
+		return
+	}
+	if written == nil {
+		if formCurrent {
+			a.reloadAfterEditConfigConflict()
+		}
+		return
+	}
+	if live.Rev < written.Rev || (allowEqualRev && live.Rev == written.Rev) {
+		prevEPGState := captureEPGSourceState(live)
+		a.adoptLoadedConfig(live, written)
+		a.reloadEditedConfigEPG(live, prevEPGState)
+	}
+	if formCurrent {
+		a.closeEditConfigModal()
+	}
+	a.updateAutoRefreshAvailability()
+	prefix := i18n.T(lang, noticePrefixKey)
+	a.setNotice(prefix+live.DisplayTitle()+playerClosingQuote(prefix), false)
+	if formCurrent && andRefresh && isConfigRefreshable(live) {
+		a.refreshConfigInScopeAsync(live, configLoadForTarget)
+	}
+}
+
 func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefresh bool) {
 	id, formGen := cur.ID, a.addModalGen
 	origin, hasOrigin := a.editConfigOrigin()
@@ -5184,65 +5119,20 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			return err
 		},
 		func(lang string, formCurrent bool, err error) {
-			tr := func(key string) string { return i18n.T(lang, key) }
 			if err != nil {
-				if !formCurrent {
-					return
-				}
-				if errors.Is(err, store.ErrConfigConflict) {
-					a.reloadAfterEditConfigConflict()
-					return
-				}
-				a.editCfgError = tr("保存失败：") + err.Error()
+				a.handleEditedConfigAsyncErr(lang, formCurrent, err)
 				return
 			}
-			live := a.findConfigByID(id)
-			if live == nil {
-				return
-			}
-			if written == nil {
-				if formCurrent {
-					a.reloadAfterEditConfigConflict()
-				}
-				return
-			}
-			if live.Rev < written.Rev {
-				prevEPGState := captureEPGSourceState(live)
-				written.Selected, written.Seq = live.Selected, live.Seq
-				*live = *written
-				a.markConfigChannelsLoaded(id)
-				a.bumpConfigRev(id)
-				a.reloadEditedConfigEPG(live, prevEPGState)
-			}
-			if formCurrent {
-				a.closeEditConfigModal()
-			}
-			a.updateAutoRefreshAvailability()
-			prefix := tr("已更新配置「")
-			a.setNotice(prefix+live.DisplayTitle()+playerClosingQuote(prefix), false)
-			if formCurrent && andRefresh && isConfigRefreshable(live) {
-				a.refreshConfigInScopeAsync(live, configLoadForTarget)
-			}
+			a.finishEditedConfigAsync(lang, id, written, false, formCurrent, andRefresh, "已更新配置「")
 		})
 }
 
 func applyConfigMetadata(dst, src *model.Config, newRev int64) {
-	dst.Title = src.Title
-	dst.EPGURL = src.EPGURL
-	dst.RefreshInterval = src.RefreshInterval
-	dst.AutoRefresh = src.AutoRefresh
-	dst.AutoRefreshPreview = src.AutoRefreshPreview
-	dst.NoPreview = src.NoPreview
-	dst.HideDelay = src.HideDelay
-	dst.RemoteURL = src.RemoteURL
-	dst.Headers = src.Headers
-	dst.MetaData = src.MetaData
-	dst.Username = src.Username
-	dst.Password = src.Password
-	dst.ProxyID = src.ProxyID
-	dst.MergeSourceIDs = slices.Clone(src.MergeSourceIDs)
-	dst.UpdatedAt = src.UpdatedAt
-	dst.Rev = newRev
+	dst.Title, dst.EPGURL, dst.RemoteURL = src.Title, src.EPGURL, src.RemoteURL
+	dst.Username, dst.Password, dst.ProxyID = src.Username, src.Password, src.ProxyID
+	dst.RefreshInterval, dst.AutoRefresh, dst.AutoRefreshPreview = src.RefreshInterval, src.AutoRefresh, src.AutoRefreshPreview
+	dst.NoPreview, dst.HideDelay, dst.Headers, dst.MetaData = src.NoPreview, src.HideDelay, src.Headers, src.MetaData
+	dst.MergeSourceIDs, dst.UpdatedAt, dst.Rev = slices.Clone(src.MergeSourceIDs), src.UpdatedAt, newRev
 }
 
 func catchupModeSelectOptions(language, current string) []field.SelectOption {
@@ -5283,27 +5173,20 @@ func (a *app) renderChannelSharedExtraFields(
 	w *windowSignals, f *modalFormSignals, langNow func(string) string, tr func(string) func() string,
 	submit func(), editMode bool, tvgShiftBad func() bool, logoRev *uint64, renderLogoImport func(),
 ) {
-	optPh := tr("可选")
-	tvgPh := optPh
-	logoPh := tr("https://...（可选）")
-	proxyPh := tr("host:port（可选）")
+	optPh, tvgPh, logoPh, proxyPh := tr("可选"), tr("可选"), tr("https://...（可选）"), tr("host:port（可选）")
 	catchupSrcLabel := langNow("回看地址模板 (catchup-source)")
-	busy := func() bool { return f.chBusy.Get() }
 	if editMode {
-		tvgPh = staticStr("")
-		logoPh = staticStr("")
-		proxyPh = optPh
-		catchupSrcLabel = langNow("回看模板 (catchup-source)")
+		tvgPh, logoPh, proxyPh, catchupSrcLabel = staticStr(""), staticStr(""), optPh, langNow("回看模板 (catchup-source)")
 	}
-	configFormFieldRow(w, func() {
-		ui.Field("EPG ID (tvg-id)", func() {
-			a.channelFormInput(f, f.chTvgID, &a.chFormTvgID, &a.editChTvgID, tvgPh, staticBool(false), submit)
-		})
-	}, func() {
-		ui.Field(langNow("EPG 名称 (tvg-name)"), func() {
-			a.channelFormInput(f, f.chTvgName, &a.chFormTvgName, &a.editChTvgName, tvgPh, staticBool(false), submit)
-		})
-	})
+	fld := func(label string, sig *ui.Signal[string], add, edit *string, ph func() string) func() {
+		return func() {
+			ui.Field(label, func() { a.channelFormInput(f, sig, add, edit, ph, staticBool(false), submit) })
+		}
+	}
+	configFormFieldRow(w,
+		fld("EPG ID (tvg-id)", f.chTvgID, &a.chFormTvgID, &a.editChTvgID, tvgPh),
+		fld(langNow("EPG 名称 (tvg-name)"), f.chTvgName, &a.chFormTvgName, &a.editChTvgName, tvgPh),
+	)
 	if editMode && tvgShiftBad != nil {
 		ui.Field(langNow("EPG 时区偏移 (tvg-shift)"), func() {
 			a.channelFormInput(f, f.chTvgShift, nil, &a.editChTvgShift,
@@ -5318,39 +5201,25 @@ func (a *app) renderChannelSharedExtraFields(
 			renderLogoImport()
 		})
 	})
-	configFormFieldRow(w, func() {
-		ui.Field("User-Agent", func() {
-			a.channelFormInput(f, f.chUA, &a.chFormUA, &a.editChUA, optPh, staticBool(false), submit)
-		})
-	}, func() {
-		ui.Field("Referer", func() {
-			a.channelFormInput(f, f.chReferer, &a.chFormReferer, &a.editChReferer, optPh, staticBool(false), submit)
-		})
-	})
+	configFormFieldRow(w,
+		fld("User-Agent", f.chUA, &a.chFormUA, &a.editChUA, optPh),
+		fld("Referer", f.chReferer, &a.chFormReferer, &a.editChReferer, optPh),
+	)
 	ui.Field(langNow("自定义请求头 (每行 Key: Value)"), func() {
-		lobeTextArea(f.chHeaders, tr("每行一条 Key: Value"), 2, 4, busy, staticBool(false)).
+		lobeTextArea(f.chHeaders, tr("每行一条 Key: Value"), 2, 4, f.chBusy.Get, staticBool(false)).
 			OnChange(func() { a.chSetString(f, f.chHeaders, &a.chFormHeaders, &a.editChHeaders) })
 	})
 	configFormFieldRow(w, func() {
 		ui.Field(langNow("回看模式 (catchup)"), func() {
 			lobeSelectOptions(f.chCatchup, func() []field.SelectOption {
 				return catchupModeSelectOptions(string(w.appearance.resolvedLang.Peek()), f.chCatchup.Peek())
-			}, 0, busy, func(string) { a.chSetString(f, f.chCatchup, &a.chFormCatchup, &a.editChCatchup) })
+			}, 0, f.chBusy.Get, func(string) { a.chSetString(f, f.chCatchup, &a.chFormCatchup, &a.editChCatchup) })
 		})
-	}, func() {
-		ui.Field(catchupSrcLabel, func() {
-			a.channelFormInput(f, f.chCatchupSource, &a.chFormCatchupSource, &a.editChCatchupSource, optPh, staticBool(false), submit)
-		})
-	})
-	configFormFieldRow(w, func() {
-		ui.Field(langNow("HTTP 代理"), func() {
-			a.channelFormInput(f, f.chHTTPProxy, &a.chFormHTTPProxy, &a.editChHTTPProxy, proxyPh, staticBool(false), submit)
-		})
-	}, func() {
-		ui.Field(langNow("SOCKS5 代理"), func() {
-			a.channelFormInput(f, f.chSOCKS5Proxy, &a.chFormSOCKS5Proxy, &a.editChSOCKS5Proxy, proxyPh, staticBool(false), submit)
-		})
-	})
+	}, fld(catchupSrcLabel, f.chCatchupSource, &a.chFormCatchupSource, &a.editChCatchupSource, optPh))
+	configFormFieldRow(w,
+		fld(langNow("HTTP 代理"), f.chHTTPProxy, &a.chFormHTTPProxy, &a.editChHTTPProxy, proxyPh),
+		fld(langNow("SOCKS5 代理"), f.chSOCKS5Proxy, &a.chFormSOCKS5Proxy, &a.editChSOCKS5Proxy, proxyPh),
+	)
 }
 
 // channelFormInput binds one shared channel-form text field to the add or edit draft.
@@ -5649,21 +5518,19 @@ func (a *app) submitSingleChannel() {
 		model.KeyURL: rawURL, model.KeyName: strings.TrimSpace(a.chFormName), model.KeyGroupTitle: group,
 		model.KeyTvgID: strings.TrimSpace(a.chFormTvgID), model.KeyTvgName: strings.TrimSpace(a.chFormTvgName), model.KeyTvgLogo: strings.TrimSpace(a.chFormLogo),
 	}
-	setOpt := func(k, v string) {
-		if v = strings.TrimSpace(v); v != "" {
-			ch[k] = v
+	for _, kv := range [][2]string{
+		{model.KeyHTTPUserAgent, a.chFormUA}, {model.KeyHTTPReferrer, a.chFormReferer},
+		{model.KeyHTTPHeader, a.chFormHeaders}, {model.KeyCatchup, a.chFormCatchup},
+		{model.KeyCatchupSource, a.chFormCatchupSource}, {model.KeyHTTPProxy, a.chFormHTTPProxy},
+		{model.KeySOCKS5Proxy, a.chFormSOCKS5Proxy},
+	} {
+		if v := strings.TrimSpace(kv[1]); v != "" {
+			ch[kv[0]] = v
 		}
 	}
-	setOpt(model.KeyHTTPUserAgent, a.chFormUA)
-	setOpt(model.KeyHTTPReferrer, a.chFormReferer)
-	setOpt(model.KeyHTTPHeader, a.chFormHeaders)
-	setOpt(model.KeyCatchup, a.chFormCatchup)
-	setOpt(model.KeyCatchupSource, a.chFormCatchupSource)
 	if ch[model.KeyCatchupSource] != "" && ch[model.KeyCatchup] == "" {
 		ch[model.KeyCatchup] = "default"
 	}
-	setOpt(model.KeyHTTPProxy, a.chFormHTTPProxy)
-	setOpt(model.KeySOCKS5Proxy, a.chFormSOCKS5Proxy)
 	a.submitConstructedChannel(cur, ch)
 }
 
@@ -5792,17 +5659,13 @@ func (a *app) commitAddedChannelToConfig(cur *model.Config, ch model.Channel) bo
 	}
 	next, observed, err := runAddChannelCAS(a.store, cur, w)
 	if observed != nil {
-		*cur = *observed
-		a.markConfigChannelsLoaded(cur.ID)
-		a.bumpConfigRev(cur.ID)
+		a.adoptLoadedConfig(cur, observed)
 	}
 	if err != nil {
 		a.channelFormError = err.Error()
 		return false
 	}
-	*cur = *next
-	a.markConfigChannelsLoaded(cur.ID)
-	a.bumpConfigRev(cur.ID)
+	a.adoptLoadedConfig(cur, next)
 	prefix := i18n.T(a.settings.language, "已添加频道「")
 	a.setNotice(prefix+ch.Name()+playerClosingQuote(prefix), false)
 	return true
@@ -5847,10 +5710,7 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 			target := a.findConfigByID(w.cfgID)
 			if err != nil {
 				if observed != nil && target != nil && observed.Rev > target.Rev {
-					observed.Selected, observed.Seq = target.Selected, target.Seq
-					*target = *observed
-					a.markConfigChannelsLoaded(w.cfgID)
-					a.bumpConfigRev(w.cfgID)
+					a.adoptLoadedConfig(target, observed)
 				}
 				if formCurrent {
 					a.channelFormError = err.Error()
@@ -5858,10 +5718,7 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 				return
 			}
 			if target != nil && next != nil && next.Rev >= target.Rev {
-				next.Selected, next.Seq = target.Selected, target.Seq
-				*target = *next
-				a.markConfigChannelsLoaded(w.cfgID)
-				a.bumpConfigRev(w.cfgID)
+				a.adoptLoadedConfig(target, next)
 			}
 			if formCurrent {
 				if onAdded != nil {
@@ -5896,19 +5753,14 @@ func isHLSSingleStreamSnippet(raw string) bool {
 
 func (a *app) submitBatchChannelsAsync() {
 	defer a.publishUI(changeModal | changeCatalog | changeNotices)
-	if a.channelModalBusy || a.addChannelModalWriteInFlight() {
+	if a.channelModalBusy {
+		return
+	}
+	cur, ok := a.writableChannelModalConfig()
+	if !ok {
 		return
 	}
 	tr := i18n.Translator(a.settings.language)
-	cur := a.findConfigByID(a.channelModalCfgID)
-	if cur == nil {
-		a.channelFormError = tr("目标配置不存在")
-		return
-	}
-	if !isConfigWritable(cur) {
-		a.channelFormError = tr("仅本地配置和空白配置支持手动添加频道")
-		return
-	}
 	snippet := a.chFormBatchText
 	if strings.TrimSpace(snippet) == "" {
 		a.channelFormError = tr("请先粘贴 M3U 或 TXT 频道内容")
@@ -6000,12 +5852,7 @@ func (a *app) submitBatchChannelsAsync() {
 			return nil
 		}
 		prepErr := prepare()
-		publish := func(live *model.Config) {
-			base.Selected, base.Seq = live.Selected, live.Seq
-			*live = *base
-			a.markConfigChannelsLoaded(cfgID)
-			a.bumpConfigRev(cfgID)
-		}
+		publish := func(live *model.Config) { a.adoptLoadedConfig(live, base) }
 		succeed := func() {
 			a.endModalWrite(modalWriteAddChannel, myGen)
 			if formCurrent() {
@@ -6498,42 +6345,42 @@ func scrubModalErrorCredentials(s string) string {
 }
 
 func (a *app) applyEditedChannelExtras(ch model.Channel) {
-	setOrDel := func(k, v string) {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			delete(ch, k)
-		} else {
-			ch[k] = v
+	apply := func(pairs [][2]string) {
+		for _, kv := range pairs {
+			if v := strings.TrimSpace(kv[1]); v == "" {
+				delete(ch, kv[0])
+			} else {
+				ch[kv[0]] = v
+			}
 		}
 	}
-	setOrDel(model.KeyTvgID, a.editChTvgID)
-	setOrDel(model.KeyTvgName, a.editChTvgName)
-	setOrDel(model.KeyTvgShift, a.editChTvgShift)
-	setOrDel(model.KeyTvgLogo, a.editChLogo)
-	setOrDel(model.KeyHTTPUserAgent, a.editChUA)
-	setOrDel(model.KeyHTTPReferrer, a.editChReferer)
-	setOrDel(model.KeyHTTPHeader, a.editChHeaders)
-	setOrDel(model.KeyCatchup, a.editChCatchup)
-	setOrDel(model.KeyCatchupSource, a.editChCatchupSource)
+	apply([][2]string{
+		{model.KeyTvgID, a.editChTvgID}, {model.KeyTvgName, a.editChTvgName},
+		{model.KeyTvgShift, a.editChTvgShift}, {model.KeyTvgLogo, a.editChLogo},
+		{model.KeyHTTPUserAgent, a.editChUA}, {model.KeyHTTPReferrer, a.editChReferer},
+		{model.KeyHTTPHeader, a.editChHeaders}, {model.KeyCatchup, a.editChCatchup},
+		{model.KeyCatchupSource, a.editChCatchupSource}, {model.KeyHTTPProxy, a.editChHTTPProxy},
+		{model.KeySOCKS5Proxy, a.editChSOCKS5Proxy},
+	})
 	if ch[model.KeyCatchupSource] != "" && strings.TrimSpace(ch[model.KeyCatchup]) == "" {
 		ch[model.KeyCatchup] = "default"
 	}
-	setOrDel(model.KeyHTTPProxy, a.editChHTTPProxy)
-	setOrDel(model.KeySOCKS5Proxy, a.editChSOCKS5Proxy)
 	if a.editChIsFusion {
 		ch[model.KeyIsFusion] = "1"
-		setOrDel(model.KeyFusionVideo, a.editChFusionVideo)
-		setOrDel(model.KeyFusionAudio, a.editChFusionAudio)
-		setOrDel(model.KeyVideoDelay, a.editChVideoDelay)
-		setOrDel(model.KeyAudioDelay, a.editChAudioDelay)
+		apply([][2]string{
+			{model.KeyFusionVideo, a.editChFusionVideo}, {model.KeyFusionAudio, a.editChFusionAudio},
+			{model.KeyVideoDelay, a.editChVideoDelay}, {model.KeyAudioDelay, a.editChAudioDelay},
+		})
 	} else {
 		// Submitting with fusion off must not leave the row's fusion-only fields behind:
 		// a previously enabled channel would otherwise keep a stale paired stream.
-		delete(ch, model.KeyIsFusion)
-		delete(ch, model.KeyFusionVideo)
-		delete(ch, model.KeyFusionAudio)
-		delete(ch, model.KeyVideoDelay)
-		delete(ch, model.KeyAudioDelay)
+		clearChannelFusionFields(ch)
+	}
+}
+
+func clearChannelFusionFields(ch model.Channel) {
+	for _, k := range []string{model.KeyIsFusion, model.KeyFusionVideo, model.KeyFusionAudio, model.KeyVideoDelay, model.KeyAudioDelay} {
+		delete(ch, k)
 	}
 }
 
@@ -6930,65 +6777,30 @@ func (a *app) saveEditedChannel() {
 		}
 	}
 
+	if a.configRevs[cur.ID] != a.editChConfigRev && a.store != nil {
+		if fresh, err := a.store.GetConfig(cur.ID); err == nil {
+			fresh.NormalizeDefaults()
+			fresh.Selected = cur.Selected
+			*cur = *fresh
+			a.bumpConfigRev(cur.ID)
+		}
+	}
 	w := a.captureChannelEditSnapshot(cur)
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt == 0 && a.configRevs[cur.ID] != a.editChConfigRev && a.store != nil {
-			if fresh, err := a.store.GetConfig(cur.ID); err == nil {
-				fresh.NormalizeDefaults()
-				fresh.Selected = cur.Selected
-				*cur = *fresh
-				a.bumpConfigRev(cur.ID)
-			}
-		}
-		cp, idx, ch, mergeErr := applyChannelEditToClone(cur, w, form, a.stalkerFallbackPortalForChannel)
-		if mergeErr != nil {
-			a.editChError = mergeErr.Error()
-			return
-		}
-		if a.store == nil {
-			previous := cur.Channels[idx]
-			cp.Selected = cur.Selected
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.applyRenamedChannelSideEffects(cur.ID, previous, ch, false)
-			a.editChModalOpen = false
-			prefix := w.msgs.updatedPrefix
-			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
-			return
-		}
-		prep, prepErr := store.PrepareConfigSaveNormalized(cp)
-		if prepErr != nil {
-			a.editChError = w.msgs.saveFailed + prepErr.Error()
-			return
-		}
-		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
-		if err == nil {
-			previous := cur.Channels[idx]
-			cp.Selected = cur.Selected
-			cp.Rev = newRev
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.applyRenamedChannelSideEffects(cur.ID, previous, ch, true)
-			a.editChModalOpen = false
-			prefix := w.msgs.updatedPrefix
-			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
-			return
-		}
-		if !errors.Is(err, store.ErrConfigConflict) {
-			a.editChError = w.msgs.saveFailed + err.Error()
-			return
-		}
-		fresh, getErr := a.store.GetConfig(cur.ID)
-		if getErr != nil {
-			a.editChError = w.msgs.targetMissing
-			return
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = cur.Selected
-		*cur = *fresh
+	next, observed, prevCh, nextCh, err := runChannelEditCAS(a.store, cur, w, form, a.stalkerFallbackPortalForChannel, false)
+	if observed != nil && err != nil {
+		*cur = *observed
 		a.bumpConfigRev(cur.ID)
 	}
-	a.editChError = w.msgs.busyRetry
+	if err != nil {
+		a.editChError = err.Error()
+		return
+	}
+	*cur = *next
+	a.bumpConfigRev(cur.ID)
+	a.applyRenamedChannelSideEffects(cur.ID, prevCh, nextCh, a.store != nil)
+	a.editChModalOpen = false
+	prefix := w.msgs.updatedPrefix
+	a.setNotice(prefix+name+playerClosingQuote(prefix), false)
 }
 
 type channelEditForm struct {
@@ -7011,6 +6823,46 @@ type channelEditMessages struct {
 	readFailed, targetMissing, channelGone, changedDuring, remoteLocal, saveFailed, busyRetry, updatedPrefix string
 }
 
+func runChannelEditCAS(
+	st *store.Store, cur *model.Config, w channelEditSnapshot, form channelEditForm,
+	fallbackPortal func(model.Channel) string, preserveCalibration bool,
+) (next, observed *model.Config, prevCh, nextCh model.Channel, err error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		cp, idx, ch, mergeErr := applyChannelEditToClone(cur, w, form, fallbackPortal)
+		if mergeErr != nil {
+			return nil, observed, nil, nil, mergeErr
+		}
+		if st == nil {
+			cp.Selected = w.selected
+			return cp, cur, cur.Channels[idx], ch, nil
+		}
+		prep, prepErr := store.PrepareConfigSaveNormalized(cp)
+		if prepErr != nil {
+			return nil, observed, nil, nil, fmt.Errorf("%s%s", w.msgs.saveFailed, prepErr.Error())
+		}
+		newRev, saveErr := st.SavePreparedConfigCAS(prep, cur.Rev)
+		if saveErr == nil {
+			if preserveCalibration {
+				preserveRenamedChannelCalibration(st, cp.ID, cur.Channels[idx], ch)
+			}
+			cp.Selected = w.selected
+			cp.Rev = newRev
+			return cp, cur, cur.Channels[idx], ch, nil
+		}
+		if !errors.Is(saveErr, store.ErrConfigConflict) {
+			return nil, observed, nil, nil, fmt.Errorf("%s%s", w.msgs.saveFailed, saveErr.Error())
+		}
+		fresh, getErr := st.GetConfig(w.cfgID)
+		if getErr != nil {
+			return nil, observed, nil, nil, fmt.Errorf("%s", w.msgs.targetMissing)
+		}
+		fresh.NormalizeDefaults()
+		fresh.Selected = w.selected
+		cur, observed = fresh, fresh
+	}
+	return nil, observed, nil, nil, fmt.Errorf("%s", w.msgs.busyRetry)
+}
+
 func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEditForm) (next *model.Config, observed *model.Config, err error) {
 	cur, err := st.GetConfig(w.cfgID)
 	if err != nil {
@@ -7021,34 +6873,8 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 	}
 	cur.NormalizeDefaults()
 	cur.Selected = w.selected
-	for attempt := 0; attempt < 4; attempt++ {
-		cp, idx, ch, mergeErr := applyChannelEditToClone(cur, w, form, nil)
-		if mergeErr != nil {
-			return nil, observed, mergeErr
-		}
-		prep, prepErr := store.PrepareConfigSaveNormalized(cp)
-		if prepErr != nil {
-			return nil, observed, fmt.Errorf("%s%s", w.msgs.saveFailed, prepErr.Error())
-		}
-		newRev, saveErr := st.SavePreparedConfigCAS(prep, cur.Rev)
-		if saveErr == nil {
-			preserveRenamedChannelCalibration(st, cp.ID, cur.Channels[idx], ch)
-			cp.Selected = w.selected
-			cp.Rev = newRev
-			return cp, cur, nil
-		}
-		if !errors.Is(saveErr, store.ErrConfigConflict) {
-			return nil, observed, fmt.Errorf("%s%s", w.msgs.saveFailed, saveErr.Error())
-		}
-		fresh, getErr := st.GetConfig(w.cfgID)
-		if getErr != nil {
-			return nil, observed, fmt.Errorf("%s", w.msgs.targetMissing)
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = w.selected
-		cur, observed = fresh, fresh
-	}
-	return nil, observed, fmt.Errorf("%s", w.msgs.busyRetry)
+	next, observed, _, _, err = runChannelEditCAS(st, cur, w, form, nil, true)
+	return next, observed, err
 }
 
 // Keep the provider identity and explicit values together in the channel's
@@ -7354,11 +7180,7 @@ func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channe
 		submittedVideo = edit.url
 	}
 	if !mergedFusion {
-		delete(ch, model.KeyIsFusion)
-		delete(ch, model.KeyFusionVideo)
-		delete(ch, model.KeyFusionAudio)
-		delete(ch, model.KeyVideoDelay)
-		delete(ch, model.KeyAudioDelay)
+		clearChannelFusionFields(ch)
 		if origFusion && !curFusion && edit.submitted {
 			if strings.TrimSpace(submittedVideo) != baseline.effective ||
 				strings.TrimSpace(edit.audio) != strings.TrimSpace(orig[model.KeyFusionAudio]) ||
@@ -7459,10 +7281,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		func(_ string, formCurrent bool, err error) {
 			target := a.findConfigByID(w.cfgID)
 			if observed != nil && target != nil && observed.Rev > target.Rev {
-				observed.Selected, observed.Seq = target.Selected, target.Seq
-				*target = *observed
-				a.markConfigChannelsLoaded(w.cfgID)
-				a.bumpConfigRev(w.cfgID)
+				a.adoptLoadedConfig(target, observed)
 			}
 			if err != nil {
 				if formCurrent {
@@ -7476,10 +7295,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 					a.preserveRenamedChannelASR(w.cfgID, w.origSnap, next.Channels[idx])
 					a.preserveRenamedChannelAudioTrack(w.cfgID, w.origSnap, next.Channels[idx])
 				}
-				next.Selected, next.Seq = target.Selected, target.Seq
-				*target = *next
-				a.markConfigChannelsLoaded(w.cfgID)
-				a.bumpConfigRev(w.cfgID)
+				a.adoptLoadedConfig(target, next)
 				if idx >= 0 {
 					a.applyPlayerChannelEPGEdit(w.cfgID, w.origSnap, next.Channels[idx])
 				}

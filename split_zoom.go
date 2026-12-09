@@ -6,7 +6,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"binggantv/internal/i18n"
 )
@@ -30,6 +29,26 @@ func (a *app) toggleSplitZoom(idx int) {
 	a.enterSplitZoom(s, idx)
 }
 
+func (a *app) finishSplitZoomAudioAndSuspend(s *splitWindowState) {
+	if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
+	a.applySplitAudioFocus()
+	a.resumeSplitSlotsAfterSuspend()
+	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
+}
+
+func (a *app) switchSplitZoomTarget(s *splitWindowState, idx int) {
+	if s.pauseOthersOnZoom {
+		if a.resumeSplitZoomPausedSlot(s, idx) {
+			a.syncDesktopDisplayAwake()
+		}
+		return
+	}
+	a.resumeSplitZoomPausedSlots(s)
+}
+
 // enterSplitZoom fills the surface with one populated tile and gives it the audio focus. When
 // pauseOthersOnZoom is enabled, every other actively playing tile is paused and marked
 // zoomPaused (distinct from powerPaused so system sleep never collides with it).
@@ -48,25 +67,13 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	s.clearConfirmOpen = false
 	s.presetMenuOpen = false
 	if prevZoom >= 0 {
-		if s.pauseOthersOnZoom {
-			if a.resumeSplitZoomPausedSlot(s, idx) {
-				a.syncDesktopDisplayAwake()
-			}
-		} else {
-			a.resumeSplitZoomPausedSlots(s)
-		}
+		a.switchSplitZoomTarget(s, idx)
 	}
 	a.focusSplitSlot(idx)
 	if s.pauseOthersOnZoom {
 		a.pauseSplitBackgroundSlots(s, idx)
 	}
-	if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
-		a.muteMainPlayerForSplit()
-	}
-	a.applySplitAudioFocus()
-	a.resumeSplitSlotsAfterSuspend()
-	a.syncDesktopDisplayAwake()
-	a.publishUI(changeSplitLayout | changeSplitTiles)
+	a.finishSplitZoomAudioAndSuspend(s)
 	return true
 }
 
@@ -250,27 +257,11 @@ func (a *app) mountSplitZoomBar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			s.BorderWidth(1), s.BorderColor(splitGlassBorder),
 		).
 		Children(func() {
-			back := ui.ButtonBase().
-				Style(
-					s.Height(26), s.PaddingX(10), s.Radius(999), s.Gap(5),
-					s.Align(s.Center), s.Cursor(s.CursorPointer),
-					s.Background(splitGlassFill),
-					s.BorderWidth(1), s.BorderColor(splitGlassBorder),
-					s.Hover(s.Background(splitGlassFillHover)),
-					s.Pressed(s.Background(splitGlassFillHover)),
-				).
-				KeepFocus().
-				Label(tr("返回分屏")).
-				Tooltip(backLabel)
-			back.Children(func() {
+			splitGlassPill(26, 10, 5, splitPillFill(splitGlassFill, splitGlassBorder, splitGlassFillHover), tr("返回分屏"), backLabel, func() {
 				ui.Icon(lobeDirectionalIcon(lucide.ArrowLeft(), lucide.ArrowRight())).
 					Style(s.FontSize(13), s.NoShrink(true), s.TextColor(splitGlassInk))
-				ui.Text(backLabel).Style(
-					s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
-					s.TextColor(splitGlassInk),
-				)
-			})
-			back.OnClick(func() { a.exitSplitZoom(st) })
+				ui.Text(backLabel).Style(s.FontSize(12), s.FontWeight(500), s.SingleLine(true), s.TextColor(splitGlassInk))
+			}, func() { a.exitSplitZoom(st) })
 
 			ui.Text(func() string {
 				return i18n.Tf(lang(), "画面 %d", w.split.zoomedSlot.Get()+1)
@@ -280,46 +271,20 @@ func (a *app) mountSplitZoomBar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			)
 
 			pauseLabel := tr("暂停后台画面")
-			pauseChip := ui.ButtonBase().
-				Style(
-					s.Height(24), s.PaddingX(9), s.Radius(999), s.Gap(4),
-					s.Align(s.Center), s.Cursor(s.CursorPointer),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						if sw.w.split.pauseOthersOnZoom.Get() {
-							return s.Of(
-								s.Background(splitGlassActiveFill),
-								s.BorderWidth(1), s.BorderColor(splitGlassActiveInk),
-								s.Hover(s.Background(splitGlassFillHover)),
-								s.Pressed(s.Background(splitGlassFillHover)),
-							)
-						}
-						return s.Of(
-							s.Background(splitGlassFill),
-							s.BorderWidth(1), s.BorderColor(splitGlassBorder),
-							s.Hover(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
-							s.Pressed(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
-						)
-					}),
-				).
-				KeepFocus().
-				Label(pauseLabel).
-				Tooltip(pauseLabel)
-			pauseChip.Children(func() {
-				ink := func() s.Color {
-					if sw.w.split.pauseOthersOnZoom.Get() {
-						return splitGlassActiveInk
-					}
-					return splitGlassInk
+			pauseInk := func() s.Color {
+				if sw.w.split.pauseOthersOnZoom.Get() {
+					return splitGlassActiveInk
 				}
-				ui.Icon(lucide.Pause()).Style(
-					s.FontSize(12), s.NoShrink(true),
-					s.Dynamic(func() s.Attr { return s.TextColor(ink()) }),
-				)
-				ui.Text(pauseLabel).Style(
-					s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true),
-					s.Dynamic(func() s.Attr { return s.TextColor(ink()) }),
-				)
-			})
-			pauseChip.OnClick(func() { a.toggleSplitPauseOthersOnZoom(st) })
+				return splitGlassInk
+			}
+			splitGlassPill(24, 9, 4, s.Dynamic(func() s.Attr {
+				if sw.w.split.pauseOthersOnZoom.Get() {
+					return splitPillFill(splitGlassActiveFill, splitGlassActiveInk, splitGlassFillHover)
+				}
+				return splitPillFill(splitGlassFill, splitGlassBorder, splitGlassFillHover)
+			}), pauseLabel, pauseLabel, func() {
+				ui.Icon(lucide.Pause()).Style(s.FontSize(12), s.NoShrink(true), s.Dynamic(func() s.Attr { return s.TextColor(pauseInk()) }))
+				ui.Text(pauseLabel).Style(s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true), s.Dynamic(func() s.Attr { return s.TextColor(pauseInk()) }))
+			}, func() { a.toggleSplitPauseOthersOnZoom(st) })
 		})
 }

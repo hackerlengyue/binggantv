@@ -3,14 +3,37 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
+
+	"binggantv/internal/store/fileops"
 )
 
-func dirIsCaseInsensitive(_ string) bool {
-	return true
+func dirIsCaseInsensitive(dir string) bool {
+	for cur := dir; ; {
+		cs, err := fileops.QueryDirCaseSensitivity(cur)
+		if err == nil {
+			switch cs {
+			case fileops.DirCaseSensitive:
+				return false
+			case fileops.DirCaseInsensitive:
+				return true
+			default:
+				return probeDirCaseInsensitive(cur, true)
+			}
+		}
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return probeDirCaseInsensitive(cur, true)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return probeDirCaseInsensitive(cur, true)
+		}
+		cur = parent
+	}
 }
 
 func dirIsNFDInsensitive(_ string) bool {

@@ -1,7 +1,6 @@
 package source
 
 import (
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,23 +34,7 @@ func MediaSubprocessProxyEnv(env []string, targetURL, proxyURL string, isHTTP, d
 			}
 			noProxy := mediaSystemNoProxy(env)
 			if mediaNeedsDynamicProxy(noProxy, targetURL) {
-				bridge := netx.NewDynamicProxyBridge(systemProxyResolverFromEnv(env))
-				// FFmpeg and FFprobe can mistake an interim response for the final one.
-				bridge.SuppressInterimResponses = true
-				// This bridge listens on loopback for the whole lifetime of a
-				// subprocess, so without credentials every local process could
-				// relay through the user's system proxy with it.
-				bridge.EnableLocalAuth()
-				addr, err := bridge.Start()
-				if err != nil {
-					return nil, noop, fmt.Errorf("start local system proxy bridge: %w", err)
-				}
-				out, _, err := netx.SubprocessProxyEnvWithNoProxy(env, addr, mediaLoopbackBypass)
-				cleanup := func() { _ = bridge.Close() }
-				if err != nil {
-					cleanup()
-				}
-				return out, cleanup, err
+				return netx.StartLocalProxyBridgeEnv(env, systemProxyResolverFromEnv(env), mediaLoopbackBypass, "local system proxy bridge")
 			}
 			proxy, pErr := EffectiveSystemProxyForURLWithError(targetURL)
 			if pErr != nil {

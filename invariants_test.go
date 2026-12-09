@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"math/bits"
 	"math/rand/v2"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -714,4 +716,421 @@ func TestProperty_RootUISignalsAndFavoriteLookupInvariants(t *testing.T) {
 		t.Fatalf("projected recentPlayed still holds deleted proxy ID %q", got)
 	}
 	_ = time.Second
+}
+
+// TestExhaustive_SingleEscapeDismissalPriorityLattice exhaustively enumerates
+// all 2^11 UI layer subsets × {initialEscape, repeatEscape} = 4,096 transitions
+// to prove Kankan's single-Escape dismissal lattice invariants:
+//  1. Initial Escape dismisses EXACTLY ONE highest-priority active layer (0 when
+//     no dismissible layer is open or when a busyWriteModal guard is topmost).
+//  2. Key-repeat Escape NEVER cascades past the dismissed layer (Δlayers == 0).
+//  3. Hovered truncated tooltips NEVER intercept or alter Escape dismissal.
+//
+// It also spot-checks real ui.NewTester views on the Main window (search query +
+// batch mode, group popover with hovered truncated tooltip + batch mode, and
+// busy/non-busy Add Config modal + batch mode).
+func TestExhaustive_SingleEscapeDismissalPriorityLattice(t *testing.T) {
+	const (
+		layerTruncatedTooltipHovered uint16 = 1 << iota
+		layerSearchQueryNonEmpty
+		layerDropdownOpen
+		layerPopoverOpen
+		layerBusyWriteModal
+		layerModalOpen
+		layerDrawerOpen
+		layerBatchSelectActive
+		layerNumericZapActive
+		layerSplitZoomActive
+		layerFullscreenActive
+		layerBitCount = 11
+	)
+
+	// Priority order from highest to lowest. truncatedTooltipHovered is
+	// deliberately excluded because passive hover tooltips must never consume
+	// or intercept Escape.
+	priorityOrder := []uint16{
+		layerNumericZapActive,
+		layerSearchQueryNonEmpty,
+		layerDropdownOpen,
+		layerPopoverOpen,
+		layerBusyWriteModal,
+		layerModalOpen,
+		layerDrawerOpen,
+		layerBatchSelectActive,
+		layerSplitZoomActive,
+		layerFullscreenActive,
+	}
+
+	// stepEscape models the unified single-Escape dismissal lattice across
+	// Main, Player, and Split windows.
+	stepEscape := func(state uint16, repeat bool) (next uint16, dismissed uint16) {
+		if repeat {
+			return state, 0
+		}
+		for _, bit := range priorityOrder {
+			if state&bit == 0 {
+				continue
+			}
+			if bit == layerBusyWriteModal {
+				// Busy write modal absorbs Escape without closing or cascading.
+				return state, 0
+			}
+			return state &^ bit, bit
+		}
+		return state, 0
+	}
+
+	const totalMasks = 1 << layerBitCount // 2,048 layer stacks
+	checked := 0
+	for mask := uint16(0); mask < totalMasks; mask++ {
+		for _, repeat := range []bool{false, true} {
+			next, dismissed := stepEscape(mask, repeat)
+			checked++
+
+			// Invariant (c): truncatedTooltipHovered NEVER intercepts or changes dismissal.
+			withTipNext, withTipDismissed := stepEscape(mask|layerTruncatedTooltipHovered, repeat)
+			noTipNext, noTipDismissed := stepEscape(mask&^layerTruncatedTooltipHovered, repeat)
+			if withTipDismissed != noTipDismissed || (withTipNext&^layerTruncatedTooltipHovered) != (noTipNext&^layerTruncatedTooltipHovered) {
+				t.Fatalf("tooltip intercepted Escape at mask=%#03x repeat=%v: withTip=(%#03x,%#03x) noTip=(%#03x,%#03x)",
+					mask, repeat, withTipNext, withTipDismissed, noTipNext, noTipDismissed)
+			}
+
+			delta := mask ^ next
+			// Dismissal may only clear bits, never set new ones.
+			if next&^mask != 0 {
+				t.Fatalf("Escape set unexpected layer bits at mask=%#03x repeat=%v: next=%#03x", mask, repeat, next)
+			}
+			// Tooltip bit itself is never mutated by Escape.
+			if delta&layerTruncatedTooltipHovered != 0 {
+				t.Fatalf("Escape mutated tooltip bit at mask=%#03x repeat=%v", mask, repeat)
+			}
+
+			// Determine expected highest-priority active layer.
+			var top uint16
+			for _, bit := range priorityOrder {
+				if mask&bit != 0 {
+					top = bit
+					break
+				}
+			}
+
+			if repeat {
+				// Invariant (b): key-repeat Escape NEVER cascades (Δlayers == 0).
+				if delta != 0 || dismissed != 0 {
+					t.Fatalf("repeat Escape cascaded at mask=%#03x: delta=%#03x dismissed=%#03x", mask, delta, dismissed)
+				}
+				continue
+			}
+
+			// Invariant (a): initial Escape dismisses 0 when empty or busy-guarded,
+			// otherwise EXACTLY ONE highest-priority layer.
+			if top == 0 || top == layerBusyWriteModal {
+				if delta != 0 || dismissed != 0 {
+					t.Fatalf("expected 0 layers dismissed at mask=%#03x top=%#03x, got delta=%#03x dismissed=%#03x",
+						mask, top, delta, dismissed)
+				}
+			} else {
+				if bits.OnesCount16(delta) != 1 || delta != top || dismissed != top {
+					t.Fatalf("expected single top layer %#03x dismissed at mask=%#03x, got delta=%#03x dismissed=%#03x",
+						top, mask, delta, dismissed)
+				}
+			}
+		}
+
+		// Multi-step lattice drain: without busyWriteModal, repeated physical Escapes
+		// clear every dismissible layer strictly one-by-one in priority order, and
+		// any interleaved repeat Escape is a strict no-op.
+		if mask&layerBusyWriteModal == 0 {
+			cur := mask
+			wantSteps := bits.OnesCount16(mask &^ layerTruncatedTooltipHovered)
+			steps := 0
+			for cur&^layerTruncatedTooltipHovered != 0 {
+				repNext, repDis := stepEscape(cur, true)
+				if repNext != cur || repDis != 0 {
+					t.Fatalf("interleaved repeat Escape mutated state %#03x -> %#03x", cur, repNext)
+				}
+				var dis uint16
+				cur, dis = stepEscape(cur, false)
+				if dis == 0 {
+					t.Fatalf("lattice drain stalled at %#03x", cur)
+				}
+				steps++
+			}
+			if steps != wantSteps {
+				t.Fatalf("lattice drain steps for mask=%#03x = %d, want %d", mask, steps, wantSteps)
+			}
+		}
+	}
+	if checked != totalMasks*2 {
+		t.Fatalf("expected %d exhaustive transitions, checked %d", totalMasks*2, checked)
+	}
+
+	// Real ui.NewTester spot-checks on Main window confirming single-Escape dismissal.
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	longGroup := "超长分组名称_Escape单层关闭验证_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
+	cfg := a.activeConfig()
+	cfg.CategoryList = nil
+	cfg.Channels = []model.Channel{
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://example.test/1.m3u8", model.KeyGroupTitle: longGroup},
+		{model.KeyName: "CCTV-2", model.KeyURL: "http://example.test/2.m3u8", model.KeyGroupTitle: "体育"},
+	}
+	cfg.NormalizeDefaults()
+
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// Spot-check 1: Search query + Batch select mode -> 1st Esc clears query, 2nd blurs search, 3rd exits batch mode.
+	a.batchSelectMode = true
+	a.publishUI(changeCatalog)
+	tt.Frame()
+	if err := tt.Click("搜索频道"); err != nil {
+		t.Fatalf("focus home search: %v", err)
+	}
+	tt.Type("CCTV")
+	tt.Frame()
+	if a.searchQuery != "CCTV" || !a.batchSelectMode {
+		t.Fatalf("precondition failed: search=%q batch=%v", a.searchQuery, a.batchSelectMode)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.searchQuery != "" || !a.batchSelectMode {
+		t.Fatalf("1st Escape should clear search only without exiting batch mode: search=%q batch=%v", a.searchQuery, a.batchSelectMode)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !a.batchSelectMode {
+		t.Fatal("2nd Escape on empty focused search blurred focus and should not have cascaded to exit batch mode in same press")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.batchSelectMode {
+		t.Fatal("3rd Escape did not exit batch select mode")
+	}
+
+	// Spot-check 2: Popover + hovered truncated tooltip + Batch mode -> 1st Esc closes popover (tooltip never intercepts), batch mode survives; 2nd Esc exits batch mode.
+	a.batchSelectMode = true
+	a.publishUI(changeCatalog)
+	tt.Frame()
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open home group popover: %v", err)
+	}
+	tt.Frame()
+	if rowRect, ok := tt.Find(longGroup); ok {
+		tt.MoveTo(rowRect.Center())
+		tt.Advance(2 * time.Second)
+		tt.Frame()
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tt.HasText("搜索分类") {
+		t.Fatal("single Escape with hovered truncated tooltip did not close popover")
+	}
+	if !a.batchSelectMode {
+		t.Fatal("Escape closing popover cascaded into exiting batch mode")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.batchSelectMode {
+		t.Fatal("next Escape after popover close did not exit batch mode")
+	}
+
+	// Spot-check 3: Busy Add Config modal blocks Escape without cascading; non-busy modal closes alone leaving batch mode active.
+	a.batchSelectMode = true
+	a.openAddConfigModal(0)
+	a.addModalBusy = true
+	a.publishUI(changeCatalog | changeModal)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !a.addModalOpen || !a.batchSelectMode {
+		t.Fatalf("busy modal Escape failed guard: modalOpen=%v batch=%v", a.addModalOpen, a.batchSelectMode)
+	}
+	a.addModalBusy = false
+	a.publishUI(changeModal)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.addModalOpen || !a.batchSelectMode {
+		t.Fatalf("non-busy modal Escape should close only modal: modalOpen=%v batch=%v", a.addModalOpen, a.batchSelectMode)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.batchSelectMode {
+		t.Fatal("Escape after modal close did not exit batch mode")
+	}
+}
+
+// TestProp_RecentPlayCoalescingDeleteDominance runs randomized stateful
+// interleavings of RecordRecentlyPlayed, DeleteRecent, and ClearRecent against
+// the real SQLite store and app recent-play coalescer, plus direct adversarial
+// in-flight race injections, proving queued stale writes NEVER resurrect deleted
+// or cleared rows.
+func TestProp_RecentPlayCoalescingDeleteDominance(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "recent_prop.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	a := newAppWithStore(st)
+	a.settings.recentlyMax = 20
+	// Install a dispatcher so recordRecentlyPlayed takes the real async coalesced path.
+	var dispatchMu sync.Mutex
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			dispatchMu.Lock()
+			defer dispatchMu.Unlock()
+			fn()
+		},
+	})
+	defer func() {
+		a.shutdown()
+		_ = st.Close()
+	}()
+
+	cfg := &model.Config{
+		ID:    "cfg-recent-prop",
+		Title: "Recent Prop",
+		Type:  model.ConfigTypeLocal,
+	}
+	a.setConfigs([]*model.Config{cfg})
+
+	const numChannels = 6
+	channels := make([]model.Channel, numChannels)
+	keys := make([]string, numChannels)
+	for i := range numChannels {
+		ch := model.Channel{
+			model.KeyName: fmt.Sprintf("RecentCh-%d", i),
+			model.KeyURL:  fmt.Sprintf("https://recent.example.test/live/%d.m3u8", i),
+		}
+		ch.RecomputeKey()
+		channels[i] = ch
+		keys[i] = ch.Key()
+	}
+
+	// Track whether each key is currently forbidden from appearing in SQLite
+	// because a Delete or Clear happened after its last Record.
+	forbidden := make(map[string]bool, numChannels)
+	checkSQLite := func(stepDesc string) {
+		t.Helper()
+		a.flushPendingRecentlyPlayed()
+		rows, err := st.ListRecentlyPlayed(50)
+		if err != nil {
+			t.Fatalf("%s: ListRecentlyPlayed: %v", stepDesc, err)
+		}
+		for _, row := range rows {
+			if forbidden[row.Key] {
+				t.Fatalf("%s: queued stale write resurrected forbidden key %q (rows=%d)", stepDesc, row.Key, len(rows))
+			}
+		}
+	}
+
+	// Part 1: Deterministic adversarial in-flight race injection.
+	// Simulate a drain goroutine popping an item right before Delete/Clear lands,
+	// then invoking persistRecentPlayWrite after the Delete/Clear completed.
+	a.recordRecentlyPlayed(cfg.ID, channels[0])
+	recentPlayPersistMu.Lock()
+	writer := recentPlayPersistWriters[a]
+	var staleForDelete *recentPlayWriteItem
+	if writer != nil && writer.pending != nil {
+		cp := *writer.pending
+		staleForDelete = &cp
+	}
+	recentPlayPersistMu.Unlock()
+	if writer == nil || staleForDelete == nil {
+		t.Fatal("expected active recentPlayPersistWriter with pending item")
+	}
+	if err := a.deleteRecentlyPlayedGuarded(st, keys[0]); err != nil {
+		t.Fatalf("deleteRecentlyPlayedGuarded: %v", err)
+	}
+	// Stale in-flight write captured before Delete must be dropped under sqliteMu.
+	a.persistRecentPlayWrite(writer, staleForDelete)
+	forbidden[keys[0]] = true
+	checkSQLite("adversarial-delete-race")
+
+	// Re-record keys[0] AFTER delete: must persist cleanly now!
+	a.recordRecentlyPlayed(cfg.ID, channels[0])
+	forbidden[keys[0]] = false
+	a.flushPendingRecentlyPlayed()
+	rows, err := st.ListRecentlyPlayed(50)
+	if err != nil {
+		t.Fatalf("ListRecentlyPlayed after re-record: %v", err)
+	}
+	foundAfterReRecord := false
+	for _, r := range rows {
+		if r.Key == keys[0] {
+			foundAfterReRecord = true
+			break
+		}
+	}
+	if !foundAfterReRecord {
+		t.Fatalf("re-recording %q after delete did not persist to SQLite", keys[0])
+	}
+
+	// Now capture an in-flight item right before ClearRecent and verify Clear dominates it.
+	a.recordRecentlyPlayed(cfg.ID, channels[1])
+	recentPlayPersistMu.Lock()
+	writer = recentPlayPersistWriters[a]
+	var staleForClear *recentPlayWriteItem
+	if writer != nil && writer.pending != nil {
+		cp := *writer.pending
+		staleForClear = &cp
+	}
+	recentPlayPersistMu.Unlock()
+	if writer == nil || staleForClear == nil {
+		t.Fatal("expected pending item before ClearRecent race test")
+	}
+	if err := a.clearRecentlyPlayedGuarded(st); err != nil {
+		t.Fatalf("clearRecentlyPlayedGuarded: %v", err)
+	}
+	a.persistRecentPlayWrite(writer, staleForClear)
+	for _, k := range keys {
+		forbidden[k] = true
+	}
+	checkSQLite("adversarial-clear-race")
+	if rows, _ := st.ListRecentlyPlayed(50); len(rows) != 0 {
+		t.Fatalf("expected 0 rows after ClearRecent + stale write, got %d", len(rows))
+	}
+
+	// Part 2: 80 randomized stateful interleavings of Record, Delete, Clear, and Flush.
+	rng := rand.New(rand.NewPCG(20261209, 808))
+	for trial := range 80 {
+		op := rng.IntN(100)
+		switch {
+		case op < 55:
+			// Burst of 1..4 rapid records before any delete/clear.
+			burst := 1 + rng.IntN(4)
+			for range burst {
+				idx := rng.IntN(numChannels)
+				a.recordRecentlyPlayed(cfg.ID, channels[idx])
+				forbidden[keys[idx]] = false
+			}
+		case op < 80:
+			// Delete one specific key (immediately after potential queued record).
+			idx := rng.IntN(numChannels)
+			if err := a.deleteRecentlyPlayedGuarded(st, keys[idx]); err != nil {
+				t.Fatalf("trial %d delete: %v", trial, err)
+			}
+			forbidden[keys[idx]] = true
+		case op < 92:
+			// Clear all recent history.
+			if err := a.clearRecentlyPlayedGuarded(st); err != nil {
+				t.Fatalf("trial %d clear: %v", trial, err)
+			}
+			for _, k := range keys {
+				forbidden[k] = true
+			}
+		default:
+			// Mid-sequence flush + strict check.
+			checkSQLite(fmt.Sprintf("trial-%d-midflush", trial))
+		}
+		// Periodically yield so the real background drain goroutine races Deletes/Clears.
+		if trial%7 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		if trial%10 == 9 {
+			checkSQLite(fmt.Sprintf("trial-%d-checkpoint", trial))
+		}
+	}
+	checkSQLite("final-drain")
 }

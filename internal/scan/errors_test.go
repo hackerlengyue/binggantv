@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+
+	"binggantv/internal/netx"
 )
 
 type opaqueSocketError struct{ error }
@@ -29,7 +31,7 @@ func TestProbeSocketErrors(t *testing.T) {
 	} {
 		check := func(t *testing.T, code syscall.Errno) {
 			err := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", opaqueSocketError{code})}
-			if !matchesSocketError(err, tc.code) {
+			if !netx.MatchesSocketError(err, tc.code) {
 				t.Errorf("wrapped errno %d did not match socket error %d", code, tc.code)
 			}
 			if reason := probeErrorReason(err); reason != tc.reason {

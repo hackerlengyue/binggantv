@@ -87,14 +87,10 @@ func TestFFmpegCancelSignalsOwnedGroupOnlyWhileUnreaped(t *testing.T) {
 	// a recycled process once the group has been reaped.
 	reapFFmpegOnFailure(t, cmd, release)
 
-	entry, ok := ffmpegGroupGuards.Load(cmd)
+	ownedPGID, ok := ffmpegProcessGroups.OwnedPGID(cmd)
 	if !ok {
 		t.Fatal("started command has no process-group guard")
 	}
-	guard := entry.(*ffmpegGroupGuard)
-	guard.mu.Lock()
-	ownedPGID := guard.pgid
-	guard.mu.Unlock()
 	if ownedPGID <= 0 {
 		t.Fatal("guard has no owned process-group ID")
 	}
@@ -119,7 +115,7 @@ func TestFFmpegCancelSignalsOwnedGroupOnlyWhileUnreaped(t *testing.T) {
 	if err := waitFFmpegHLSProcess(cmd, release); err == nil {
 		t.Fatal("killed helper exited without an error")
 	}
-	if _, stillGuarded := ffmpegGroupGuards.Load(cmd); stillGuarded {
+	if _, stillGuarded := ffmpegProcessGroups.OwnedPGID(cmd); stillGuarded {
 		t.Fatal("guard survived the completed wait")
 	}
 
@@ -164,14 +160,10 @@ func TestFFmpegFailureCleanupUsesGuardedCancel(t *testing.T) {
 	}
 	cleanup := reapFFmpegOnFailure(t, cmd, release)
 	helperPID := cmd.Process.Pid
-	entry, ok := ffmpegGroupGuards.Load(cmd)
+	ownedPGID, ok := ffmpegProcessGroups.OwnedPGID(cmd)
 	if !ok {
 		t.Fatal("started command has no process-group guard")
 	}
-	guard := entry.(*ffmpegGroupGuard)
-	guard.mu.Lock()
-	ownedPGID := guard.pgid
-	guard.mu.Unlock()
 	if ownedPGID <= 0 || ownedPGID == helperPID {
 		t.Fatalf("guard PGID = %d, helper PID = %d; want an owner-anchored group", ownedPGID, helperPID)
 	}

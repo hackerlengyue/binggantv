@@ -375,32 +375,8 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 }
 
 func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
-	_ = client.SetReadDeadline(time.Now().Add(b.requestHeaderTimeout))
-	limiter := newProxyBridgeHeaderLimiter(client, b.headerLimit)
-	br := bufio.NewReader(limiter)
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		switch {
-		case errors.Is(err, io.EOF):
-		case limiter.exceeded || errors.Is(err, errProxyBridgeHeaderTooLarge):
-			proxyBridgeWriteStatus(client, "431 Request Header Fields Too Large")
-		case proxyBridgeIsTimeout(err):
-			proxyBridgeWriteStatus(client, "408 Request Timeout")
-		default:
-			proxyBridgeWriteStatus(client, "400 Bad Request")
-		}
-		return
-	}
-	limiter.unlimited = true
-	_ = client.SetReadDeadline(time.Time{})
-
-	if !b.authorizeLocalClient(req) {
-		denyLocalClient(client)
-		return
-	}
-
-	if req.ProtoMajor != 1 || (req.ProtoMinor != 0 && req.ProtoMinor != 1) {
-		proxyBridgeWriteStatus(client, "400 Bad Request")
+	req, br, limiter, ok := b.readAuthorizedProxyRequest(client, b.proxyBridgeTunables)
+	if !ok {
 		return
 	}
 	connect := req.Method == http.MethodConnect
@@ -494,52 +470,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 
-	// Rewrite proxy-form request URI to origin-form before writing upstream.
-	// The bridge serves exactly one request per local connection, so ask the
-	// origin to close its side too: a keep-alive upstream would otherwise leave
-	// this handler blocked waiting for more bytes after a finite response.
-	req.RequestURI = ""
-	req.Close = true
-	// Capture the nominations before deleting the Connection header so request
-	// trailers get the same §6.5.1 allowlist, hop-by-hop and Proxy-* treatment
-	// as the headers.
-	requestDrop := proxyBridgeTrailerDropSet(req.Header)
-	stripProxyHeaders(req.Header)
-	proxyBridgeRemoveHopByHop(req.Header)
-	if req.Trailer != nil {
-		proxyBridgeStripTrailerFields(req.Trailer, requestDrop)
-	}
-	// Request.Write would otherwise inject "Go-http-client/1.1" for a client that sent no
-	// User-Agent, which a transparent bridge must not fake. A nil value keeps it absent.
-	if len(req.Header["User-Agent"]) == 0 {
-		req.Header["User-Agent"] = nil
-	}
-	// A client that waits for "100 Continue" before sending its body would otherwise stall
-	// the upstream write below, so answer the expectation locally and keep it off the wire,
-	// mirroring DynamicProxyBridge.
-	if proxyBridgeHasToken(req.Header, "Expect", "100-continue") {
-		req.Header.Del("Expect")
-		if req.Body != nil && req.Body != http.NoBody {
-			if err := proxyBridgeWriteShort(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
-				return
-			}
-		}
-	}
-	if req.Body != nil && req.Body != http.NoBody {
-		body := &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
-		if req.Trailer != nil {
-			req.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: req.Trailer, drop: requestDrop}
-		} else {
-			req.Body = body
-		}
-		_ = client.SetReadDeadline(time.Now().Add(b.requestBodyIdle))
-	}
-	requestWriter := &proxyBridgeDeadlineWriter{Conn: up, timeout: b.upstreamTimeout}
-	err = req.Write(requestWriter)
-	_ = client.SetReadDeadline(time.Time{})
-	_ = up.SetWriteDeadline(time.Time{})
-	if err != nil {
-		writeProxyBadGateway(client)
+	if !writeProxyUpstreamRequest(client, up, req, b.proxyBridgeTunables, false, nil) {
 		return
 	}
 	stopWatching := proxyBridgeWatchClient(client, tracked)
@@ -556,11 +487,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	_ = up.SetReadDeadline(time.Time{})
 	if err != nil {
 		stopWatching()
-		if proxyBridgeIsTimeout(err) {
-			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
-		} else {
-			writeProxyBadGateway(client)
-		}
+		writeProxyUpstreamError(client, proxyBridgeIsTimeout(err))
 		return
 	}
 	// The bridge strips request upgrades, so an upstream 101 has no negotiated
@@ -571,29 +498,8 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 	limiterUp.unlimited = true
-	// Apply the trailer policy to response trailers as well; the Connection
-	// nominations must be read before the header is deleted. The §6.5.1
-	// allowlist keeps response controls such as Retry-After and Vary out, and
-	// Proxy-* names and nominations are rejected too.
-	responseDrop := proxyBridgeTrailerDropSet(resp.Header)
-	resp.Close = true
-	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
-	if resp.Trailer != nil {
-		proxyBridgeStripTrailerFields(resp.Trailer, responseDrop)
-	}
-	if resp.Body != nil && resp.Body != http.NoBody {
-		body := &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: up, timeout: b.responseBodyIdle}
-		if resp.Trailer != nil {
-			resp.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: resp.Trailer, drop: responseDrop}
-		} else {
-			resp.Body = body
-		}
-		_ = up.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
-	}
 	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
-	_ = resp.Write(respWriter)
-	_ = up.SetReadDeadline(time.Time{})
-	_ = client.SetWriteDeadline(time.Time{})
+	writeProxyClientResponse(client, up, resp, respWriter, b.proxyBridgeTunables)
 }
 
 // socksBridgeResponseHeader captures the raw upstream response head so the
@@ -650,11 +556,7 @@ func (h *socksBridgeResponseHeader) restoreConnection(resp *http.Response, buffe
 }
 
 func writeSocksRouteError(ctx context.Context, client net.Conn, err error) {
-	if proxyConnectivityTimedOut(ctx, err) {
-		proxyBridgeWriteStatus(client, "504 Gateway Timeout")
-		return
-	}
-	writeProxyBadGateway(client)
+	writeProxyUpstreamError(client, proxyConnectivityTimedOut(ctx, err))
 }
 
 func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Conn, error) {
@@ -683,6 +585,142 @@ func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Co
 	return conn, err
 }
 
+// SOCKS5HandshakeConfig configures an RFC 1928 / RFC 1929 SOCKS5 CONNECT
+// handshake over an already-connected transport conn. When TargetIP is valid,
+// ATYP=0x01 (IPv4) or ATYP=0x04 (IPv6) is always sent and TargetHost is never
+// transmitted, preventing proxy-side DNS rebinding.
+type SOCKS5HandshakeConfig struct {
+	HasAuth    bool
+	Username   string
+	Password   string
+	TargetIP   netip.Addr
+	TargetHost string
+	TargetPort uint16
+}
+
+// HandshakeSOCKS5 performs an RFC 1928 / RFC 1929 SOCKS5 greeting, optional
+// username/password authentication, and CONNECT request/reply over conn.
+func HandshakeSOCKS5(conn net.Conn, cfg SOCKS5HandshakeConfig) error {
+	if cfg.TargetPort == 0 {
+		return errInvalidProxyConnectTarget
+	}
+	if !cfg.TargetIP.IsValid() && (cfg.TargetHost == "" || len(cfg.TargetHost) > 255) {
+		return errProxyConnectTargetHostTooLong
+	}
+	if cfg.HasAuth && (len(cfg.Username) > 255 || len(cfg.Password) > 255) {
+		return errors.New("SOCKS 认证失败（用户名或密码过长）")
+	}
+
+	// 1. Greeting: VER=0x05, NMETHODS, METHODS.
+	var greeting []byte
+	if cfg.HasAuth {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	} else {
+		greeting = []byte{0x05, 0x01, 0x00}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return fmt.Errorf("SOCKS 握手失败：%w", err)
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
+		return fmt.Errorf("SOCKS 响应异常：%w", err)
+	}
+	if methodResp[0] != 0x05 {
+		return errors.New("SOCKS 握手失败（非 SOCKS5 服务器？）")
+	}
+	switch methodResp[1] {
+	case 0x00:
+		// No authentication required.
+	case 0x02:
+		if !cfg.HasAuth {
+			return errors.New("SOCKS 认证失败（用户名或密码错误）")
+		}
+		auth := make([]byte, 0, 3+len(cfg.Username)+len(cfg.Password))
+		auth = append(auth, 0x01, byte(len(cfg.Username)))
+		auth = append(auth, cfg.Username...)
+		auth = append(auth, byte(len(cfg.Password)))
+		auth = append(auth, cfg.Password...)
+		if _, err := conn.Write(auth); err != nil {
+			return fmt.Errorf("SOCKS 认证失败：%w", err)
+		}
+		var authResp [2]byte
+		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
+			return fmt.Errorf("SOCKS 响应异常：%w", err)
+		}
+		// RFC 1929 §2: the subnegotiation response must carry VER=0x01.
+		// Checking only the status byte would accept a non-conforming server
+		// (e.g. 0x00 0x00) and proceed to CONNECT.
+		if authResp[0] != 0x01 {
+			return errors.New("SOCKS 响应异常")
+		}
+		if authResp[1] != 0x00 {
+			return errors.New("SOCKS 认证失败（用户名或密码错误）")
+		}
+	default:
+		return errors.New("SOCKS 不支持的认证方式")
+	}
+
+	// 2. CONNECT command.
+	reqBuf := make([]byte, 0, 7+len(cfg.TargetHost))
+	reqBuf = append(reqBuf, 0x05, 0x01, 0x00)
+	if cfg.TargetIP.IsValid() {
+		// IPv4-mapped IPv6 targets travel as ATYP 0x01; some SOCKS servers
+		// reject the 16-byte mapped form under ATYP 0x04.
+		addr := cfg.TargetIP.Unmap()
+		if addr.Is4() {
+			ip4 := addr.As4()
+			reqBuf = append(reqBuf, 0x01)
+			reqBuf = append(reqBuf, ip4[:]...)
+		} else {
+			ip6 := addr.As16()
+			reqBuf = append(reqBuf, 0x04)
+			reqBuf = append(reqBuf, ip6[:]...)
+		}
+	} else {
+		reqBuf = append(reqBuf, 0x03, byte(len(cfg.TargetHost)))
+		reqBuf = append(reqBuf, cfg.TargetHost...)
+	}
+	var portBytes [2]byte
+	binary.BigEndian.PutUint16(portBytes[:], cfg.TargetPort)
+	reqBuf = append(reqBuf, portBytes[:]...)
+
+	if _, err := conn.Write(reqBuf); err != nil {
+		return fmt.Errorf("SOCKS 连接请求发送失败：%w", err)
+	}
+
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return fmt.Errorf("SOCKS 响应异常：%w", err)
+	}
+	if hdr[0] != 0x05 {
+		return errors.New("SOCKS 响应异常")
+	}
+	if hdr[1] != 0x00 {
+		return socksReplyError(hdr[1])
+	}
+	// Consume BND.ADDR + BND.PORT.
+	var addrLen int
+	switch hdr[3] {
+	case 0x01:
+		addrLen = 4
+	case 0x04:
+		addrLen = 16
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(conn, lb[:]); err != nil {
+			return fmt.Errorf("SOCKS 响应异常：%w", err)
+		}
+		addrLen = int(lb[0])
+	default:
+		return errors.New("SOCKS 不支持的地址类型")
+	}
+	discard := make([]byte, addrLen+2)
+	if _, err := io.ReadFull(conn, discard); err != nil {
+		return fmt.Errorf("SOCKS 响应异常：%w", err)
+	}
+	return nil
+}
+
 // DialSOCKS5 performs an RFC 1928 / RFC 1929 SOCKS5 handshake to targetAddr with APTV-localized error reporting.
 func DialSOCKS5(
 	ctx context.Context,
@@ -700,6 +738,10 @@ func DialSOCKS5(
 	}
 	if !target.hasIP && len(target.host) > 255 {
 		return nil, errProxyConnectTargetHostTooLong
+	}
+	portNum, portErr := strconv.Atoi(target.port)
+	if portErr != nil || portNum <= 0 || portNum > 65535 {
+		return nil, errInvalidProxyConnectTarget
 	}
 	if dial == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second}
@@ -720,122 +762,19 @@ func DialSOCKS5(
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
-
-	// 1. Greeting: VER=0x05, NMETHODS, METHODS.
-	var greeting []byte
-	if username != "" || password != "" {
-		greeting = []byte{0x05, 0x02, 0x00, 0x02}
-	} else {
-		greeting = []byte{0x05, 0x01, 0x00}
+	hcfg := SOCKS5HandshakeConfig{
+		HasAuth:    username != "" || password != "",
+		Username:   username,
+		Password:   password,
+		TargetPort: uint16(portNum),
 	}
-	if _, err := conn.Write(greeting); err != nil {
-		return nil, fmt.Errorf("SOCKS 握手失败：%w", err)
-	}
-	var methodResp [2]byte
-	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
-		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
-	}
-	if methodResp[0] != 0x05 {
-		return nil, errors.New("SOCKS 握手失败（非 SOCKS5 服务器？）")
-	}
-	switch methodResp[1] {
-	case 0x00:
-		// No authentication required.
-	case 0x02:
-		if username == "" && password == "" {
-			return nil, errors.New("SOCKS 认证失败（用户名或密码错误）")
-		}
-		if len(username) > 255 || len(password) > 255 {
-			return nil, errors.New("SOCKS 认证失败（用户名或密码过长）")
-		}
-		auth := make([]byte, 0, 3+len(username)+len(password))
-		auth = append(auth, 0x01, byte(len(username)))
-		auth = append(auth, username...)
-		auth = append(auth, byte(len(password)))
-		auth = append(auth, password...)
-		if _, err := conn.Write(auth); err != nil {
-			return nil, fmt.Errorf("SOCKS 认证失败：%w", err)
-		}
-		var authResp [2]byte
-		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
-			return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
-		}
-		// RFC 1929 §2: the subnegotiation response must carry VER=0x01.
-		// Checking only the status byte would accept a non-conforming server
-		// (e.g. 0x00 0x00) and proceed to CONNECT.
-		if authResp[0] != 0x01 {
-			return nil, errors.New("SOCKS 响应异常")
-		}
-		if authResp[1] != 0x00 {
-			return nil, errors.New("SOCKS 认证失败（用户名或密码错误）")
-		}
-	default:
-		return nil, errors.New("SOCKS 不支持的认证方式")
-	}
-
-	// 2. CONNECT command (prefer ATYP=0x03 domain to avoid local DNS leak).
-	reqBuf := make([]byte, 0, 7+len(target.host))
-	reqBuf = append(reqBuf, 0x05, 0x01, 0x00)
 	if target.hasIP {
-		// IPv4-mapped IPv6 targets travel as ATYP 0x01; some SOCKS servers
-		// reject the 16-byte mapped form under ATYP 0x04.
-		addr := target.ip.Unmap()
-		if addr.Is4() {
-			ip4 := addr.As4()
-			reqBuf = append(reqBuf, 0x01)
-			reqBuf = append(reqBuf, ip4[:]...)
-		} else {
-			ip6 := addr.As16()
-			reqBuf = append(reqBuf, 0x04)
-			reqBuf = append(reqBuf, ip6[:]...)
-		}
+		hcfg.TargetIP = target.ip
 	} else {
-		reqBuf = append(reqBuf, 0x03, byte(len(target.host)))
-		reqBuf = append(reqBuf, target.host...)
+		hcfg.TargetHost = target.host
 	}
-	portNum, portErr := strconv.Atoi(target.port)
-	if portErr != nil {
-		// parseProxyConnectTarget already validated the port; keep the error
-		// constant in case that ever regresses.
-		return nil, errInvalidProxyConnectTarget
-	}
-	var portBytes [2]byte
-	binary.BigEndian.PutUint16(portBytes[:], uint16(portNum))
-	reqBuf = append(reqBuf, portBytes[:]...)
-
-	if _, err := conn.Write(reqBuf); err != nil {
-		return nil, fmt.Errorf("SOCKS 连接请求发送失败：%w", err)
-	}
-
-	var hdr [4]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
-	}
-	if hdr[0] != 0x05 {
-		return nil, errors.New("SOCKS 响应异常")
-	}
-	if hdr[1] != 0x00 {
-		return nil, socksReplyError(hdr[1])
-	}
-	// Consume BND.ADDR + BND.PORT.
-	var addrLen int
-	switch hdr[3] {
-	case 0x01:
-		addrLen = 4
-	case 0x04:
-		addrLen = 16
-	case 0x03:
-		var lb [1]byte
-		if _, err := io.ReadFull(conn, lb[:]); err != nil {
-			return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
-		}
-		addrLen = int(lb[0])
-	default:
-		return nil, errors.New("SOCKS 不支持的地址类型")
-	}
-	discard := make([]byte, addrLen+2)
-	if _, err := io.ReadFull(conn, discard); err != nil {
-		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
+	if err := HandshakeSOCKS5(conn, hcfg); err != nil {
+		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
 	stopWatch()

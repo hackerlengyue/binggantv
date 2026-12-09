@@ -1076,8 +1076,7 @@ func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *u
 	})
 	ui.Row().Style(
 		s.Width(s.Fill), s.Height(42), s.NoShrink(true), s.Padding(0, 16),
-		s.Align(s.Center), s.Gap(10),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
+		s.Align(s.Center), s.Gap(10), a9ContainerBgStyle(),
 	).Children(func() {
 		action.Segmented(mode, []string{"直播", "点播", "剧集"}, action.SegmentedProps{
 			Variant: action.SegmentedFilled,
@@ -1123,8 +1122,7 @@ func (a *app) mountVODSeriesCategoryPills(w *windowSignals, tr func(string) func
 		const maxCategoryPills = 48
 		cats := statsNow.opts[1:min(len(statsNow.opts), 1+maxCategoryPills)]
 		ui.Row().Style(
-			s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16), s.Align(s.Center),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
+			s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16), s.Align(s.Center), a9ContainerBgStyle(),
 		).Children(func() {
 			ui.ScrollView().Style(s.Grow(1), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
 				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
@@ -1229,16 +1227,12 @@ func mountMediaCatalogPage[T any](a *app, w *windowSignals, cfg *model.Config, c
 	ui.Show(func() bool { return data.Get().status == pagesChannelsLoading }, func() {
 		a.emptyCentered(func() {
 			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil)
-			ui.Text(spec.loadingLabel).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
-			}))
+			ui.Text(spec.loadingLabel).Style(s.FontSize(13), a9DescriptionTextStyle())
 		})
 	})
 	ui.Show(func() bool { return data.Get().status == pagesChannelsLoadError }, func() {
 		a.emptyCentered(func() {
-			ui.Text(func() string { return data.Get().errMsg }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Of(s.FontSize(13.5), s.TextColor(tk.Error))
-			}))
+			ui.Text(func() string { return data.Get().errMsg }).Style(s.FontSize(13.5), a9ErrorTextStyle())
 			action.Button(tr("重试"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 				spec.ensureLoaded(cfg, true)
 			})
@@ -1253,9 +1247,7 @@ func mountMediaCatalogPage[T any](a *app, w *windowSignals, cfg *model.Config, c
 		}, rev)
 		ui.Show(func() bool { return len(data.Get().items) == 0 }, func() {
 			a.emptyCentered(func() {
-				ui.Text(func() string { return tr(data.Get().emptyKey)() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.FontSize(14.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
-				}))
+				ui.Text(func() string { return tr(data.Get().emptyKey)() }).Style(s.FontSize(14.5), s.FontWeight(600), a9HeadingTextStyle())
 			})
 		}, func() {
 			var grid *ui.GridElement[T, string]
@@ -1322,14 +1314,10 @@ func mountMediaCatalogPage[T any](a *app, w *windowSignals, cfg *model.Config, c
 										s.Align(s.Center), s.Justify(s.Start), s.Gap(4), s.Padding(0, 2), s.Cursor(s.CursorPointer),
 									)
 									titleBtn.Children(func() {
-										ui.Text(name).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-											return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
-										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+										ui.Text(name).Style(s.FontSize(12.5), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 										if spec.favorited != nil {
 											ui.Show(spec.favorited(it), func() {
-												ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-													return s.Of(s.FontSize(11), s.TextColor(tk.Error))
-												}), s.NoShrink(true))
+												ui.Icon(iconHeart).Style(s.FontSize(11), a9ErrorTextStyle(), s.NoShrink(true))
 											})
 										}
 									})
@@ -1533,14 +1521,10 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 							})
 						})
 						if series.Cast != "" {
-							ui.Text(func() string { return tr("演员：")() + series.Cast }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.FontSize(12), s.TextColor(tk.TextSecondary))
-							}))
+							ui.Text(func() string { return tr("演员：")() + series.Cast }).Style(s.FontSize(12), a9SecondaryTextStyle())
 						}
 						if series.Plot != "" {
-							ui.Text(series.Plot).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.FontSize(12.5), s.TextColor(tk.Text))
-							}), s.MaxLines(3))
+							ui.Text(series.Plot).Style(s.FontSize(12.5), a9PrimaryTextStyle(), s.MaxLines(3))
 						}
 					})
 				})
@@ -1584,13 +1568,15 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				seasonsIncomplete := entry.info != nil && (entry.info.SeasonsIncomplete ||
 					droppedIncompleteSeason ||
 					(entry.info.Incomplete && !anySeasonIncomplete))
-				if seasonsIncomplete {
-					shownSeasons := len(playableSeasons)
+				renderTruncatedTag := func(shown int) {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 						lobeTag(func() string {
-							return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), shownSeasons)
+							return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), shown)
 						}, display.TagWarning, display.TagFilled)
 					})
+				}
+				if seasonsIncomplete {
+					renderTruncatedTag(len(playableSeasons))
 				}
 				if len(playableSeasons) == 0 {
 					ui.Row().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
@@ -1634,12 +1620,7 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				}, func(scope seriesPickerScope) {
 					active := seasonFor(scope.season)
 					if active.Incomplete {
-						shownEpisodes := len(active.Episodes)
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-							lobeTag(func() string {
-								return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), shownEpisodes)
-							}, display.TagWarning, display.TagFilled)
-						})
+						renderTruncatedTag(len(active.Episodes))
 					}
 					if len(active.Episodes) == 0 {
 						return
@@ -1672,24 +1653,15 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 								)
 							})
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								ui.Text(epTitle).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.TextHeading))
-								}), s.SingleLine(true), s.MinWidth(0))
+								ui.Text(epTitle).Style(s.FontSize(13), s.FontWeight(500), a9HeadingTextStyle(), s.SingleLine(true), s.MinWidth(0))
 								if ep.Plot != "" && ep.Plot != plot {
-									ui.Text(ep.Plot).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-										return s.Of(s.FontSize(11.5), s.TextColor(tk.TextDescription))
-									}), s.SingleLine(true), s.MinWidth(0))
+									ui.Text(ep.Plot).Style(s.FontSize(11.5), a9DescriptionTextStyle(), s.SingleLine(true), s.MinWidth(0))
 								}
 							})
 							if ep.Duration != "" {
-								ui.Text(ep.Duration).Style(
-									s.FontSize(11), s.Font("monospace"), s.NoShrink(true), s.SingleLine(true),
-									theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-								)
+								ui.Text(ep.Duration).Style(s.FontSize(11), s.Font("monospace"), s.NoShrink(true), s.SingleLine(true), a9DescriptionTextStyle())
 							}
-							ui.Icon(lucide.Play()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.FontSize(13), s.TextColor(tk.TextSecondary))
-							}), s.NoShrink(true))
+							ui.Icon(lucide.Play()).Style(s.FontSize(13), a9SecondaryTextStyle(), s.NoShrink(true))
 						})
 						row.OnClick(func() { a.playSeriesEpisode(cfg.ID, active, r.Index()) })
 					}).OnActivate(func(er seriesEpisodeRow) {

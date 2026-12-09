@@ -47,65 +47,13 @@ func platformDirIdentity(fd int, st *unix.Stat_t) (dirID string, extraLegacyID s
 	return fmt.Sprintf("linux:%d:%d:%d:%d:%d", uint64(st.Dev), uint64(st.Ino), gen, bSec, bNsec), extraLegacyID, true
 }
 
-// renameNoReplaceAt atomically renames oldName to newName within parentRoot
-// using Linux's RENAME_NOREPLACE flag so an existing destination is never
-// overwritten. On filesystems that do not support RENAME_NOREPLACE, falls back
-// after verifying newName does not exist inside the verified private namespace.
-func renameNoReplaceAt(parentRoot *os.Root, oldName, newName string) error {
-	if !isSafeSinglePathComponent(oldName) || !isSafeSinglePathComponent(newName) {
-		return os.ErrInvalid
-	}
-	dirFile, err := parentRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	fd := int(dirFile.Fd())
-	for {
-		err = unix.Renameat2(fd, oldName, fd, newName, unix.RENAME_NOREPLACE)
-		runtime.KeepAlive(dirFile)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, unix.ENOENT) {
-			return os.ErrNotExist
-		}
-		if errors.Is(err, unix.EEXIST) {
-			return os.ErrExist
-		}
-		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
-			if _, statErr := parentRoot.Lstat(newName); !errors.Is(statErr, os.ErrNotExist) {
-				if statErr == nil {
-					return os.ErrExist
-				}
-				return statErr
-			}
-			return parentRoot.Rename(oldName, newName)
-		}
-		return err
-	}
-}
-
-// renameNoReplaceIntoDir atomically moves srcName in srcRoot into the pinned
-// directory dstDir as dstName using Linux's RENAME_NOREPLACE flag.
-func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSessionDir, dstName string) error {
-	if dstDir == nil || dstDir.file == nil || !isSafeSinglePathComponent(srcName) || !isSafeSinglePathComponent(dstName) {
-		return os.ErrInvalid
-	}
-	srcDirFile, err := srcRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	defer srcDirFile.Close()
+func renameNoReplaceBetweenFiles(srcDirFile *os.File, srcName string, dstDirFile *os.File, dstName string) error {
 	srcFD := int(srcDirFile.Fd())
-	dstFD := int(dstDir.file.Fd())
+	dstFD := int(dstDirFile.Fd())
 	for {
-		err = unix.Renameat2(srcFD, srcName, dstFD, dstName, unix.RENAME_NOREPLACE)
+		err := unix.Renameat2(srcFD, srcName, dstFD, dstName, unix.RENAME_NOREPLACE)
 		runtime.KeepAlive(srcDirFile)
-		runtime.KeepAlive(dstDir.file)
+		runtime.KeepAlive(dstDirFile)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -121,7 +69,7 @@ func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSess
 		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
 			var st unix.Stat_t
 			statErr := unix.Fstatat(dstFD, dstName, &st, unix.AT_SYMLINK_NOFOLLOW)
-			runtime.KeepAlive(dstDir.file)
+			runtime.KeepAlive(dstDirFile)
 			if statErr == nil {
 				return os.ErrExist
 			}
@@ -130,7 +78,7 @@ func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSess
 			}
 			err = unix.Renameat(srcFD, srcName, dstFD, dstName)
 			runtime.KeepAlive(srcDirFile)
-			runtime.KeepAlive(dstDir.file)
+			runtime.KeepAlive(dstDirFile)
 			if errors.Is(err, unix.ENOENT) {
 				return os.ErrNotExist
 			}
@@ -138,4 +86,34 @@ func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSess
 		}
 		return err
 	}
+}
+
+// renameNoReplaceAt atomically renames oldName to newName within parentRoot
+// using Linux's RENAME_NOREPLACE flag so an existing destination is never
+// overwritten. On filesystems that do not support RENAME_NOREPLACE, falls back
+// after verifying newName does not exist inside the verified private namespace.
+func renameNoReplaceAt(parentRoot *os.Root, oldName, newName string) error {
+	if !isSafeSinglePathComponent(oldName) || !isSafeSinglePathComponent(newName) {
+		return os.ErrInvalid
+	}
+	dirFile, err := parentRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	return renameNoReplaceBetweenFiles(dirFile, oldName, dirFile, newName)
+}
+
+// renameNoReplaceIntoDir atomically moves srcName in srcRoot into the pinned
+// directory dstDir as dstName using Linux's RENAME_NOREPLACE flag.
+func renameNoReplaceIntoDir(srcRoot *os.Root, srcName string, dstDir *pinnedSessionDir, dstName string) error {
+	if dstDir == nil || dstDir.file == nil || !isSafeSinglePathComponent(srcName) || !isSafeSinglePathComponent(dstName) {
+		return os.ErrInvalid
+	}
+	srcDirFile, err := srcRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer srcDirFile.Close()
+	return renameNoReplaceBetweenFiles(srcDirFile, srcName, dstDir.file, dstName)
 }

@@ -176,17 +176,6 @@ func (a *app) appendScanReachLocked(r scan.Result) {
 	a.scanResults = append(a.scanResults, r)
 }
 
-// scanSnapshotCounters derives the found / failed / total triad from one snapshot. Both the
-// progress line and the summary strip call it, so they always report the same numbers. found
-// also counts published result rows, which keeps a fixture that only seeded results (no
-// progress counters) reporting its rows instead of a misleading zero.
-func scanSnapshotCounters(snap scanStateSnapshot) (found, failed, total int) {
-	found = max(snap.found, len(snap.results))
-	failed = max(0, snap.completed-found)
-	total = snap.total
-	return found, failed, total
-}
-
 // scanSummaryText renders the summary strip's three counters through the translated summary
 // phrase. The dictionaries spell the failure and total counts as literal zeros, so those two
 // counters are turned back into format verbs before formatting: every language keeps its
@@ -1236,7 +1225,7 @@ func scanModalHeight(w *windowSignals) float32 {
 }
 
 // scanSignalCounters derives the found / failed / total triad from the window
-// signals, matching scanSnapshotCounters for the render path.
+// signals so the progress line and summary strip always agree.
 func scanSignalCounters(sc *scanSignals) (found, failed, total int) {
 	found = max(sc.found.Get(), len(sc.results.Get()))
 	failed = max(0, sc.completed.Get()-found)
@@ -1338,9 +1327,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 		})
 
 		ui.Show(func() bool { return sc.err.Get() != "" }, func() {
-			ui.Text(sc.err).Style(s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.TextColor(tk.Error)
-			}))
+			ui.Text(sc.err).Style(s.FontSize(11.5), a9ErrorTextStyle())
 		}, func() {
 			ui.Text(func() string {
 				tpl := sc.template.Get()
@@ -1348,11 +1335,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 					return fmt.Sprintf(tr("将展开 %d 个候选地址（上限 %d）")(), cnt, defaultScanMaxCandidates)
 				}
 				return tr("示例：http://192.168.1.1:8080/rtp/239.0.0.(1-254):5140 · 支持 (0-9)/(00-99)/(0-f)")()
-			}).Style(
-				s.FontSize(11.5),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-			).TooltipTruncated()
+			}).Style(s.FontSize(11.5), s.SingleLine(true), a9DescriptionTextStyle()).TooltipTruncated()
 		})
 	})
 
@@ -1379,14 +1362,8 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 					return lucide.ChevronDown()
 				}
 				return lobeDisclosureChevron()()
-			}).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.TextColor(tk.TextSecondary)
-			}))
-			ui.Text(tr("高级选项")).Style(
-				s.FontSize(12.5),
-				s.FontWeight(s.Medium),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-			)
+			}).Style(s.FontSize(13), a9SecondaryTextStyle())
+			ui.Text(tr("高级选项")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), a9SecondaryTextStyle())
 		})
 		advBtn.OnClick(func() {
 			a.scanAdvancedOpen = !a.scanAdvancedOpen
@@ -1394,9 +1371,15 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 		})
 
 		ui.Show(sc.advancedOpen, func() {
-			layout.Block(layout.BlockProps{
-				Variant: layout.BlockOutlined,
-			}).Style(
+			compactVal := func(cVal, wideVal float32) func() float32 {
+				return func() float32 {
+					if compact() {
+						return cVal
+					}
+					return wideVal
+				}
+			}
+			layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
 				s.Width(s.Fill),
 				s.Padding(func() s.Edges {
 					pad := float32(12)
@@ -1405,23 +1388,11 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 					}
 					return s.Edges{Top: pad, Right: 14, Bottom: pad, Left: 14}
 				}),
-				s.Gap(func() float32 {
-					if compact() {
-						return 6
-					}
-					return 10
-				}),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
+				s.Gap(compactVal(6, 10)),
+				a9RadiusStyle(),
 			).Children(func() {
 				fields := ui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Start),
-					s.Gap(func() float32 {
-						if compact() {
-							return 6
-						}
-						return 12
-					}),
+					s.Width(s.Fill), s.Align(s.Start), s.Gap(compactVal(6, 12)),
 					s.Direction(func() s.Axis {
 						if compact() {
 							return s.Vertical
@@ -1511,31 +1482,16 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 	}
 	header := func(key string, width float32) {
 		ui.Text(tr(key)).Style(
-			s.FontSize(11.5),
-			s.FontWeight(s.Semibold),
-			s.Width(width),
-			s.SingleLine(true),
-			s.NoShrink(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+			s.FontSize(11.5), s.FontWeight(s.Semibold), s.Width(width),
+			s.SingleLine(true), s.NoShrink(true), a9SecondaryTextStyle(),
 		)
 	}
-	layout.Block(layout.BlockProps{
-		Variant: layout.BlockOutlined,
-	}).Style(
-		s.Width(s.Fill),
-		s.Grow(1),
-		s.Shrink(1),
-		s.MinHeight(resultsMinHeight),
-		s.Overflow(s.Clip),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
+	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
+		s.Width(s.Fill), s.Grow(1), s.Shrink(1), s.MinHeight(resultsMinHeight), s.Overflow(s.Clip), a9RadiusLGStyle(),
 	).Children(func() {
 		// Table header row.
 		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(8, 12),
-			s.Gap(8),
-			s.Align(s.Center),
-			s.NoShrink(true),
+			s.Width(s.Fill), s.Padding(8, 12), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillQuaternary) }),
 		).Children(func() {
 			header("序号", 32)
@@ -1548,13 +1504,8 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 			ui.Show(func() bool { return !compact() }, func() { header("帧率", 46) })
 			header("延迟", 56)
 			ui.Text(tr("地址")).Style(
-				s.Font("monospace"),
-				s.FontSize(11.5),
-				s.FontWeight(s.Semibold),
-				s.Grow(1),
-				s.MinWidth(0),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+				s.Font("monospace"), s.FontSize(11.5), s.FontWeight(s.Semibold),
+				s.Grow(1), s.MinWidth(0), s.SingleLine(true), a9SecondaryTextStyle(),
 			)
 			ui.Box().Style(s.Width(playWidth), s.NoShrink(true))
 		})
@@ -1562,11 +1513,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 
 		ui.Show(func() bool { return len(sc.results.Get()) == 0 }, func() {
 			ui.Column().Style(
-				s.Width(s.Fill),
-				s.Grow(1),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Padding(24),
+				s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Padding(24),
 			).Children(func() {
 				ui.Text(func() string {
 					switch {
@@ -1576,9 +1523,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 						return tr("未发现可用频道")()
 					}
 					return tr("输入包含区间表达式的地址并点击「开始扫描」")()
-				}).Style(s.FontSize(13), theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.TextColor(tk.TextDescription)
-				}))
+				}).Style(s.FontSize(13), a9DescriptionTextStyle())
 			})
 		}, func() {
 			// Virtual list: only the rows in view are built, so thousands of scan hits
@@ -1640,40 +1585,21 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 				ui.Text(func() string {
 					found, failed, total := scanSignalCounters(sc)
 					return scanSummaryText(string(w.appearance.resolvedLang.Get()), found, failed, total)
-				}).Style(
-					s.FontSize(12),
-					s.Grow(1),
-					s.MinWidth(0),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-				)
+				}).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0), a9DescriptionTextStyle())
 			})
 			ui.Show(func() bool { return len(sc.results.Get()) > 0 && !sc.running.Get() }, func() {
-				action.Button(tr("导出 M3U"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Key("scan-export").Disabled(sc.exporting).OnClick(a.exportScanResultsM3UAsync)
+				footerBtn := func(labelKey, key string, variant action.ButtonVariant, disabled *ui.Signal[bool], onClick func()) {
+					action.Button(tr(labelKey), action.ButtonProps{Variant: variant, Size: theme.Small}).
+						Key(key).Disabled(disabled).OnClick(onClick)
+				}
+				footerBtn("导出 M3U", "scan-export", action.Default, sc.exporting, a.exportScanResultsM3UAsync)
 				ui.Show(func() bool { return maxHeight.Get() >= 1080 }, func() {
-					action.Button(tr("仅 1080P+"), action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).Key("scan-add-1080").Disabled(sc.saving).OnClick(func() {
-						a.saveScanResultsAsConfig(1080, "1080P+")
-					})
+					footerBtn("仅 1080P+", "scan-add-1080", action.Default, sc.saving, func() { a.saveScanResultsAsConfig(1080, "1080P+") })
 				})
 				ui.Show(func() bool { return maxHeight.Get() >= 2160 }, func() {
-					action.Button(tr("仅 4K+"), action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).Key("scan-add-4k").Disabled(sc.saving).OnClick(func() {
-						a.saveScanResultsAsConfig(2160, "4K+")
-					})
+					footerBtn("仅 4K+", "scan-add-4k", action.Default, sc.saving, func() { a.saveScanResultsAsConfig(2160, "4K+") })
 				})
-				action.Button(tr("全部添加"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).Key("scan-add-all").Disabled(sc.saving).OnClick(func() {
-					a.saveScanResultsAsConfig(0, trText("全部"))
-				})
+				footerBtn("全部添加", "scan-add-all", action.Primary, sc.saving, func() { a.saveScanResultsAsConfig(0, trText("全部")) })
 			})
 		})
 	})
@@ -1695,92 +1621,39 @@ func (a *app) renderScanResultRow(w *windowSignals, r scan.Result, row ui.ListRo
 			layout.Divider(layout.DividerProps{})
 		})
 		ui.Row().Key("scan-hit-"+indexKey).Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Gap(8),
-			s.Padding(7, 12),
-			theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Hover(s.Background(tk.FillQuaternary))
-			}),
+			s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(7, 12),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Hover(s.Background(tk.FillQuaternary)) }),
 		).Children(func() {
+			cell := func(text string, width float32) {
+				ui.Text(text).Style(s.FontSize(11.5), s.Width(width), s.SingleLine(true), s.NoShrink(true), a9SecondaryTextStyle())
+			}
 			ui.Text(func() string { return fmt.Sprintf("%02d", row.Index()+1) }).Style(
-				s.FontSize(12),
-				s.Font("monospace"),
-				s.Width(32),
-				s.SingleLine(true),
-				s.NoShrink(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				s.FontSize(12), s.Font("monospace"), s.Width(32), s.SingleLine(true), s.NoShrink(true), a9DescriptionTextStyle(),
 			)
 			ui.Show(showName, func() {
 				nameEl = ui.Text(r.Candidate.Name).Style(
-					s.FontSize(12.5),
-					s.FontWeight(s.Medium),
-					s.Width(96),
-					s.SingleLine(true),
-					s.NoShrink(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+					s.FontSize(12.5), s.FontWeight(s.Medium), s.Width(96), s.SingleLine(true), s.NoShrink(true), a9PrimaryTextStyle(),
 				)
 			})
-			ui.Show(func() bool { return !compact() }, func() {
-				ui.Text(codec).Style(
-					s.FontSize(11.5),
-					s.Width(56),
-					s.SingleLine(true),
-					s.NoShrink(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-				)
-			})
-			ui.Show(showAudio, func() {
-				ui.Text(audio).Style(
-					s.FontSize(11.5),
-					s.Width(56),
-					s.SingleLine(true),
-					s.NoShrink(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-				)
-			})
+			ui.Show(func() bool { return !compact() }, func() { cell(codec, 56) })
+			ui.Show(showAudio, func() { cell(audio, 56) })
 			ui.Box().Style(s.Width(76), s.NoShrink(true)).Children(func() {
 				if r.Meta.DPI != "" {
 					lobeTag(r.Meta.DPI, display.TagInfo, display.TagFilled)
 				} else {
-					ui.Text(res).Style(
-						s.FontSize(11.5),
-						s.SingleLine(true),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-					)
+					ui.Text(res).Style(s.FontSize(11.5), s.SingleLine(true), a9SecondaryTextStyle())
 				}
 			})
-			ui.Show(func() bool { return !compact() }, func() {
-				ui.Text(fps).Style(
-					s.FontSize(11.5),
-					s.Width(46),
-					s.SingleLine(true),
-					s.NoShrink(true),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-				)
-			})
-			ui.Text(lat).Style(
-				s.FontSize(11.5),
-				s.Width(56),
-				s.SingleLine(true),
-				s.NoShrink(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
-			)
+			ui.Show(func() bool { return !compact() }, func() { cell(fps, 46) })
+			cell(lat, 56)
 			urlEl = ui.Text(redactDisplayURL(r.Candidate.URL)).Style(
-				s.Font("monospace"),
-				s.FontSize(11.5),
-				s.Grow(1),
-				s.MinWidth(0),
-				s.SingleLine(true),
-				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				s.Font("monospace"), s.FontSize(11.5), s.Grow(1), s.MinWidth(0), s.SingleLine(true), a9DescriptionTextStyle(),
 			)
 			if scanRowTextEls != nil {
 				scanRowTextEls(r.Candidate.Index, nameEl, urlEl)
 			}
-			action.Button(tr("试播"), action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Key("scan-play-"+indexKey).Style(s.Width(playWidth), s.NoShrink(true)).OnClick(func() {
+			action.Button(tr("试播"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}).
+				Key("scan-play-"+indexKey).Style(s.Width(playWidth), s.NoShrink(true)).OnClick(func() {
 				ch := a.scanResultChannel(r)
 				a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
 			})

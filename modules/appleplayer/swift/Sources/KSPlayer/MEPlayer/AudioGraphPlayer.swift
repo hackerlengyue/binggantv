@@ -11,20 +11,8 @@ import CoreAudio
 import Foundation
 import os
 
-public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
-    /// Resolved from the graph during `init`. The `AudioDynamicsProcessor`
-    /// requirement is non-optional, so the getter is the only place that has to
-    /// deal with a graph that failed to build: it traps only if dynamics
-    /// processing is actually used on such a player, never during `init`,
-    /// `prepare` or gain changes.
+public final class AudioGraphPlayer: AudioOutput {
     private var dynamicsProcessorUnit: AudioUnit?
-
-    public var audioUnitForDynamicsProcessor: AudioUnit {
-        guard let dynamicsProcessorUnit else {
-            fatalError("AudioGraphPlayer: the dynamics processor node is unavailable because the audio graph failed to build")
-        }
-        return dynamicsProcessorUnit
-    }
 
     /// nil when Core Audio could not create the graph. Every lifecycle
     /// operation then degrades to a no-op instead of trapping.
@@ -252,16 +240,7 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         defer { lifecycleLock.unlock() }
         guard let mixer = audioUnitForMixer else { return 0 }
         var value = AudioUnitParameterValue(0)
-        #if os(macOS)
         AudioUnitGetParameter(mixer, kStereoMixerParam_Volume, kAudioUnitScope_Input, 0, &value)
-        #else
-        AudioUnitGetParameter(mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Input, 0, &value)
-        var enabled = AudioUnitParameterValue(0)
-        AudioUnitGetParameter(mixer, kMultiChannelMixerParam_Enable, kAudioUnitScope_Input, 0, &enabled)
-        if enabled == 0 {
-            value = 0
-        }
-        #endif
         return value
     }
 
@@ -272,15 +251,8 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
     }
 
     private static func applyGain(_ state: GainState, to mixer: AudioUnit) {
-        #if os(macOS)
         // The stereo mixer has no separate mute parameter: muting means gain 0.
         AudioUnitSetParameter(mixer, kStereoMixerParam_Volume, kAudioUnitScope_Input, 0, state.isMuted ? 0 : state.volume, 0)
-        #else
-        // The multi-channel mixer mutes through `Enable`, so the volume slider
-        // keeps its own value independently.
-        AudioUnitSetParameter(mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Input, 0, state.volume, 0)
-        AudioUnitSetParameter(mixer, kMultiChannelMixerParam_Enable, kAudioUnitScope_Input, 0, state.isMuted ? 0 : 1, 0)
-        #endif
     }
 
     public init() {
@@ -302,19 +274,11 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         var descriptionForMixer = AudioComponentDescription()
         descriptionForMixer.componentType = kAudioUnitType_Mixer
         descriptionForMixer.componentManufacturer = kAudioUnitManufacturer_Apple
-        #if os(macOS)
         descriptionForMixer.componentSubType = kAudioUnitSubType_StereoMixer
-        #else
-        descriptionForMixer.componentSubType = kAudioUnitSubType_MultiChannelMixer
-        #endif
         var descriptionForOutput = AudioComponentDescription()
         descriptionForOutput.componentType = kAudioUnitType_Output
         descriptionForOutput.componentManufacturer = kAudioUnitManufacturer_Apple
-        #if os(macOS)
         descriptionForOutput.componentSubType = kAudioUnitSubType_DefaultOutput
-        #else
-        descriptionForOutput.componentSubType = kAudioUnitSubType_RemoteIO
-        #endif
         var nodeForTimePitch = AUNode()
         var nodeForDynamicsProcessor = AUNode()
         var nodeForMixer = AUNode()
@@ -364,9 +328,6 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
                                  &value,
                                  UInt32(MemoryLayout<UInt32>.size))
         }
-        #if !os(macOS)
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
-        #endif
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
@@ -417,10 +378,6 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         // Preserve a pending frame that already matches `audioFormat` so the
         // triggering frame of a format change is rendered instead of dropped.
         resetRender(publishingFormat: nil, preservingFrameWithFormat: audioFormat)
-        #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
-        KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
-        #endif
         if configureFormatLocked(audioFormat), initializeGraphLocked() {
             publishFormatLocked(audioFormat)
             applyStoredGainLocked()
@@ -756,9 +713,6 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         defer { lifecycleLock.unlock() }
         guard let resume = stopGraphIfRunningLocked() else { return }
         resetRenderBuffer()
-        #if !os(macOS)
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
-        #endif
         if resume { playLocked() }
     }
 

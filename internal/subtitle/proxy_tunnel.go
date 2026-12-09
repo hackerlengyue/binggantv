@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"binggantv/internal/netx"
 )
 
 // asrTunnelRequestContextKey carries the cancellation-bearing request context
@@ -318,119 +320,29 @@ func asrProxyConnectResponse(reader *bufio.Reader) error {
 // address: a DOMAINNAME request is never sent, so the proxy cannot resolve the
 // origin to a different (private) address.
 func asrSOCKS5Tunnel(conn net.Conn, proxy *url.URL, ip netip.Addr, port string) error {
-	const (
-		socksVersion   = 0x05
-		authNone       = 0x00
-		authUserPass   = 0x02
-		authNoAccept   = 0xff
-		cmdConnect     = 0x01
-		atypIPv4       = 0x01
-		atypIPv6       = 0x04
-		authVersion    = 0x01
-		maxCredentials = 255
-	)
 	portNumber, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || portNumber == 0 {
 		return fmt.Errorf("模型下载代理端口无效：%q", port)
+	}
+	if !ip.IsValid() {
+		return errors.New("模型下载 SOCKS5 目标地址无效")
 	}
 	username, password := "", ""
 	hasAuth := proxy.User != nil
 	if hasAuth {
 		username = proxy.User.Username()
 		password, _ = proxy.User.Password()
-		if len(username) > maxCredentials || len(password) > maxCredentials {
+		if len(username) > 255 || len(password) > 255 {
 			return errors.New("模型下载 SOCKS5 代理凭据过长")
 		}
 	}
-	greeting := []byte{socksVersion, 0x01, authNone}
-	if hasAuth {
-		greeting = []byte{socksVersion, 0x02, authNone, authUserPass}
-	}
-	if _, err := conn.Write(greeting); err != nil {
-		return fmt.Errorf("模型下载 SOCKS5 握手失败：%w", err)
-	}
-	var choice [2]byte
-	if _, err := io.ReadFull(conn, choice[:]); err != nil {
-		return fmt.Errorf("模型下载 SOCKS5 握手失败：%w", err)
-	}
-	if choice[0] != socksVersion {
-		return fmt.Errorf("模型下载 SOCKS5 代理版本不受支持：%d", choice[0])
-	}
-	switch choice[1] {
-	case authNone:
-	case authUserPass:
-		if !hasAuth {
-			return errors.New("模型下载 SOCKS5 代理要求认证，但代理地址未配置凭据")
-		}
-		auth := []byte{authVersion, byte(len(username))}
-		auth = append(auth, username...)
-		auth = append(auth, byte(len(password)))
-		auth = append(auth, password...)
-		if _, err := conn.Write(auth); err != nil {
-			return fmt.Errorf("模型下载 SOCKS5 认证失败：%w", err)
-		}
-		var result [2]byte
-		if _, err := io.ReadFull(conn, result[:]); err != nil {
-			return fmt.Errorf("模型下载 SOCKS5 认证失败：%w", err)
-		}
-		// RFC 1929 §2: the subnegotiation reply must carry VER=0x01. Checking
-		// only the status byte would accept a non-conforming 0x00 0x00 reply
-		// and proceed to CONNECT.
-		if result[0] != authVersion {
-			return fmt.Errorf("模型下载 SOCKS5 认证应答版本不受支持：%d", result[0])
-		}
-		if result[1] != 0x00 {
-			return errors.New("模型下载 SOCKS5 代理认证被拒绝")
-		}
-	case authNoAccept:
-		return errors.New("模型下载 SOCKS5 代理不接受所支持的认证方式")
-	default:
-		return fmt.Errorf("模型下载 SOCKS5 代理选择了不支持的认证方式：%d", choice[1])
-	}
-	var address []byte
-	if ip.Is4() {
-		address = append([]byte{atypIPv4}, ip.AsSlice()...)
-	} else if ip.Is6() {
-		address = append([]byte{atypIPv6}, ip.AsSlice()...)
-	} else {
-		return errors.New("模型下载 SOCKS5 目标地址无效")
-	}
-	request := []byte{socksVersion, cmdConnect, 0x00}
-	request = append(request, address...)
-	request = append(request, byte(portNumber>>8), byte(portNumber))
-	if _, err := conn.Write(request); err != nil {
-		return fmt.Errorf("模型下载 SOCKS5 CONNECT 失败：%w", err)
-	}
-	// VER, REP, RSV, ATYP, BND.ADDR, BND.PORT
-	var reply [4]byte
-	if _, err := io.ReadFull(conn, reply[:]); err != nil {
-		return fmt.Errorf("模型下载 SOCKS5 CONNECT 失败：%w", err)
-	}
-	if reply[0] != socksVersion {
-		return fmt.Errorf("模型下载 SOCKS5 代理应答版本不受支持：%d", reply[0])
-	}
-	if reply[1] != 0x00 {
-		return fmt.Errorf("模型下载 SOCKS5 CONNECT 被拒绝：代码 %d", reply[1])
-	}
-	addressLength := 0
-	switch reply[3] {
-	case atypIPv4:
-		addressLength = net.IPv4len
-	case atypIPv6:
-		addressLength = net.IPv6len
-	case 0x03:
-		var domainLength [1]byte
-		if _, err := io.ReadFull(conn, domainLength[:]); err != nil {
-			return fmt.Errorf("模型下载 SOCKS5 CONNECT 失败：%w", err)
-		}
-		addressLength = int(domainLength[0])
-	default:
-		return fmt.Errorf("模型下载 SOCKS5 代理应答地址类型不受支持：%d", reply[3])
-	}
-	if _, err := io.CopyN(io.Discard, conn, int64(addressLength)+2); err != nil {
-		return fmt.Errorf("模型下载 SOCKS5 CONNECT 失败：%w", err)
-	}
-	return nil
+	return netx.HandshakeSOCKS5(conn, netx.SOCKS5HandshakeConfig{
+		HasAuth:    hasAuth,
+		Username:   username,
+		Password:   password,
+		TargetIP:   ip,
+		TargetPort: uint16(portNumber),
+	})
 }
 
 // asrBufferedConn preserves bytes a CONNECT proxy sent after its response

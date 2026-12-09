@@ -6,9 +6,7 @@
 //
 
 import AVFoundation
-#if os(macOS)
 import Darwin
-#endif
 import FFmpegKit
 import Libavcodec
 import Libavfilter
@@ -1866,7 +1864,16 @@ extension MEPlayerItem: CodecCapacityDelegate {
             liveAudioSilentSince = nil
         } else if !audioTrack.isEndOfFile, videoHasData {
             let now = CACurrentMediaTime()
-            if let since = liveAudioSilentSince {
+            let videoNearSaturation = videoTrack.frameCount >= 2 && (
+                videoTrack.isPacketQueueApproachingCapacity ||
+                    (options.maxBufferDuration.isFinite && options.maxBufferDuration > 0 && videoTrack.loadedTime >= options.maxBufferDuration)
+            )
+            if videoNearSaturation {
+                ignoreAudio = true
+                if liveAudioSilentSince == nil {
+                    liveAudioSilentSince = now
+                }
+            } else if let since = liveAudioSilentSince {
                 ignoreAudio = isAudioIgnoredForBuffering || now - since >= 3.0
             } else {
                 liveAudioSilentSince = now
@@ -2204,14 +2211,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     }
 
     public func getAudioOutputRender() -> AudioFrame? {
-        if let frame = audioTrack?.getOutputRender() {
-            SubtitleModel.audioRecognizes.first {
-                $0.isEnabled
-            }?.append(frame: frame)
-            return frame
-        } else {
-            return nil
-        }
+        audioTrack?.getOutputRender()
     }
 }
 
@@ -2288,7 +2288,7 @@ struct HLSPresentationTimeline {
     private var latestMediaPresentation: CMTime?
     private var subtitleOffsets: [Int32: CMTime] = [:]
     private var lastSubtitleRawTimestamp: [Int32: CMTime] = [:]
-    private var pendingSubtitles: [PendingSubtitle] = []
+    private var pendingSubtitles = HeadIndexDeque<PendingSubtitle>()
     private var end: CMTime?
     /// Playlist-relative positions of the `#EXT-X-DISCONTINUITY` tags
     /// (`#EXTINF` sum), in playback order.
@@ -2459,8 +2459,9 @@ struct HLSPresentationTimeline {
             return [(packet, mapped)]
         }
         var flushed: [(Packet, PacketOffset)] = []
-        if pendingSubtitles.count >= Self.maxPendingSubtitles {
-            let oldest = pendingSubtitles.removeFirst()
+        if pendingSubtitles.count >= Self.maxPendingSubtitles,
+           let oldest = pendingSubtitles.popFirst()
+        {
             let mapped = applySubtitle(timestamp: oldest.timestamp, stream: oldest.streamIndex)
             flushed.append((oldest.packet, mapped))
         }
@@ -2480,8 +2481,7 @@ struct HLSPresentationTimeline {
     mutating func drainReadyPendingSubtitles(offsetChanged: Bool) -> [(Packet, PacketOffset)] {
         guard !pendingSubtitles.isEmpty else { return [] }
         if offsetChanged {
-            let buffered = pendingSubtitles
-            pendingSubtitles.removeAll()
+            let buffered = pendingSubtitles.drainAll()
             return buffered.map { entry in
                 let allowPreviousEpochFallback: Bool
                 if entry.wasBackwardAtArrival,
@@ -2506,12 +2506,12 @@ struct HLSPresentationTimeline {
         guard mediaSeconds.isFinite else { return [] }
         let nextBoundary = nextScheduledBoundaryPresentation()
         var ready: [(Packet, PacketOffset)] = []
-        var remaining: [PendingSubtitle] = []
+        var remaining = HeadIndexDeque<PendingSubtitle>()
         var blockedStreams = Set<Int32>()
-        for entry in pendingSubtitles {
+        pendingSubtitles.forEachElement { entry in
             if blockedStreams.contains(entry.streamIndex) {
                 remaining.append(entry)
-                continue
+                return
             }
             let elapsed = mediaSeconds - entry.deferredAtMediaSeconds
             let waitingForScheduledBoundary: Bool
@@ -2538,8 +2538,7 @@ struct HLSPresentationTimeline {
     /// (called before EOF or seamless-loop rewind so final cues are never lost).
     mutating func drainAllPendingSubtitles() -> [(Packet, PacketOffset)] {
         guard !pendingSubtitles.isEmpty else { return [] }
-        let buffered = pendingSubtitles
-        pendingSubtitles.removeAll()
+        let buffered = pendingSubtitles.drainAll()
         return buffered.map { entry in
             let mapped = applySubtitle(timestamp: entry.timestamp, stream: entry.streamIndex)
             return (entry.packet, mapped)
@@ -2870,11 +2869,15 @@ final class HLSIOOpenTracker: @unchecked Sendable {
     private struct TrackedContext {
         let pb: UnsafeMutablePointer<AVIOContext>
         let entry: HLSIOOpenEntry
+        let sequence: UInt64
     }
 
     private let lock = NSLock()
     private var entries = [HLSIOOpenEntry]()
     private var openContexts = [UInt: TrackedContext]()
+    private var openContextOrder = [(key: UInt, sequence: UInt64)]()
+    private var openContextOrderHead = 0
+    private var nextContextSequence: UInt64 = 0
     private var bufferedPlaylists = [String: HLSPlaylistFetch]()
     private var freshPlaylistKeys = Set<String>()
     private static let limit = 64
@@ -2884,6 +2887,8 @@ final class HLSIOOpenTracker: @unchecked Sendable {
         lock.withLock {
             entries.removeAll()
             openContexts.removeAll()
+            openContextOrder.removeAll()
+            openContextOrderHead = 0
             bufferedPlaylists.removeAll()
             freshPlaylistKeys.removeAll()
         }
@@ -2892,6 +2897,8 @@ final class HLSIOOpenTracker: @unchecked Sendable {
     func clearOpenContexts() {
         lock.withLock {
             openContexts.removeAll()
+            openContextOrder.removeAll()
+            openContextOrderHead = 0
         }
     }
 
@@ -2906,18 +2913,52 @@ final class HLSIOOpenTracker: @unchecked Sendable {
         let key = UInt(bitPattern: pb)
         let entry = HLSIOOpenEntry(requested: requested, resolved: resolved)
         lock.withLock {
-            if openContexts.count >= Self.limit {
-                openContexts.removeAll()
+            nextContextSequence &+= 1
+            let sequence = nextContextSequence
+            if openContexts[key] == nil {
+                while openContexts.count >= Self.limit {
+                    var evicted = false
+                    while openContextOrderHead < openContextOrder.count {
+                        let oldest = openContextOrder[openContextOrderHead]
+                        openContextOrderHead += 1
+                        if openContexts[oldest.key]?.sequence == oldest.sequence {
+                            openContexts.removeValue(forKey: oldest.key)
+                            evicted = true
+                            break
+                        }
+                    }
+                    if openContextOrderHead >= 64, openContextOrderHead * 2 >= openContextOrder.count {
+                        openContextOrder.removeFirst(openContextOrderHead)
+                        openContextOrderHead = 0
+                    }
+                    if !evicted {
+                        if let oldestKey = openContexts.min(by: { $0.value.sequence < $1.value.sequence })?.key {
+                            openContexts.removeValue(forKey: oldestKey)
+                        } else {
+                            break
+                        }
+                    }
+                }
             }
-            openContexts[key] = TrackedContext(pb: pb, entry: entry)
+            openContexts[key] = TrackedContext(pb: pb, entry: entry, sequence: sequence)
+            openContextOrder.append((key: key, sequence: sequence))
         }
     }
 
     func takeOpenContext(_ pb: UnsafeMutablePointer<AVIOContext>) -> HLSIOOpenEntry? {
         let key = UInt(bitPattern: pb)
         return lock.withLock {
-            openContexts.removeValue(forKey: key)?.entry
+            let entry = openContexts.removeValue(forKey: key)?.entry
+            if openContexts.isEmpty {
+                openContextOrder.removeAll()
+                openContextOrderHead = 0
+            }
+            return entry
         }
+    }
+
+    var openContextCountForTesting: Int {
+        lock.withLock { openContexts.count }
     }
 
     func recordBufferedPlaylist(_ text: String, entry: HLSIOOpenEntry, base: URL) {
@@ -3562,7 +3603,6 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
                 trustAnchors = nil
             }
             if let path = format["cert_file"] as? String, !path.isEmpty {
-                #if os(macOS)
                 let keyPath = (format["key_file"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path
                 let certificates = Self.certificates(at: path)
                 guard let certificate = certificates.first,
@@ -3572,9 +3612,6 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
                       let keys = imported as? [SecKey], let privateKey = keys.first,
                       let identity = Self.makeIdentity(certificate: certificate, privateKey: privateKey) else { return nil }
                 clientCredential = URLCredential(identity: identity, certificates: certificates, persistence: .forSession)
-                #else
-                return nil
-                #endif
             } else {
                 clientCredential = nil
             }
@@ -3584,7 +3621,6 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
         }
     }
 
-    #if os(macOS)
     private static func makeIdentity(certificate: SecCertificate, privateKey: SecKey) -> SecIdentity? {
         // SecIdentityCreate is exported by Security.framework since macOS 10.12
         // but is not declared in the macOS 15.5 SDK headers (Xcode 16.4).
@@ -3595,7 +3631,6 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
         let create = unsafeBitCast(sym, to: SecIdentityCreateFn.self)
         return create(nil, certificate, privateKey)?.takeRetainedValue()
     }
-    #endif
 
     private static func certificates(at path: String) -> [SecCertificate] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return [] }

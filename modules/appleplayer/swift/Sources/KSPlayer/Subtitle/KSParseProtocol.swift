@@ -4,16 +4,14 @@
 //
 //  Created by kintan on 2018/8/7.
 //
-import Foundation
-import SwiftUI
-#if !canImport(UIKit)
 import AppKit
-#else
-import UIKit
-#endif
+import Foundation
+import os
+import SwiftUI
 public protocol KSParseProtocol {
     func canParse(scanner: Scanner) -> Bool
     func parsePart(scanner: Scanner) -> SubtitlePart?
+    func parse(scanner: Scanner) -> [SubtitlePart]
 }
 
 public extension KSOptions {
@@ -35,14 +33,31 @@ public extension KSParseProtocol {
             }
             guard scanner.currentIndex > start else { break }
         }
-        groups = groups.enumerated().sorted { lhs, rhs in
-            if lhs.element.start != rhs.element.start {
-                return lhs.element.start < rhs.element.start
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        return sortSubtitlePartsByStart(groups)
+    }
+}
+
+private func sortSubtitlePartsByStart(_ groups: [SubtitlePart]) -> [SubtitlePart] {
+    guard groups.count > 1 else { return groups }
+    var alreadySorted = true
+    var prev = groups[0].start
+    for i in 1 ..< groups.count {
+        let cur = groups[i].start
+        if cur < prev {
+            alreadySorted = false
+            break
+        }
+        prev = cur
+    }
+    if alreadySorted {
         return groups
     }
+    return groups.enumerated().sorted { lhs, rhs in
+        if lhs.element.start != rhs.element.start {
+            return lhs.element.start < rhs.element.start
+        }
+        return lhs.offset < rhs.offset
+    }.map(\.element)
 }
 
 public class AssParse: KSParseProtocol {
@@ -56,8 +71,57 @@ public class AssParse: KSParseProtocol {
 
     private var styleMap = [String: ASSStyle]()
     private static let defaultEventKeys = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
-    private var eventKeys = defaultEventKeys
+    private var eventKeys = defaultEventKeys {
+        didSet { rebuildEventLayout() }
+    }
+
+    private struct EventLayout {
+        var count: Int = 10
+        var layer: Int? = 0
+        var start: Int? = 1
+        var end: Int? = 2
+        var style: Int? = 3
+        var marginL: Int? = 5
+        var marginR: Int? = 6
+        var marginV: Int? = 7
+        var text: Int? = 9
+
+        init(keys: [String]) {
+            count = keys.count
+            layer = nil
+            start = nil
+            end = nil
+            style = nil
+            marginL = nil
+            marginR = nil
+            marginV = nil
+            text = nil
+            for (index, key) in keys.enumerated() {
+                switch key {
+                case "layer": layer = index
+                case "start": start = index
+                case "end": end = index
+                case "style": style = index
+                case "marginl": marginL = index
+                case "marginr": marginR = index
+                case "marginv": marginV = index
+                case "text": text = index
+                default: break
+                }
+            }
+        }
+    }
+
+    private var dialogueLayout = EventLayout(keys: defaultEventKeys)
+    private var rectangleLayout = EventLayout(keys: ["readorder"] + defaultEventKeys.filter { $0 != "start" && $0 != "end" })
     private var playResSize: CGSize?
+    private var resolvedPlayRes = TextPosition.defaultASSPlayRes
+
+    private func rebuildEventLayout() {
+        dialogueLayout = EventLayout(keys: eventKeys)
+        let filtered = eventKeys.filter { $0 != "start" && $0 != "end" }
+        rectangleLayout = EventLayout(keys: ["readorder"] + filtered)
+    }
 
     public func canParse(scanner: Scanner) -> Bool {
         styleMap.removeAll()
@@ -142,6 +206,7 @@ public class AssParse: KSParseProtocol {
                     eventKeys = keys
                     sawEventFormat = true
                     playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+                    resolvedPlayRes = playResSize ?? TextPosition.defaultASSPlayRes
                     return true
                 } else if lowercasedLine.hasPrefix("dialogue:") ||
                     lowercasedLine.hasPrefix("comment:") ||
@@ -153,6 +218,7 @@ public class AssParse: KSParseProtocol {
                     scanner.currentIndex = start
                     sawEventLine = true
                     playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+                    resolvedPlayRes = playResSize ?? TextPosition.defaultASSPlayRes
                     return true
                 }
             case .other:
@@ -160,6 +226,7 @@ public class AssParse: KSParseProtocol {
             }
         }
         playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+        resolvedPlayRes = playResSize ?? TextPosition.defaultASSPlayRes
         return sawStyleFormat || sawEventFormat || sawEventLine
     }
 
@@ -191,12 +258,30 @@ public class AssParse: KSParseProtocol {
 
     // FFmpeg ASS rectangles omit the Dialogue prefix and packet timestamps,
     // replacing Start/End with a leading ReadOrder field.
+    public func parse(scanner: Scanner) -> [SubtitlePart] {
+        let source = scanner.string
+        var cursor = scanner.currentIndex
+        var groups = [SubtitlePart]()
+        while cursor < source.endIndex {
+            let line = nextSubtitleLine(in: source, from: &cursor)
+            if let part = parseASSLine(line) {
+                groups.append(part)
+            }
+        }
+        scanner.currentIndex = cursor
+        return sortSubtitlePartsByStart(groups)
+    }
+
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        var line = scanner.scanSubtitleLine().drop(while: { $0.isWhitespace })
+        parseASSLine(scanner.scanSubtitleLine()[...])
+    }
+
+    private func parseASSLine(_ rawLine: Substring) -> SubtitlePart? {
+        var line = rawLine.drop(while: { $0.isWhitespace })
         guard !line.isEmpty else { return nil }
-        let isDialogue = line.prefix("Dialogue:".count).lowercased() == "dialogue:"
+        let isDialogue = hasASCIIPrefixCaseInsensitive(line.utf8, "dialogue:")
         if isDialogue {
-            line = line.dropFirst("Dialogue:".count)
+            line = line.dropFirst(9)
         } else if line.hasPrefix(";") || line.hasPrefix("[") {
             return nil
         } else if let colon = line.firstIndex(of: ":"),
@@ -208,24 +293,19 @@ public class AssParse: KSParseProtocol {
             // at t=0; only Dialogue (and prefix-free libass rectangles) render.
             return nil
         }
-        let keys: [String]
-        if isDialogue {
-            keys = eventKeys
-        } else {
-            let filtered = eventKeys.filter { $0 != "start" && $0 != "end" }
-            keys = ["readorder"] + filtered
-        }
-        guard !keys.isEmpty else { return nil }
-        let values = line.split(separator: ",", maxSplits: keys.count - 1, omittingEmptySubsequences: false)
-        var dic = [String: String]()
-        for (key, value) in zip(keys, values) {
-            dic[key] = String(value.drop(while: { $0.isWhitespace }))
+        let layout = isDialogue ? dialogueLayout : rectangleLayout
+        guard layout.count > 0 else { return nil }
+        let values = line.split(separator: ",", maxSplits: layout.count - 1, omittingEmptySubsequences: false)
+        @inline(__always)
+        func field(_ index: Int?) -> Substring? {
+            guard let index, index < values.count else { return nil }
+            return values[index].drop(while: { $0.isWhitespace })
         }
         let start: TimeInterval
         let end: TimeInterval
-        if let startString = dic["start"], let endString = dic["end"] {
-            start = startString.parseDuration()
-            end = endString.parseDuration()
+        if let startField = field(layout.start), let endField = field(layout.end) {
+            start = parseDurationASCII(startField.utf8) ?? String(startField).parseDuration()
+            end = parseDurationASCII(endField.utf8) ?? String(endField).parseDuration()
         } else {
             if isDialogue {
                 return nil
@@ -236,32 +316,35 @@ public class AssParse: KSParseProtocol {
         }
         var attributes: [NSAttributedString.Key: Any]?
         var textPosition: TextPosition
-        if let assStyle = resolveStyle(named: dic["style"]) {
+        if let assStyle = resolveStyle(named: field(layout.style).map(String.init)) {
             attributes = assStyle.attrs
             textPosition = assStyle.textPosition
         } else {
             textPosition = TextPosition()
         }
-        textPosition.playRes = TextPosition.resolvedASSPlayRes(playResSize)
-        if let layerRaw = dic["layer"]?.trimmingCharacters(in: .whitespaces),
-           let layer = Int(layerRaw)
+        textPosition.playRes = resolvedPlayRes
+        if let layerField = field(layout.layer),
+           let layer = Int(trimASCIIWhitespace(layerField))
         {
             textPosition.layer = layer
         }
-        if let marginL = assMargin(dic["marginl"], inheritsOnZero: true) {
+        if let marginL = field(layout.marginL).flatMap({ assMargin(String($0), inheritsOnZero: true) }) {
             textPosition.leftMargin = marginL
         }
-        if let marginR = assMargin(dic["marginr"], inheritsOnZero: true) {
+        if let marginR = field(layout.marginR).flatMap({ assMargin(String($0), inheritsOnZero: true) }) {
             textPosition.rightMargin = marginR
         }
-        if let marginV = assMargin(dic["marginv"], inheritsOnZero: true) {
+        if let marginV = field(layout.marginV).flatMap({ assMargin(String($0), inheritsOnZero: true) }) {
             textPosition.verticalMargin = marginV
         }
-        guard var text = dic["text"] else {
+        guard let textField = field(layout.text) else {
             return nil
         }
-        text = text.replacingOccurrences(of: "\\N", with: "\n")
-        text = text.replacingOccurrences(of: "\\n", with: "\n")
+        var text = String(textField)
+        if text.utf8.contains(UInt8(ascii: "\\")) {
+            text = text.replacingOccurrences(of: "\\N", with: "\n")
+            text = text.replacingOccurrences(of: "\\n", with: "\n")
+        }
         let part = SubtitlePart(start, end, attributedString: text.build(textPosition: &textPosition, attributed: attributes))
         part.textPosition = textPosition
         return part
@@ -314,18 +397,11 @@ private func assBoldFont(_ font: UIFont, bold: Bool) -> UIFont {
     } else {
         traits.remove(.traitBold)
     }
-    #if canImport(UIKit)
-    guard let descriptor = font.fontDescriptor.withSymbolicTraits(traits) else {
-        return bold ? UIFont.boldSystemFont(ofSize: font.pointSize) : UIFont.systemFont(ofSize: font.pointSize)
-    }
-    return UIFont(descriptor: descriptor, size: font.pointSize)
-    #else
     let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
     guard let resolved = UIFont(descriptor: descriptor, size: font.pointSize) else {
         return bold ? UIFont.boldSystemFont(ofSize: font.pointSize) : UIFont.systemFont(ofSize: font.pointSize)
     }
     return resolved
-    #endif
 }
 
 // swiftlint:disable cyclomatic_complexity
@@ -353,32 +429,38 @@ extension String {
     }
 
     func splitStyle() -> [(String, String?)] {
-        let scanner = Scanner(string: self)
-        scanner.charactersToBeSkipped = nil
+        guard utf8.contains(UInt8(ascii: "{")) else {
+            return isEmpty ? [] : [(self, nil)]
+        }
         var result = [(String, String?)]()
         var style: String?
-        while !scanner.isAtEnd {
-            let start = scanner.currentIndex
-            if scanner.scanString("{") != nil {
-                let block = scanner.scanUpToString("}") ?? ""
-                _ = scanner.scanString("}")
+        var idx = startIndex
+        while idx < endIndex {
+            if self[idx] == "{" {
+                let blockStart = index(after: idx)
+                let blockEnd = self[blockStart...].firstIndex(of: "}") ?? endIndex
+                let block = self[blockStart ..< blockEnd]
+                idx = blockEnd < endIndex ? index(after: blockEnd) : endIndex
                 // Adjacent override blocks with no text between them apply
                 // together: `{\b1}{\i1}x` used to keep only the last block, so
                 // its bold was lost and later blocks could also clear earlier
                 // tags by replacing the style string.
                 if let existing = style {
-                    style = block.isEmpty ? existing : existing + "\\" + block
+                    if !block.isEmpty {
+                        style = existing + "\\" + block
+                    }
                 } else {
-                    style = block
+                    style = String(block)
                 }
-            } else if let text = scanner.scanUpToString("{") {
-                result.append((text, style))
+            } else {
+                let textEnd = self[idx...].firstIndex(of: "{") ?? endIndex
+                result.append((String(self[idx ..< textEnd]), style))
                 // Attribute state carries over through `attributes`, so the
                 // next block only needs its own tags; keeping them all would
                 // re-parse every earlier tag for each karaoke segment.
                 style = nil
+                idx = textEnd
             }
-            guard scanner.currentIndex > start else { break }
         }
         if let style {
             // Trailing override blocks (e.g. `Hello{\an8}`) carry line-level tags
@@ -412,7 +494,6 @@ extension String {
         var fontName: String?
         var fontSize: CGFloat?
         var bold: Bool?
-        let subStyleArr = style.components(separatedBy: "\\")
         var shadow = attributes[.shadow] as? NSShadow
         var shadowCopied = false
         func mutableShadow() -> NSShadow {
@@ -422,115 +503,106 @@ extension String {
             }
             return shadow!
         }
-        for item in subStyleArr {
-            let scanner = Scanner(string: item)
-            scanner.charactersToBeSkipped = nil
-            guard let head = scanner.scanCharacter() else { continue }
-            func rest() -> Substring {
-                item[scanner.currentIndex...]
-            }
+        for item in style.split(separator: "\\", omittingEmptySubsequences: true) {
+            guard let head = item.first else { continue }
+            let rest = item.dropFirst()
             // Match the whole tag name, not just its first letter: `\bord`
             // and `\blur` are not `\b` (they used to clear the bold state),
             // `\clip` is not `\c` (it cleared the colour), `\iclip` is
             // not `\i`, and `\alpha` is not `\a`.
             switch head {
             case "a":
-                if scanner.scanString("n") != nil {
-                    let token = scanner.scanUpToCharacters(from: .newlines)?
-                        .trimmingCharacters(in: .whitespaces) ?? ""
+                if rest.first == "n" {
+                    let token = trimWhitespace(upToNewline(rest.dropFirst()))
                     if token == "0" {
                         textPosition.verticalAlign = baseAlignment.0
                         textPosition.horizontalAlign = baseAlignment.1
                     } else {
-                        textPosition.ass(alignment: token)
+                        textPosition.ass(alignment: String(token))
                     }
                 } else {
-                    let trimmed = rest().trimmingCharacters(in: .whitespaces)
+                    let trimmed = trimWhitespace(rest)
                     if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber) {
                         if trimmed == "0" {
                             textPosition.verticalAlign = baseAlignment.0
                             textPosition.horizontalAlign = baseAlignment.1
                         } else {
-                            textPosition.ssa(alignment: trimmed)
+                            textPosition.ssa(alignment: String(trimmed))
                         }
                     }
                 }
             case "b":
-                let tail = rest()
                 // `\b` (bold/weight). `\bord`, `\blur` and `\be` continue with
                 // a letter and are handled (ignored) elsewhere.
-                if tail.isEmpty {
+                if rest.isEmpty {
                     bold = true
-                } else if tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true,
-                          let weight = scanner.scanDouble()
+                } else if isASSNumberStart(rest.first),
+                          let weight = scanLeadingDouble(rest)
                 {
                     bold = weight > 0
                 }
             case "c":
-                let tail = rest()
-                if tail.first == "&" || tail.first?.isHexDigit == true {
-                    let color = scanner.scanUpToCharacters(from: .newlines)?
-                        .trimmingCharacters(in: .whitespaces)
-                    attributes[.foregroundColor] = color.flatMap(UIColor.init(assColor:))
+                if rest.first == "&" || rest.first?.isHexDigit == true {
+                    let color = trimWhitespace(upToNewline(rest))
+                    attributes[.foregroundColor] = color.isEmpty ? nil : UIColor(assColor: String(color))
                 }
             case "f":
-                switch scanner.scanCharacter() {
+                guard let second = rest.first else { break }
+                let afterSecond = rest.dropFirst()
+                switch second {
                 case "n":
                     // Font names may contain spaces; trim only the edges.
-                    let name = scanner.scanUpToCharacters(from: .newlines)?
-                        .trimmingCharacters(in: .whitespaces) ?? ""
-                    fontName = name.isEmpty ? nil : name
+                    let name = trimWhitespace(upToNewline(afterSecond))
+                    fontName = name.isEmpty ? nil : String(name)
                 case "s":
-                    fontSize = scanner.scanDouble().flatMap(assFontSize)
+                    fontSize = scanLeadingDouble(afterSecond).flatMap(assFontSize)
                 default:
                     break
                 }
             case "i":
-                let tail = rest()
-                if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
-                    attributes[.obliqueness] = assClamped(scanner.scanDouble(), to: -4 ... 4)
+                if rest.isEmpty || isASSNumberStart(rest.first) {
+                    attributes[.obliqueness] = assClamped(scanLeadingDouble(rest), to: -4 ... 4)
                 }
             case "p":
-                if scanner.scanString("os(") != nil {
-                    let coords = scanner.scanUpToString(")")?.components(separatedBy: ",")
-                    if let coords, coords.count == 2,
-                       let rawX = Double(coords[0].trimmingCharacters(in: .whitespaces)),
-                       let rawY = Double(coords[1].trimmingCharacters(in: .whitespaces)),
-                       let x = assClamped(rawX, to: -16384 ... 16384),
-                       let y = assClamped(rawY, to: -16384 ... 16384)
-                    {
-                        textPosition.pos = CGPoint(x: x, y: y)
+                if rest.hasPrefix("os(") {
+                    let afterPos = rest.dropFirst(3)
+                    let payload = afterPos.firstIndex(of: ")").map { afterPos[..<$0] } ?? afterPos
+                    if let comma = payload.firstIndex(of: ",") {
+                        let firstPart = payload[..<comma]
+                        let secondPart = payload[payload.index(after: comma)...]
+                        if !secondPart.contains(","),
+                           let rawX = Double(trimWhitespace(firstPart)),
+                           let rawY = Double(trimWhitespace(secondPart)),
+                           let x = assClamped(rawX, to: -16384 ... 16384),
+                           let y = assClamped(rawY, to: -16384 ... 16384)
+                        {
+                            textPosition.pos = CGPoint(x: x, y: y)
+                        }
                     }
                 }
             case "s":
-                if scanner.scanString("had") != nil {
-                    if let size = assClamped(scanner.scanDouble(), to: 0 ... 100) {
+                if rest.hasPrefix("had") {
+                    if let size = assClamped(scanLeadingDouble(rest.dropFirst(3)), to: 0 ... 100) {
                         let copy = mutableShadow()
                         copy.shadowOffset = CGSize(width: size, height: size)
                         copy.shadowBlurRadius = size
                         attributes[.shadow] = copy
                     }
-                } else {
-                    let tail = rest()
-                    if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
-                        attributes[.strikethroughStyle] = scanner.scanInt()
-                    }
+                } else if rest.isEmpty || isASSNumberStart(rest.first) {
+                    attributes[.strikethroughStyle] = scanLeadingInt(rest)
                 }
             case "u":
-                let tail = rest()
-                if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
-                    attributes[.underlineStyle] = scanner.scanInt()
+                if rest.isEmpty || isASSNumberStart(rest.first) {
+                    attributes[.underlineStyle] = scanLeadingInt(rest)
                 }
             case "1", "2", "3", "4":
-                if scanner.scanString("c") != nil {
-                    let colorString = scanner.scanUpToCharacters(from: .newlines)?
-                        .trimmingCharacters(in: .whitespaces)
-                    let color = colorString.flatMap(UIColor.init(assColor:))
+                if rest.first == "c" {
+                    let colorString = trimWhitespace(upToNewline(rest.dropFirst()))
+                    let color = colorString.isEmpty ? nil : UIColor(assColor: String(colorString))
                     if head == "1" {
                         attributes[.foregroundColor] = color
                     } else if head == "2" {
-                        // 还不知道这个要设置到什么颜色上
-//                        attributes[.backgroundColor] = color
+                        // Secondary karaoke fill is unused for single-pass rendering.
                     } else if head == "3" {
                         attributes[.strokeColor] = color
                     } else if head == "4" {
@@ -551,31 +623,16 @@ extension String {
             // `\fn` alone must still change the face, keeping the inherited
             // size and active bold state; it used to require `\fs` and drop `\b1`.
             let size = fontSize ?? font?.pointSize ?? UIFont.systemFontSize
-            var resolved = UIFont(name: fontName, size: size) ?? UIFont.systemFont(ofSize: size)
-            if let effectiveBold = bold ?? activeBold {
-                resolved = assBoldFont(resolved, bold: effectiveBold)
-            }
-            attributes[.font] = resolved
+            let effectiveBold = bold ?? activeBold
+            attributes[.font] = ASSFontCache.resolveNamed(name: fontName, size: size, bold: effectiveBold)
         } else if let fontSize {
-            var resolved: UIFont
-            if let current = font {
-                #if canImport(UIKit)
-                resolved = UIFont(descriptor: current.fontDescriptor, size: fontSize)
-                #else
-                resolved = UIFont(descriptor: current.fontDescriptor, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
-                #endif
-            } else {
-                resolved = UIFont.systemFont(ofSize: fontSize)
-            }
-            if let effectiveBold = bold ?? activeBold {
-                resolved = assBoldFont(resolved, bold: effectiveBold)
-            }
-            attributes[.font] = resolved
+            let effectiveBold = bold ?? activeBold
+            attributes[.font] = ASSFontCache.resolveResized(current: font, size: fontSize, bold: effectiveBold)
         } else if let bold {
             if let font {
-                attributes[.font] = assBoldFont(font, bold: bold)
+                attributes[.font] = ASSFontCache.resolveBold(current: font, bold: bold)
             } else if bold {
-                attributes[.font] = UIFont.boldSystemFont(ofSize: UIFont.systemFontSize)
+                attributes[.font] = ASSFontCache.resolveSystemBold(size: UIFont.systemFontSize)
             }
         }
         return NSAttributedString(string: self, attributes: attributes)
@@ -597,11 +654,7 @@ public extension [String: String] {
             var font = UIFont(name: fontName, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
             if let degrees = fields["angle"].flatMap(Double.init), degrees.isFinite, degrees != 0 {
                 let radians = CGFloat(degrees.truncatingRemainder(dividingBy: 360) * (.pi / 180))
-                #if !canImport(UIKit)
                 let matrix = AffineTransform(rotationByRadians: radians)
-                #else
-                let matrix = CGAffineTransform(rotationAngle: radians)
-                #endif
                 let fontDescriptor = UIFontDescriptor(name: fontName, matrix: matrix)
                 font = UIFont(descriptor: fontDescriptor, size: fontSize) ?? font
             }
@@ -691,6 +744,10 @@ public class VTTParse: KSParseProtocol {
         }
     }
 
+    public func parse(scanner: Scanner) -> [SubtitlePart] {
+        parseTimedSubtitles(scanner: scanner, skipCommentBlocks: true)
+    }
+
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
         scanner.scanTimedSubtitle(skipCommentBlocks: true)
     }
@@ -705,9 +762,251 @@ public class SrtParse: KSParseProtocol {
         return result
     }
 
+    public func parse(scanner: Scanner) -> [SubtitlePart] {
+        parseTimedSubtitles(scanner: scanner, skipCommentBlocks: false)
+    }
+
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
         scanner.scanTimedSubtitle(skipCommentBlocks: false)
     }
+}
+
+private enum ASSFontCache {
+    private struct Key: Hashable {
+        let isNamed: Bool
+        let name: String
+        let sizeBits: UInt64
+        let bold: Int8
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var entries = [Key: UIFont]()
+    private static let maxEntries = 256
+
+    static func resolveNamed(name: String, size: CGFloat, bold: Bool?) -> UIFont {
+        let key = Key(isNamed: true, name: name, sizeBits: Double(size).bitPattern, bold: bold.map { $0 ? 1 : 0 } ?? -1)
+        if let cached = lookup(key) {
+            return cached
+        }
+        var resolved = UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size)
+        if let bold {
+            resolved = assBoldFont(resolved, bold: bold)
+        }
+        store(resolved, for: key)
+        return resolved
+    }
+
+    static func resolveResized(current: UIFont?, size: CGFloat, bold: Bool?) -> UIFont {
+        if let current, current.fontDescriptor.matrix != nil {
+            var resolved = UIFont(descriptor: current.fontDescriptor, size: size) ?? UIFont.systemFont(ofSize: size)
+            if let bold {
+                resolved = assBoldFont(resolved, bold: bold)
+            }
+            return resolved
+        }
+        let name = current?.fontName ?? ""
+        let key = Key(isNamed: false, name: name, sizeBits: Double(size).bitPattern, bold: bold.map { $0 ? 1 : 0 } ?? -1)
+        if let cached = lookup(key) {
+            return cached
+        }
+        var resolved: UIFont
+        if let current {
+            resolved = UIFont(descriptor: current.fontDescriptor, size: size) ?? UIFont.systemFont(ofSize: size)
+        } else {
+            resolved = UIFont.systemFont(ofSize: size)
+        }
+        if let bold {
+            resolved = assBoldFont(resolved, bold: bold)
+        }
+        store(resolved, for: key)
+        return resolved
+    }
+
+    static func resolveBold(current: UIFont, bold: Bool) -> UIFont {
+        if current.fontDescriptor.matrix != nil {
+            return assBoldFont(current, bold: bold)
+        }
+        let key = Key(isNamed: false, name: current.fontName, sizeBits: Double(current.pointSize).bitPattern, bold: bold ? 1 : 0)
+        if let cached = lookup(key) {
+            return cached
+        }
+        let resolved = assBoldFont(current, bold: bold)
+        store(resolved, for: key)
+        return resolved
+    }
+
+    static func resolveSystemBold(size: CGFloat) -> UIFont {
+        let key = Key(isNamed: false, name: "", sizeBits: Double(size).bitPattern, bold: 1)
+        if let cached = lookup(key) {
+            return cached
+        }
+        let resolved = UIFont.boldSystemFont(ofSize: size)
+        store(resolved, for: key)
+        return resolved
+    }
+
+    private static func lookup(_ key: Key) -> UIFont? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    private static func store(_ font: UIFont, for key: Key) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.count >= maxEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = font
+    }
+}
+
+private let subRipMarkupRegex = try! NSRegularExpression(
+    pattern: #"</?(?:b|i|u|s)>|<font(?:[ \t]+[^<>\n]*)?>|</font>"#, options: .caseInsensitive
+)
+private let webVTTMarkupRegex = try! NSRegularExpression(
+    pattern: #"</?(?:b|i|u|c|v|lang|ruby|rt)>|<(?:b|i|u|c|v|lang|ruby|rt)(?:\.[^\s.<>]+)*(?:[ \t]+[^<>\n]*)?>|<(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}>"#
+)
+
+@inline(__always)
+private func nextSubtitleLine(in source: String, from cursor: inout String.Index) -> Substring {
+    let utf8 = source.utf8
+    let start = cursor
+    let end = utf8.endIndex
+    var i = start
+    while i < end {
+        let b = utf8[i]
+        if b == 0x0A || b == 0x0D {
+            break
+        }
+        if b >= 0xC0, source[i].isNewline {
+            break
+        }
+        utf8.formIndex(after: &i)
+    }
+    let line = source[start ..< i]
+    if i < end {
+        let b = utf8[i]
+        if b == 0x0D {
+            let next = utf8.index(after: i)
+            if next < end, utf8[next] == 0x0A {
+                cursor = utf8.index(after: next)
+            } else {
+                cursor = next
+            }
+        } else if b == 0x0A {
+            cursor = utf8.index(after: i)
+        } else {
+            cursor = source.index(after: i)
+        }
+    } else {
+        cursor = i
+    }
+    return line
+}
+
+private func parseTimedSubtitles(scanner: Scanner, skipCommentBlocks: Bool) -> [SubtitlePart] {
+    let source = scanner.string
+    var cursor = scanner.currentIndex
+    var groups = [SubtitlePart]()
+    let endIndex = source.endIndex
+    while cursor < endIndex {
+        let headerLine = nextSubtitleLine(in: source, from: &cursor)
+        if skipCommentBlocks {
+            let trimmed = trimWhitespace(headerLine)
+            if trimmed == "NOTE" || trimmed.hasPrefix("NOTE ") || trimmed.hasPrefix("NOTE\t") {
+                while cursor < endIndex {
+                    let skipLine = nextSubtitleLine(in: source, from: &cursor)
+                    if skipLine.isEmpty { break }
+                }
+                continue
+            }
+        }
+        guard let arrowRange = findTimedArrow(in: headerLine) else { continue }
+        let startToken = trimWhitespace(headerLine[..<arrowRange.lowerBound])
+        guard startToken.utf8.contains(UInt8(ascii: ":")), startToken.first?.isNumber == true,
+              let endToken = firstWhitespaceToken(in: headerLine[arrowRange.upperBound...]),
+              endToken.utf8.contains(UInt8(ascii: ":")), endToken.first?.isNumber == true else { continue }
+
+        var firstLine: Substring?
+        var extraLines: [Substring]?
+        while cursor < endIndex {
+            let line = nextSubtitleLine(in: source, from: &cursor)
+            guard !line.isEmpty else { break }
+            if firstLine == nil {
+                firstLine = line
+            } else {
+                if extraLines == nil {
+                    extraLines = [firstLine!, line]
+                } else {
+                    extraLines!.append(line)
+                }
+            }
+        }
+        let text: String
+        if let extraLines {
+            text = extraLines.joined(separator: "\n")
+        } else if let firstLine {
+            text = String(firstLine)
+        } else {
+            text = ""
+        }
+        let plainText: String
+        if text.utf8.contains(UInt8(ascii: "<")) {
+            let markup = skipCommentBlocks ? webVTTMarkupRegex : subRipMarkupRegex
+            let range = NSRange(text.startIndex..., in: text)
+            plainText = markup.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        } else {
+            plainText = text
+        }
+        let startTime = parseDurationASCII(startToken.utf8) ?? String(startToken).parseDuration()
+        let endTime = parseDurationASCII(endToken.utf8) ?? String(endToken).parseDuration()
+        groups.append(SubtitlePart(startTime, endTime, attributedString: NSAttributedString(string: plainText)))
+    }
+    scanner.currentIndex = cursor
+    return sortSubtitlePartsByStart(groups)
+}
+
+@inline(__always)
+private func findTimedArrow(in slice: Substring) -> Range<String.Index>? {
+    let utf8 = slice.utf8
+    var i = utf8.startIndex
+    let end = utf8.endIndex
+    var found: Range<String.Index>?
+    while i < end {
+        if utf8[i] == 0x2D { // '-'
+            let i1 = utf8.index(after: i)
+            if i1 < end, utf8[i1] == 0x2D {
+                let i2 = utf8.index(after: i1)
+                if i2 < end, utf8[i2] == 0x3E { // '>'
+                    let after = utf8.index(after: i2)
+                    if found != nil {
+                        return nil
+                    }
+                    found = i ..< after
+                    i = after
+                    continue
+                }
+            }
+        }
+        utf8.formIndex(after: &i)
+    }
+    return found
+}
+
+@inline(__always)
+private func firstWhitespaceToken(in slice: Substring) -> Substring? {
+    var start = slice.startIndex
+    let end = slice.endIndex
+    while start < end, slice[start].isWhitespace {
+        slice.formIndex(after: &start)
+    }
+    guard start < end else { return nil }
+    var finish = start
+    while finish < end, !slice[finish].isWhitespace {
+        slice.formIndex(after: &finish)
+    }
+    return slice[start ..< finish]
 }
 
 private extension Scanner {
@@ -750,12 +1049,13 @@ private extension Scanner {
                     continue
                 }
             }
-            let times = headerLine.components(separatedBy: "-->")
-            guard times.count == 2 else { continue }
-            let startToken = times[0].trimmingCharacters(in: .whitespaces)
-            guard startToken.contains(":"), startToken.first?.isNumber == true,
-                  let end = times[1].split(whereSeparator: { $0.isWhitespace }).first,
-                  end.contains(":"), end.first?.isNumber == true else { continue }
+            guard let arrowRange = headerLine.range(of: "-->"),
+                  headerLine[arrowRange.upperBound...].range(of: "-->") == nil
+            else { continue }
+            let startToken = trimWhitespace(headerLine[..<arrowRange.lowerBound])
+            guard startToken.utf8.contains(UInt8(ascii: ":")), startToken.first?.isNumber == true,
+                  let end = headerLine[arrowRange.upperBound...].split(whereSeparator: { $0.isWhitespace }).first,
+                  end.utf8.contains(UInt8(ascii: ":")), end.first?.isNumber == true else { continue }
 
             var lines = [String]()
             while !isAtEnd {
@@ -763,12 +1063,292 @@ private extension Scanner {
                 guard !line.isEmpty else { break }
                 lines.append(line)
             }
-            let text = lines.joined(separator: "\n")
-            let markup = skipCommentBlocks ? Self.webVTTMarkup : Self.subRipMarkup
-            let range = NSRange(text.startIndex..., in: text)
-            let plainText = markup.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-            return SubtitlePart(startToken.parseDuration(), String(end).parseDuration(), attributedString: NSAttributedString(string: plainText))
+            let text = lines.count == 1 ? lines[0] : lines.joined(separator: "\n")
+            let plainText: String
+            if text.utf8.contains(UInt8(ascii: "<")) {
+                let markup = skipCommentBlocks ? Self.webVTTMarkup : Self.subRipMarkup
+                let range = NSRange(text.startIndex..., in: text)
+                plainText = markup.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            } else {
+                plainText = text
+            }
+            let startTime = parseDurationASCII(startToken.utf8) ?? String(startToken).parseDuration()
+            let endTime = parseDurationASCII(end.utf8) ?? String(end).parseDuration()
+            return SubtitlePart(startTime, endTime, attributedString: NSAttributedString(string: plainText))
         }
         return nil
+    }
+}
+
+// MARK: - Zero-Scanner ASCII Subtitle Parsing Helpers
+
+@inline(__always)
+func parseDurationASCII<C: Collection>(_ utf8: C) -> TimeInterval? where C.Element == UInt8 {
+    var i = utf8.startIndex
+    let end = utf8.endIndex
+    while i < end, utf8[i] == 0x20 || utf8[i] == 0x09 {
+        utf8.formIndex(after: &i)
+    }
+    guard i < end else { return nil }
+
+    func readInt() -> Int64? {
+        var value: Int64 = 0
+        var digits = 0
+        while i < end {
+            let b = utf8[i]
+            guard b >= 0x30, b <= 0x39 else { break }
+            digits += 1
+            guard digits <= 9 else { return nil }
+            value = value * 10 + Int64(b - 0x30)
+            utf8.formIndex(after: &i)
+        }
+        return digits > 0 ? value : nil
+    }
+
+    guard let first = readInt(), i < end, utf8[i] == 0x3A else { return nil } // ':'
+    utf8.formIndex(after: &i)
+    guard let second = readInt() else { return nil }
+
+    let hour: Int64
+    let minute: Int64
+    let sec: Int64
+    if i < end, utf8[i] == 0x3A { // HH:MM:SS
+        utf8.formIndex(after: &i)
+        guard let third = readInt() else { return nil }
+        hour = first
+        minute = second
+        sec = third
+    } else { // MM:SS
+        hour = 0
+        minute = first
+        sec = second
+    }
+
+    var fraction = 0.0
+    if i < end, utf8[i] == 0x2C || utf8[i] == 0x2E { // ',' or '.'
+        utf8.formIndex(after: &i)
+        var fracValue: Double = 0
+        var scale: Double = 1
+        var digits = 0
+        while i < end {
+            let b = utf8[i]
+            guard b >= 0x30, b <= 0x39 else { break }
+            if digits < 12 {
+                fracValue = fracValue * 10 + Double(b - 0x30)
+                scale *= 10
+            }
+            digits += 1
+            utf8.formIndex(after: &i)
+        }
+        if digits > 0 {
+            fraction = fracValue / scale
+        }
+    }
+
+    while i < end, utf8[i] == 0x20 || utf8[i] == 0x09 {
+        utf8.formIndex(after: &i)
+    }
+    guard i == end else { return nil }
+    let total = Double(hour) * 3600.0 + Double(minute) * 60.0 + Double(sec) + fraction
+    return total.isFinite ? total : 0.0
+}
+
+@inline(__always)
+func parseLeadingHexInt<C: Collection>(_ utf8: C) -> Int? where C.Element == UInt8 {
+    var i = utf8.startIndex
+    let end = utf8.endIndex
+    while i < end {
+        let b = utf8[i]
+        if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+            utf8.formIndex(after: &i)
+        } else {
+            break
+        }
+    }
+    guard i < end else { return nil }
+    var negative = false
+    if utf8[i] == 0x2D { // '-'
+        negative = true
+        utf8.formIndex(after: &i)
+    } else if utf8[i] == 0x2B { // '+'
+        utf8.formIndex(after: &i)
+    }
+    if i < end, utf8[i] == 0x30 {
+        let next = utf8.index(after: i)
+        if next < end, utf8[next] == 0x78 || utf8[next] == 0x58 {
+            i = utf8.index(after: next)
+        }
+    }
+    var value: UInt64 = 0
+    var overflow = false
+    var digits = 0
+    while i < end {
+        let b = utf8[i]
+        let digit: UInt64
+        if b >= 0x30, b <= 0x39 {
+            digit = UInt64(b - 0x30)
+        } else if b >= 0x61, b <= 0x66 {
+            digit = UInt64(b - 0x61 + 10)
+        } else if b >= 0x41, b <= 0x46 {
+            digit = UInt64(b - 0x41 + 10)
+        } else {
+            break
+        }
+        digits += 1
+        let (shifted, ov1) = value.multipliedReportingOverflow(by: 16)
+        let (added, ov2) = shifted.addingReportingOverflow(digit)
+        if ov1 || ov2 {
+            overflow = true
+        } else {
+            value = added
+        }
+        utf8.formIndex(after: &i)
+    }
+    guard digits > 0 else { return nil }
+    if negative {
+        if overflow || value >= UInt64(Int.max) + 1 { return Int.min }
+        return -Int(value)
+    } else {
+        if overflow || value >= UInt64(Int.max) { return Int.max }
+        return Int(value)
+    }
+}
+
+@inline(__always)
+private func hasASCIIPrefixCaseInsensitive<C: Collection>(_ utf8: C, _ lowerPrefix: StaticString) -> Bool where C.Element == UInt8 {
+    lowerPrefix.withUTF8Buffer { prefix in
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        for target in prefix {
+            guard i < end else { return false }
+            var b = utf8[i]
+            if b >= 0x41, b <= 0x5A { b += 32 }
+            guard b == target else { return false }
+            utf8.formIndex(after: &i)
+        }
+        return true
+    }
+}
+
+@inline(__always)
+private func trimASCIIWhitespace(_ slice: Substring) -> Substring {
+    var start = slice.startIndex
+    var end = slice.endIndex
+    while start < end, slice[start] == " " || slice[start] == "\t" {
+        slice.formIndex(after: &start)
+    }
+    while end > start {
+        let prev = slice.index(before: end)
+        if slice[prev] == " " || slice[prev] == "\t" {
+            end = prev
+        } else {
+            break
+        }
+    }
+    return slice[start ..< end]
+}
+
+@inline(__always)
+private func trimWhitespace(_ slice: Substring) -> Substring {
+    var start = slice.startIndex
+    var end = slice.endIndex
+    while start < end, slice[start].isWhitespace {
+        slice.formIndex(after: &start)
+    }
+    while end > start {
+        let prev = slice.index(before: end)
+        if slice[prev].isWhitespace {
+            end = prev
+        } else {
+            break
+        }
+    }
+    return slice[start ..< end]
+}
+
+@inline(__always)
+private func upToNewline(_ slice: Substring) -> Substring {
+    slice.prefix(while: { !$0.isNewline })
+}
+
+@inline(__always)
+private func isASSNumberStart(_ ch: Character?) -> Bool {
+    guard let ch else { return false }
+    return ch == "+" || ch == "-" || ch.isNumber
+}
+
+private func scanLeadingDouble(_ slice: Substring) -> Double? {
+    let utf8 = slice.utf8
+    var i = utf8.startIndex
+    let end = utf8.endIndex
+    guard i < end else { return nil }
+    if utf8[i] == 0x2B || utf8[i] == 0x2D {
+        utf8.formIndex(after: &i)
+    }
+    var hasDigits = false
+    while i < end, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+        hasDigits = true
+        utf8.formIndex(after: &i)
+    }
+    if i < end, utf8[i] == 0x2E {
+        utf8.formIndex(after: &i)
+        while i < end, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+            hasDigits = true
+            utf8.formIndex(after: &i)
+        }
+    }
+    guard hasDigits else { return nil }
+    if i < end, utf8[i] == 0x65 || utf8[i] == 0x45 {
+        let expStart = i
+        utf8.formIndex(after: &i)
+        if i < end, utf8[i] == 0x2B || utf8[i] == 0x2D {
+            utf8.formIndex(after: &i)
+        }
+        var expDigits = false
+        while i < end, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+            expDigits = true
+            utf8.formIndex(after: &i)
+        }
+        if !expDigits {
+            i = expStart
+        }
+    }
+    return Double(slice[slice.startIndex ..< i])
+}
+
+private func scanLeadingInt(_ slice: Substring) -> Int? {
+    let utf8 = slice.utf8
+    var i = utf8.startIndex
+    let end = utf8.endIndex
+    guard i < end else { return nil }
+    var negative = false
+    if utf8[i] == 0x2D {
+        negative = true
+        utf8.formIndex(after: &i)
+    } else if utf8[i] == 0x2B {
+        utf8.formIndex(after: &i)
+    }
+    var value: UInt64 = 0
+    var overflow = false
+    var digits = 0
+    while i < end, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+        let digit = UInt64(utf8[i] - 0x30)
+        digits += 1
+        let (mul, ov1) = value.multipliedReportingOverflow(by: 10)
+        let (add, ov2) = mul.addingReportingOverflow(digit)
+        if ov1 || ov2 {
+            overflow = true
+        } else {
+            value = add
+        }
+        utf8.formIndex(after: &i)
+    }
+    guard digits > 0 else { return nil }
+    if negative {
+        if overflow || value >= UInt64(Int.max) + 1 { return Int.min }
+        return -Int(value)
+    } else {
+        if overflow || value >= UInt64(Int.max) { return Int.max }
+        return Int(value)
     }
 }

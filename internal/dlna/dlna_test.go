@@ -1062,8 +1062,10 @@ func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
 		trackURI       string // GetPositionInfo TrackURI
 		posFault       bool   // GetPositionInfo returns SOAP fault
 		wantErr        bool
+		wantErrIs      error
 		wantFaultCode  int
 		wantUnits      []string
+		wantPublished  string
 	}{
 		{
 			name:          "fault 710 retries once with ABS_TIME on verified single-track URI",
@@ -1076,12 +1078,47 @@ func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
 			wantUnits:     []string{"REL_TIME", "ABS_TIME"},
 		},
 		{
-			name:          "fault 710 does not retry when renderer TrackURI changed",
+			name:          "fault 710 publishes track advance and returns ErrStaleTrack when renderer TrackURI changed",
 			relTimeFault:  710,
 			nrTracks:      "1",
 			mediaURI:      streamA,
 			trackNum:      "1",
 			trackURI:      streamB,
+			wantErr:       true,
+			wantErrIs:     ErrStaleTrack,
+			wantUnits:     []string{"REL_TIME"},
+			wantPublished: streamB,
+		},
+		{
+			name:          "fault 710 publishes track advance on Track > 1 with new TrackURI",
+			relTimeFault:  710,
+			nrTracks:      "2",
+			mediaURI:      streamB,
+			trackNum:      "2",
+			trackURI:      streamB,
+			wantErr:       true,
+			wantErrIs:     ErrStaleTrack,
+			wantUnits:     []string{"REL_TIME"},
+			wantPublished: streamB,
+		},
+		{
+			name:          "fault 710 does not retry on empty medium NrTracks == 0",
+			relTimeFault:  710,
+			nrTracks:      "0",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry on stopped track CurrentTrack == 0",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "0",
+			trackURI:      streamA,
 			wantErr:       true,
 			wantFaultCode: 710,
 			wantUnits:     []string{"REL_TIME"},
@@ -1255,6 +1292,16 @@ func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
 
 			c := NewController(NewClient(srv.Client()))
 			defer c.Close()
+			c.SetPollInterval(time.Hour)
+			var (
+				pubMu   sync.Mutex
+				pubURIs []string
+			)
+			c.SetOnPositionUpdate(func(_ uint64, pos PositionInfo) {
+				pubMu.Lock()
+				pubURIs = append(pubURIs, pos.TrackURI)
+				pubMu.Unlock()
+			})
 
 			dev := Device{
 				ID:             "dev-abs-seek",
@@ -1277,6 +1324,9 @@ func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
 				if err == nil {
 					t.Fatalf("Seek succeeded, want error")
 				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("Seek error = %v, want %v", err, tc.wantErrIs)
+				}
 				if tc.wantFaultCode != 0 {
 					var fault *SOAPFault
 					if !errors.As(err, &fault) || fault.Code != tc.wantFaultCode {
@@ -1295,6 +1345,14 @@ func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
 				mu.Unlock()
 				if gotTarget != "00:01:30" {
 					t.Fatalf("ABS_TIME Target = %q, want 00:01:30", gotTarget)
+				}
+			}
+			if tc.wantPublished != "" {
+				pubMu.Lock()
+				gotPub := append([]string(nil), pubURIs...)
+				pubMu.Unlock()
+				if len(gotPub) == 0 || !SameMediaURI(gotPub[len(gotPub)-1], tc.wantPublished) {
+					t.Fatalf("published track URIs = %v, want %s", gotPub, tc.wantPublished)
 				}
 			}
 

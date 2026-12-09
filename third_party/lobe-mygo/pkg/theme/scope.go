@@ -177,17 +177,34 @@ func (sc *scope) inherit() *scopeState {
 // element draws it; dimmedTokens skips a version a newer one replaced, and the
 // theme's cleanup forgets it once it is collected.
 func (sc *scope) publish(source, inheritedFrom *ui.Theme, tokens *Tokens) *scopeState {
+	if tokens == nil {
+		tokens = defaults.Tokens(false)
+	}
 	st := &scopeState{source: source, inheritedFrom: inheritedFrom, tokens: tokens}
 	base := source
 	if base == nil {
 		base = inheritedFrom
 	}
+	nativeUnchanged := false
 	if base != nil {
-		native := *base
-		st.native = &native
-		st.shown = st.native
-		registerScoped(st.native, sc, st)
+		if e, ok := lookupTheme(base); ok {
+			nativeUnchanged = e.nativeUnchanged
+		}
+	} else {
+		// Even when both the scope's source and enclosing theme resolve to nil,
+		// allocate a distinct scoped *ui.Theme identity and register it so
+		// enclosingScope(c) always binds descendants to sc and later dynamic
+		// transitions (nil -> Dark -> Light -> Derived -> nil) stay reactive.
+		if tokens.Dark {
+			base = ui.DarkTheme()
+		} else {
+			base = ui.LightTheme()
+		}
 	}
+	native := *base
+	st.native = &native
+	st.shown = st.native
+	registerScoped(st.native, sc, st, nativeUnchanged)
 	sc.latest.Store(st)
 	return st
 }
@@ -274,40 +291,75 @@ func DeriveTheme(base *ui.Theme, mutate func(*ui.Theme, *Tokens)) *ui.Theme {
 		base = ui.LightTheme()
 	}
 	tokens := TokensFor(base)
-	th := *base
+	orig := *base
+	th := orig
 	if mutate != nil {
 		mutate(&th, tokens)
 	}
-	registerTokens(&th, tokens)
+	nativeUnchanged := sameNativeTheme(&th, &orig)
+	if nativeUnchanged {
+		if e, ok := lookupTheme(base); ok && e.origin != themeOriginConfig && !e.nativeUnchanged {
+			nativeUnchanged = false
+		}
+	}
+	registerDerivedTokens(&th, tokens, nativeUnchanged)
 	return &th
 }
 
+type themeOrigin uint8
+
+const (
+	themeOriginConfig themeOrigin = iota
+	themeOriginDerived
+	themeOriginScoped
+)
+
 // themeEntry is a registered theme's Lobe tokens: the copy of the tokens the
-// theme version was made for, and for a theme.Scope's theme, the scope that
-// resolves its live tokens. The scope is weak: an entry keeps neither the
-// theme nor its Scope alive, and the theme's cleanup forgets it.
+// theme version was made for, its provenance (Config vs DeriveTheme vs Scope),
+// and for a theme.Scope's theme, the scope that resolves its live tokens. The
+// scope is weak: an entry keeps neither the theme nor its Scope alive, and the
+// theme's cleanup forgets it.
 type themeEntry struct {
-	scope  weak.Pointer[scope]
-	tokens *Tokens
+	scope           weak.Pointer[scope]
+	tokens          *Tokens
+	origin          themeOrigin
+	nativeUnchanged bool
 }
 
 // themes maps every registered theme, weakly, to its tokens. A theme that only
 // this map refers to is collected, and forgetTheme drops the entry.
 var themes sync.Map // weak.Pointer[ui.Theme] -> themeEntry
 
-// registerTokens registers th, a theme a Config or DeriveTheme made, with a
-// copy of its tokens, which the entry keeps for as long as th is collected.
+// registerTokens registers th, a theme a Config made, with a copy of its
+// tokens, which the entry keeps until th is collected.
 func registerTokens(th *ui.Theme, tokens *Tokens) {
 	w := weak.Make(th)
-	themes.Store(w, themeEntry{tokens: tokens})
+	themes.Store(w, themeEntry{tokens: tokens, origin: themeOriginConfig})
+	runtime.AddCleanup(th, forgetTheme, w)
+}
+
+// registerDerivedTokens registers th, a DeriveTheme result, with its tokens and
+// whether its native *ui.Theme fields stayed identical to its Config base.
+func registerDerivedTokens(th *ui.Theme, tokens *Tokens, nativeUnchanged bool) {
+	w := weak.Make(th)
+	themes.Store(w, themeEntry{
+		tokens:          tokens,
+		origin:          themeOriginDerived,
+		nativeUnchanged: nativeUnchanged,
+	})
 	runtime.AddCleanup(th, forgetTheme, w)
 }
 
 // registerScoped registers th, a Scope's own theme version, with the tokens it
 // was made for and the scope that resolves its live tokens.
-func registerScoped(th *ui.Theme, sc *scope, st *scopeState) {
+func registerScoped(th *ui.Theme, sc *scope, st *scopeState, nativeUnchanged bool) {
 	w := weak.Make(th)
-	themes.Store(w, themeEntry{scope: weak.Make(sc), tokens: st.tokens})
+	themes.Store(w, themeEntry{
+		scope:           weak.Make(sc),
+		tokens:          st.tokens,
+		origin:          themeOriginScoped,
+		nativeUnchanged: nativeUnchanged,
+	})
 	runtime.AddCleanup(th, forgetTheme, w)
 }
 

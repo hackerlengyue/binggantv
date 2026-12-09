@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"binggantv/internal/store/fileops"
 )
 
 func wave5SetTempDir(t *testing.T, dir string) {
@@ -71,7 +73,7 @@ func TestWave5CalendarDarwinACLTextIsPrivate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := darwinACLTextIsPrivate(tc.text, ownerUID); got != tc.want {
+			if got := fileops.DarwinACLTextIsPrivate(tc.text, ownerUID); got != tc.want {
 				t.Fatalf("darwinACLTextIsPrivate(%q) = %v, want %v", tc.name, got, tc.want)
 			}
 		})

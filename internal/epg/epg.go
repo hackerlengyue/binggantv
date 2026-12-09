@@ -1598,10 +1598,45 @@ func canonicalFoldRune(r rune) rune {
 	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
 		smallest = min(smallest, next)
 	}
-	return smallest
+	return unicode.ToLower(smallest)
 }
 
 func normalizeChannelSpelling(name string) string {
+	ascii := true
+	needsChange := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			ascii = false
+			break
+		}
+		if (c >= 'A' && c <= 'Z') || c == ' ' || (c >= '\t' && c <= '\r') {
+			needsChange = true
+		}
+	}
+	if ascii {
+		if !needsChange {
+			return name
+		}
+		var scratch [64]byte
+		var buf []byte
+		if len(name) <= len(scratch) {
+			buf = scratch[:0]
+		} else {
+			buf = make([]byte, 0, len(name))
+		}
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c == ' ' || (c >= '\t' && c <= '\r') {
+				continue
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf = append(buf, c)
+		}
+		return string(buf)
+	}
 	return strings.Map(func(r rune) rune {
 		if r >= '！' && r <= '～' {
 			r -= '！' - '!'
@@ -1716,8 +1751,8 @@ func sortProgrammes(programs []Programme) {
 
 // foldKey uses the same equivalence classes as strings.EqualFold for exact lookups.
 func foldKey(value string) string {
-	// ASCII fast path: fold ASCII letters to the same representative the
-	// SimpleFold scan picks (the uppercase rune) without iterating runes.
+	// ASCII fast path: fold ASCII letters to lowercase (matching canonicalFoldRune)
+	// so already-lowercase XMLTV IDs allocate nothing.
 	start, end := 0, len(value)
 	for start < end && value[start] < 0x80 && isASCIISpace(value[start]) {
 		start++
@@ -1733,7 +1768,7 @@ func foldKey(value string) string {
 			ascii = false
 			break
 		}
-		if b >= 'a' && b <= 'z' {
+		if b >= 'A' && b <= 'Z' {
 			needsFold = true
 		}
 	}
@@ -1741,33 +1776,39 @@ func foldKey(value string) string {
 		if !needsFold {
 			return trimmed
 		}
-		var folded strings.Builder
-		folded.Grow(len(trimmed))
+		var scratch [64]byte
+		var buf []byte
+		if len(trimmed) <= len(scratch) {
+			buf = scratch[:len(trimmed)]
+		} else {
+			buf = make([]byte, len(trimmed))
+		}
 		for i := 0; i < len(trimmed); i++ {
 			b := trimmed[i]
-			if b >= 'a' && b <= 'z' {
-				b -= 'a' - 'A'
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
 			}
-			folded.WriteByte(b)
+			buf[i] = b
 		}
-		return folded.String()
+		return string(buf)
 	}
 	return strings.Map(canonicalFoldRune, strings.TrimSpace(value))
 }
 
 type guideEntry struct {
-	guide        *Guide
-	nativeHops   map[string]string
-	hopsStripped bool
-	diskBacked   bool
-	exactIDs        map[string]string // XMLTV id verbatim -> canonical id
-	foldedIDs       map[string]string // case-folded id -> canonical id when unique
-	ambiguous       map[string]bool   // case-folded ids claimed by several channels
-	names           map[string]string
-	normalizedNames map[string]string
-	normalizedIDs   map[string]string
-	programmes   int
-	lastUsed     time.Time
+	guide            *Guide
+	nativeHops       map[string]string
+	hopsStripped     bool
+	diskBacked       bool
+	exactIDs         map[string]string              // XMLTV id verbatim -> canonical id
+	foldedIDs        map[string]string              // case-folded id -> canonical id when unique
+	ambiguous        map[string]bool                // case-folded ids claimed by several channels
+	names            map[string]string              // folded display-name -> canonical id, or "" if ambiguous
+	normalizedNames  map[string]string              // normalized display-name -> canonical id, or "" if ambiguous
+	ambiguousNormIDs map[string]map[string]struct{} // normalized display-name -> set of colliding channel IDs (lazily allocated)
+	normalizedIDs    map[string]string              // normalized XMLTV id -> canonical id, or "" if ambiguous
+	programmes       int
+	lastUsed         time.Time
 }
 
 // addID indexes an XMLTV id exactly and, separately, case-insensitively while
@@ -1789,13 +1830,20 @@ func (entry *guideEntry) addID(id, programID, key string) {
 }
 
 func indexGuide(guide *Guide) *guideEntry {
+	nameCap := 0
+	for i := range guide.Channels {
+		nameCap += len(guide.Channels[i].Names)
+	}
+	if nameCap < len(guide.Channels) {
+		nameCap = len(guide.Channels)
+	}
 	entry := &guideEntry{
 		guide:           guide,
 		exactIDs:        make(map[string]string, len(guide.ProgramsByChannel)),
 		foldedIDs:       make(map[string]string, len(guide.ProgramsByChannel)),
 		ambiguous:       make(map[string]bool),
-		names:           make(map[string]string, len(guide.Channels)),
-		normalizedNames: make(map[string]string, len(guide.Channels)),
+		names:           make(map[string]string, nameCap),
+		normalizedNames: make(map[string]string, nameCap),
 		normalizedIDs:   make(map[string]string, len(guide.ProgramsByChannel)),
 	}
 	addUnique := func(index map[string]string, key, id string) {
@@ -1809,30 +1857,50 @@ func indexGuide(guide *Guide) *guideEntry {
 		}
 	}
 	addName := func(name, id string) {
-		addUnique(entry.names, foldKey(name), id)
-		addUnique(entry.normalizedNames, NormalizeChannelName(name), id)
+		folded := foldKey(name)
+		addUnique(entry.names, folded, id)
+		norm := NormalizeChannelName(folded)
+		if norm == "" || id == "" {
+			return
+		}
+		if existing, ok := entry.normalizedNames[norm]; !ok {
+			entry.normalizedNames[norm] = id
+		} else if existing != id {
+			if entry.ambiguousNormIDs == nil {
+				entry.ambiguousNormIDs = make(map[string]map[string]struct{})
+			}
+			set := entry.ambiguousNormIDs[norm]
+			if set == nil {
+				set = make(map[string]struct{}, 2)
+				entry.ambiguousNormIDs[norm] = set
+			}
+			if existing != "" {
+				set[existing] = struct{}{}
+				entry.normalizedNames[norm] = ""
+			}
+			set[id] = struct{}{}
+		}
 	}
 	// Resolve programme references that differ in case only when one channel
 	// and one set of programmes claim that folded spelling.
-	uniqueFold := func(index map[string]string, id, key string) {
-		if existing, ok := index[key]; !ok {
-			index[key] = id
-		} else if existing != id {
-			index[key] = ""
-		}
-	}
-	programIDs := make(map[string]string, len(guide.ProgramsByChannel))
 	for id, programs := range guide.ProgramsByChannel {
 		if len(programs) != 0 {
 			key := foldKey(id)
-			uniqueFold(programIDs, id, key)
 			entry.addID(id, id, key)
 			entry.programmes += len(programs)
 		}
 	}
 	channelIDs := make(map[string]string, len(guide.Channels))
-	for _, ch := range guide.Channels {
-		uniqueFold(channelIDs, ch.ID, foldKey(ch.ID))
+	foldedChIDs := make([]string, len(guide.Channels))
+	for i := range guide.Channels {
+		chID := guide.Channels[i].ID
+		key := foldKey(chID)
+		foldedChIDs[i] = key
+		if existing, ok := channelIDs[key]; !ok {
+			channelIDs[key] = chID
+		} else if existing != chID {
+			channelIDs[key] = ""
+		}
 	}
 	for key, id := range channelIDs {
 		if id == "" {
@@ -1840,11 +1908,16 @@ func indexGuide(guide *Guide) *guideEntry {
 			delete(entry.foldedIDs, key)
 		}
 	}
-	for _, ch := range guide.Channels {
+	for i := range guide.Channels {
+		ch := &guide.Channels[i]
 		id := ch.ID
 		if len(guide.ProgramsByChannel[id]) == 0 {
-			key := foldKey(ch.ID)
-			if id = programIDs[key]; id == "" || channelIDs[key] != ch.ID {
+			key := foldedChIDs[i]
+			if entry.ambiguous[key] || channelIDs[key] != ch.ID {
+				continue
+			}
+			id = entry.foldedIDs[key]
+			if id == "" {
 				continue
 			}
 			entry.addID(ch.ID, id, key)
@@ -1853,18 +1926,11 @@ func indexGuide(guide *Guide) *guideEntry {
 			addName(name, id)
 		}
 	}
-	for _, ch := range guide.Channels {
-		if id := entry.exactIDs[ch.ID]; id != "" {
-			addUnique(entry.normalizedIDs, NormalizeChannelName(ch.ID), id)
-		}
-	}
-	undeclared := make([]string, 0, len(entry.exactIDs))
-	for id := range entry.exactIDs {
-		undeclared = append(undeclared, id)
-	}
-	slices.Sort(undeclared)
-	for _, id := range undeclared {
-		addUnique(entry.normalizedIDs, NormalizeChannelName(id), entry.exactIDs[id])
+	// addUnique is commutative and order-independent, so indexing every exactIDs
+	// entry once covers both declared and undeclared channels without sorting or
+	// recomputing NormalizeChannelName on declared IDs.
+	for id, programID := range entry.exactIDs {
+		addUnique(entry.normalizedIDs, NormalizeChannelName(id), programID)
 	}
 	return entry
 }
@@ -1883,11 +1949,14 @@ func (entry *guideEntry) match(ch model.Channel) ([]Programme, string, string) {
 			}
 		}
 	}
-	candidates := []struct{ field, value string }{
+	candidates := [2]struct{ field, value string }{
 		{model.KeyTvgName, ch.TvgName()}, {model.KeyName, ch.Name()},
 	}
 	var ambiguousName [2]bool
 	for i, candidate := range candidates {
+		if candidate.value == "" {
+			continue
+		}
 		if id, ok := entry.names[foldKey(candidate.value)]; ok {
 			if id != "" {
 				return entry.guide.ProgramsByChannel[id], candidate.field, candidate.value
@@ -1896,14 +1965,13 @@ func (entry *guideEntry) match(ch model.Channel) ([]Programme, string, string) {
 		}
 	}
 	for i, candidate := range candidates {
-		if ambiguousName[i] {
+		if ambiguousName[i] || candidate.value == "" {
 			continue
 		}
 		norm := NormalizeChannelName(candidate.value)
 		normNameID, hasNormName := entry.normalizedNames[norm]
-		if hasNormName && normNameID == "" {
-			continue
-		}
+		normAmbiguous := hasNormName && normNameID == ""
+
 		id := entry.exactIDs[candidate.value]
 		if id == "" {
 			key := foldKey(candidate.value)
@@ -1911,9 +1979,21 @@ func (entry *guideEntry) match(ch model.Channel) ([]Programme, string, string) {
 				id = entry.foldedIDs[key]
 			}
 		}
-		if id == "" {
-			id = normNameID
+		if id != "" {
+			// An ambiguous normalized display name between two *other* channels must
+			// never block a unique exact/folded XMLTV ID match. Only suppress when the
+			// matched ID is itself one of the channels colliding on that normalized name.
+			if normAmbiguous {
+				if _, collides := entry.ambiguousNormIDs[norm][id]; collides {
+					continue
+				}
+			}
+			return entry.guide.ProgramsByChannel[id], candidate.field, candidate.value
 		}
+		if normAmbiguous {
+			continue
+		}
+		id = normNameID
 		if id == "" {
 			id = entry.normalizedIDs[norm]
 		}

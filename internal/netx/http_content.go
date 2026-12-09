@@ -42,13 +42,7 @@ func LooksLikeHTML(sample []byte) bool {
 	return looksLikeHTMLPrefix(htmlPrefix(sample))
 }
 
-// ReadLooksLikeHTML samples a stream until it can classify the prefix or reaches the sample limit.
-// A stream that ends before providing any bytes returns io.ErrUnexpectedEOF.
-func ReadLooksLikeHTML(r io.Reader) (bool, error) {
-	return readLooksLikeHTML(r, false)
-}
-
-// ReadResponseLooksLikeHTML also checks for decompression errors in the sampled response bytes.
+// ReadResponseLooksLikeHTML samples a response body and checks for decompression errors.
 func ReadResponseLooksLikeHTML(resp *http.Response) (bool, error) {
 	if resp == nil || resp.Body == nil {
 		return false, io.ErrUnexpectedEOF

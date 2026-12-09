@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -451,5 +453,131 @@ func TestBrowserHomePresetTilesLocalized(t *testing.T) {
 	}
 	if view.HasText("哔哩哔哩") {
 		t.Error("start page still rendered untranslated Chinese preset name \"哔哩哔哩\" in English UI")
+	}
+}
+
+func BenchmarkFilteredBrowserHistoryItems_5k(b *testing.B) {
+	now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
+	entries := make([]model.BrowserHistoryEntry, 5000)
+	hosts := []string{
+		"www.bilibili.com",
+		"v.qq.com",
+		"tv.cctv.com",
+		"www.iqiyi.com",
+		"stream.example.net",
+	}
+	for i := range entries {
+		host := hosts[i%len(hosts)]
+		var visitedAt time.Time
+		switch {
+		case i < 200:
+			visitedAt = now.Add(-time.Duration(i) * time.Minute)
+		case i < 600:
+			visitedAt = now.Add(-24*time.Hour - time.Duration(i)*time.Minute)
+		default:
+			visitedAt = now.Add(-time.Duration(48+i%720) * time.Hour)
+		}
+		entries[i] = model.BrowserHistoryEntry{
+			ID:         fmt.Sprintf("hist-%d", i),
+			URL:        fmt.Sprintf("https://%s/watch/channel-%d?page=%d&token=secret-%d", host, i, i%100, i),
+			Title:      fmt.Sprintf("Live Channel %d — %s HD Stream", i, host),
+			Host:       host,
+			VisitCount: (i % 9) + 1,
+			VisitedAt:  visitedAt,
+		}
+	}
+	st := &browserWindowState{
+		history:    entries,
+		historyRev: 1,
+	}
+	// Warm up once before timing steady-state per-keystroke filtering.
+	st.historyQuery = "warmup"
+	_ = st.filteredBrowserHistoryItems(now)
+
+	queries := []string{
+		"cctv",
+		"channel-42",
+		"bilibili",
+		"page=77",
+		"no-match-xyz",
+		"channel-1234",
+		"iqiyi",
+		"watch/channel-99",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink int
+	for i := 0; i < b.N; i++ {
+		st.historyQuery = queries[i%len(queries)]
+		sink += len(st.filteredBrowserHistoryItems(now))
+	}
+	if sink == -1 {
+		b.Fatal("unreachable")
+	}
+}
+
+func TestBrowserHistorySearchIndexCacheInvalidation(t *testing.T) {
+	day1 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+	plus8 := time.FixedZone("UTC+8", 8*3600)
+	day1Plus8 := day1.In(plus8)
+
+	st := &browserWindowState{
+		historyRev: 1,
+		history: []model.BrowserHistoryEntry{{
+			ID:        "h1",
+			URL:       "https://tv.example.com/watch/1?page=5&token=secret-tok",
+			Title:     "Alpha Stream",
+			Host:      "tv.example.com",
+			VisitedAt: day1.Add(-1 * time.Hour), // 11:00 UTC = 19:00 UTC+8
+		}},
+	}
+
+	// Secret token must not match; public query param and title must match.
+	st.historyQuery = "secret-tok"
+	if got := st.filteredBrowserHistoryItems(day1); len(got) != 0 {
+		t.Fatalf("redacted secret matched: %+v", got)
+	}
+	st.historyQuery = "alpha"
+	got := st.filteredBrowserHistoryItems(day1)
+	if len(got) != 2 || !got[0].isHeader || got[0].headerKey != "今天" || got[1].timeLabel != "11:00" {
+		t.Fatalf("day1 UTC filtered = %+v, want 今天 + 11:00", got)
+	}
+
+	// Timezone change must refresh timeLabel without rebuilding stale time strings.
+	gotTZ := st.filteredBrowserHistoryItems(day1Plus8)
+	if len(gotTZ) != 2 || gotTZ[1].timeLabel != "19:00" {
+		t.Fatalf("day1 UTC+8 filtered = %+v, want 19:00", gotTZ)
+	}
+
+	// Day rollover must refresh group header from 今天 to 昨天.
+	gotDay2 := st.filteredBrowserHistoryItems(day2)
+	if len(gotDay2) != 2 || gotDay2[0].headerKey != "昨天" {
+		t.Fatalf("day2 filtered = %+v, want 昨天 header", gotDay2)
+	}
+
+	// Replacing slice without bumping historyRev must still invalidate index.
+	st.history = []model.BrowserHistoryEntry{{
+		ID:        "h2",
+		URL:       "https://beta.example.org/live",
+		Title:     "Beta Live",
+		Host:      "beta.example.org",
+		VisitedAt: day2,
+	}}
+	st.historyQuery = "beta"
+	gotBeta := st.filteredBrowserHistoryItems(day2)
+	if len(gotBeta) != 2 || gotBeta[1].entry.ID != "h2" {
+		t.Fatalf("slice replacement without rev bump returned %+v, want h2", gotBeta)
+	}
+
+	// Clearing history must release cached index and return empty non-nil slice.
+	st.history = nil
+	st.historyRev++
+	st.historyQuery = ""
+	if gotEmpty := st.filteredBrowserHistoryItems(day2); gotEmpty == nil || len(gotEmpty) != 0 {
+		t.Fatalf("cleared history returned %#v, want empty non-nil slice", gotEmpty)
+	}
+	if len(st.historySearchIndex) != 0 {
+		t.Fatalf("historySearchIndex retained %d entries after clear", len(st.historySearchIndex))
 	}
 }

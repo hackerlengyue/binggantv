@@ -6,16 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 )
 
 const (
@@ -27,120 +26,61 @@ const (
 	maxPlaybackProgressSec = 365 * 24 * 3600
 )
 
-func validateUserProxyDNSName(host string) error {
-	trimmed := strings.TrimSuffix(host, ".")
-	if trimmed == "" || len(trimmed) > 253 {
+func userProxyValidationError(kind netx.ProxyValidationKind) error {
+	switch kind {
+	case netx.ProxyValid:
+		return nil
+	case netx.ProxyErrControlChars:
+		return errors.New("主机地址包含控制字符")
+	case netx.ProxyErrEmpty:
+		return errors.New("主机地址不能为空")
+	case netx.ProxyErrBracketMismatch:
+		return errors.New("主机地址括号不匹配")
+	case netx.ProxyErrIllegalBrackets:
+		return errors.New("主机地址包含非法括号")
+	case netx.ProxyErrSchemeOrIllegalChars:
+		return errors.New("主机地址不能包含协议、路径或非法字符")
+	case netx.ProxyErrWhitespace:
+		return errors.New("主机地址包含空白字符")
+	case netx.ProxyErrInvalidIPv6:
+		return errors.New("主机地址不是有效的 IPv6 地址")
+	case netx.ProxyErrInvalidIPv6Zone:
+		return errors.New("IPv6 区域标识无效")
+	case netx.ProxyErrIllegalChars:
+		return errors.New("主机地址包含非法字符")
+	case netx.ProxyErrInvalidDNSName:
 		return errors.New("主机名无效")
+	case netx.ProxyErrEmptyDNSLabel:
+		return errors.New("主机名包含空标签")
+	case netx.ProxyErrHyphenDNSLabel:
+		return errors.New("主机名标签不能以连字符开头或结尾")
+	case netx.ProxyErrLongDNSLabel:
+		return errors.New("主机名标签过长")
+	case netx.ProxyErrInvalidPort:
+		return errors.New("无效代理端口")
+	default:
+		return errors.New("主机地址包含非法字符")
 	}
-	for _, label := range strings.Split(trimmed, ".") {
-		if label == "" {
-			return errors.New("主机名包含空标签")
-		}
-		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return errors.New("主机名标签不能以连字符开头或结尾")
-		}
-		isASCII := true
-		for _, r := range label {
-			if r <= 0x7f {
-				if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
-					return errors.New("主机名包含非法字符")
-				}
-			} else {
-				isASCII = false
-				if !(unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)) {
-					return errors.New("主机名包含非法字符")
-				}
-			}
-		}
-		if isASCII && len(label) > 63 {
-			return errors.New("主机名标签过长")
-		}
-	}
-	return nil
 }
 
 // validateUserProxyHost validates one raw host-only input (a named proxy's Host field,
-// the Add/Edit form, or a backup proxy host). The value is a host literal, never a URL,
-// so an IPv6 zone is kept exactly as typed: URL-unescaping "%25" here would rewrite a
-// legitimate zone such as "251" to "1". URL-form inputs are decoded by net/url instead.
+// the Add/Edit form, or a backup proxy host).
 func validateUserProxyHost(host string) (string, error) {
-	for _, r := range host {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return "", errors.New("主机地址包含控制字符")
-		}
+	norm, kind := netx.ValidateProxyHost(host)
+	if kind != netx.ProxyValid {
+		return "", userProxyValidationError(kind)
 	}
-	trimmed := strings.Trim(host, " ")
-	if trimmed == "" {
-		return "", errors.New("主机地址不能为空")
-	}
-	hasOpen := strings.HasPrefix(trimmed, "[")
-	hasClose := strings.HasSuffix(trimmed, "]")
-	if hasOpen != hasClose {
-		return "", errors.New("主机地址括号不匹配")
-	}
-	bracketed := hasOpen && hasClose
-	unwrapped := trimmed
-	if bracketed {
-		unwrapped = trimmed[1 : len(trimmed)-1]
-		if unwrapped == "" {
-			return "", errors.New("主机地址不能为空")
-		}
-	}
-	if strings.ContainsAny(unwrapped, "[]") {
-		return "", errors.New("主机地址包含非法括号")
-	}
-	if strings.Contains(unwrapped, "://") || strings.ContainsAny(unwrapped, "/\\?#@<>\"`{}|^") {
-		return "", errors.New("主机地址不能包含协议、路径或非法字符")
-	}
-	for _, r := range unwrapped {
-		if unicode.IsSpace(r) {
-			return "", errors.New("主机地址包含空白字符")
-		}
-	}
-	if bracketed || strings.Contains(unwrapped, ":") {
-		addr, err := netip.ParseAddr(unwrapped)
-		if err != nil || !addr.Is6() {
-			return "", errors.New("主机地址不是有效的 IPv6 地址")
-		}
-		if z := addr.Zone(); strings.ContainsAny(z, ":%") {
-			return "", errors.New("IPv6 区域标识无效")
-		}
-		if bracketed {
-			return "[" + unwrapped + "]", nil
-		}
-		return unwrapped, nil
-	}
-	if strings.Contains(unwrapped, "%") {
-		return "", errors.New("主机地址包含非法字符")
-	}
-	if addr, err := netip.ParseAddr(unwrapped); err == nil && addr.Is4() {
-		return unwrapped, nil
-	}
-	if err := validateUserProxyDNSName(unwrapped); err != nil {
-		return "", err
-	}
-	return unwrapped, nil
+	return norm, nil
 }
 
-// validateUserProxyPort validates UserProxy.Port, which APTV keeps as a nullable String
-// (Ch. 3.4): an empty port is legal and means the protocol default (HTTP 80, HTTPS 443,
-// SOCKS5 1080), resolved by the connection layer. Any non-empty value must be a plain
-// canonical decimal in 1..65535.
+// validateUserProxyPort validates UserProxy.Port: empty means protocol default;
+// any non-empty value must be a canonical decimal in 1..65535.
 func validateUserProxyPort(port string) (string, error) {
-	trimmed := strings.TrimSpace(port)
-	if trimmed == "" {
-		return "", nil
+	norm, kind := netx.ValidateProxyPort(port)
+	if kind != netx.ProxyValid {
+		return "", userProxyValidationError(kind)
 	}
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] < '0' || trimmed[i] > '9' {
-			return "", errors.New("无效代理端口")
-		}
-	}
-	n, err := strconv.Atoi(trimmed)
-	if err != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != trimmed {
-		return "", errors.New("无效代理端口")
-	}
-	return trimmed, nil
+	return norm, nil
 }
 
 func validateUserProxyURL(p model.UserProxy) error {
@@ -473,63 +413,55 @@ func (s *Store) RecordRecentlyPlayed(configID string, ch model.Channel, maxCount
 	now := time.Now().UnixNano()
 	playedSec := time.Now().Unix()
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		for _, legacyKey := range cp.LegacyStalkerHistoryKeys() {
+			if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ? AND config_id = ?`, legacyKey, configID); err != nil {
+				return err
+			}
+		}
 
-	for _, legacyKey := range cp.LegacyStalkerHistoryKeys() {
-		if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ? AND config_id = ?`, legacyKey, configID); err != nil {
+		// Allocate the sequence in the upsert. Keep the int64 wrap behavior of
+		// the previous Go calculation, since SQLite promotes an overflowing sum to REAL.
+		const upsert = ` ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id,
+			channel_json=excluded.channel_json, seq=excluded.seq, played_at=excluded.played_at`
+		chJSON := string(data)
+		result, err := tx.Exec(`
+			INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+			SELECT ?1, ?2, ?3, CASE
+				WHEN latest < ?4 THEN ?4
+				WHEN latest = 9223372036854775807 THEN -9223372036854775808
+				ELSE latest + 1 END, ?5
+			FROM (SELECT COALESCE(MAX(seq), 0) AS latest FROM recently_play)
+			WHERE typeof(latest) = 'integer'`+upsert, key, configID, chJSON, now, playedSec)
+		if err != nil {
 			return err
 		}
-	}
-
-	// Allocate the sequence in the upsert. Keep the int64 wrap behavior of
-	// the previous Go calculation, since SQLite promotes an overflowing sum to REAL.
-	const upsert = ` ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id,
-		channel_json=excluded.channel_json, seq=excluded.seq, played_at=excluded.played_at`
-	chJSON := string(data)
-	result, err := tx.Exec(`
-		INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
-		SELECT ?1, ?2, ?3, CASE
-			WHEN latest < ?4 THEN ?4
-			WHEN latest = 9223372036854775807 THEN -9223372036854775808
-			ELSE latest + 1 END, ?5
-		FROM (SELECT COALESCE(MAX(seq), 0) AS latest FROM recently_play)
-		WHERE typeof(latest) = 'integer'`+upsert, key, configID, chJSON, now, playedSec)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count == 0 {
-		// Preserve database/sql conversion and errors for legacy rows
-		// containing a non-integer sequence.
-		var maxSeq int64
-		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM recently_play`).Scan(&maxSeq); err != nil {
+		count, err := result.RowsAffected()
+		if err != nil {
 			return err
 		}
-		if now <= maxSeq {
-			now = maxSeq + 1
+		if count == 0 {
+			var maxSeq int64
+			if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM recently_play`).Scan(&maxSeq); err != nil {
+				return err
+			}
+			if now <= maxSeq {
+				now = maxSeq + 1
+			}
+			if _, err := tx.Exec(`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+				VALUES (?, ?, ?, ?, ?)`+upsert, key, configID, chJSON, now, playedSec); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
-			VALUES (?, ?, ?, ?, ?)`+upsert, key, configID, chJSON, now, playedSec); err != nil {
-			return err
-		}
-	}
 
-	if _, err := tx.Exec(
-		`DELETE FROM recently_play WHERE key NOT IN (
-			SELECT key FROM recently_play ORDER BY played_at DESC, seq DESC LIMIT ?
-		)`,
-		maxCount,
-	); err != nil {
+		_, err = tx.Exec(
+			`DELETE FROM recently_play WHERE key NOT IN (
+				SELECT key FROM recently_play ORDER BY played_at DESC, seq DESC LIMIT ?
+			)`,
+			maxCount,
+		)
 		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
 // ClearRecentlyPlayed removes all recently played entries.
@@ -544,38 +476,15 @@ func (s *Store) DeleteRecentlyPlayed(key string) error {
 	if key == "" {
 		return nil
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, key)
 		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, key); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
-// ListUserProxies returns all saved user proxies ordered by seq ASC, created_at ASC.
+// ListUserProxies returns all saved user proxies ordered by seq ASC, created_at ASC, id ASC.
 func (s *Store) ListUserProxies() ([]model.UserProxy, error) {
-	rows, err := s.db.Query(
-		`SELECT id, name, proxy_type, host, port, username, password, seq, created_at FROM user_proxies ORDER BY seq ASC, created_at ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []model.UserProxy
-	for rows.Next() {
-		var p model.UserProxy
-		var createdUnix int64
-		if err := rows.Scan(&p.ID, &p.Name, &p.Type, &p.Host, &p.Port, &p.Username, &p.Password, &p.Seq, &createdUnix); err != nil {
-			return nil, err
-		}
-		p.CreatedAt = time.Unix(createdUnix, 0)
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return listUserProxiesQuery(s.db)
 }
 
 // SaveUserProxy inserts or updates a UserProxy record. Host is always a raw host-only
@@ -625,58 +534,8 @@ func validateAndNormalizeUserProxyFields(p model.UserProxy) (model.UserProxy, er
 }
 
 func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
-	if s == nil || s.db == nil {
-		return model.UserProxy{}, errors.New("store is closed")
-	}
-	p.ID = strings.TrimSpace(p.ID)
-	if p.ID == "" {
-		p.ID = NewID("proxy")
-	}
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = time.Now()
-	}
-	var err error
-	p, err = validateAndNormalizeUserProxyFields(p)
-	if err != nil {
-		return model.UserProxy{}, err
-	}
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return model.UserProxy{}, err
-	}
-	defer tx.Rollback()
-	var createdUnix int64
-	err = tx.QueryRow(
-		`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-			name=excluded.name,
-			proxy_type=excluded.proxy_type,
-			host=excluded.host,
-			port=excluded.port,
-			username=excluded.username,
-			password=excluded.password,
-			seq=excluded.seq RETURNING created_at`,
-		p.ID, p.Name, p.Type, p.Host, p.Port,
-		p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
-	).Scan(&createdUnix)
-	if err != nil {
-		return model.UserProxy{}, err
-	}
-	nextRev, addrCleared, err := clearProxyAddrAndBumpUIStateTx(tx, p.ID)
-	if err != nil {
-		return model.UserProxy{}, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-		return model.UserProxy{}, err
-	}
-	if addrCleared {
-		s.recordSettingsVersion(nextRev)
-	}
-	p.CreatedAt = time.Unix(createdUnix, 0)
-	return p, nil
+	saved, _, err := s.writeUserProxy(p, true)
+	return saved, err
 }
 
 // UpdateUserProxyChecked atomically updates an existing UserProxy record in place
@@ -684,59 +543,94 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 // SaveUserProxy, it never inserts a row, preventing a stale proxy editor from
 // resurrecting a named proxy that was concurrently deleted.
 func (s *Store) UpdateUserProxyChecked(p model.UserProxy) (bool, error) {
+	_, updated, err := s.writeUserProxy(p, false)
+	return updated, err
+}
+
+func (s *Store) writeUserProxy(p model.UserProxy, upsert bool) (model.UserProxy, bool, error) {
 	if s == nil || s.db == nil {
-		return false, errors.New("store is closed")
+		return model.UserProxy{}, false, errors.New("store is closed")
 	}
 	p.ID = strings.TrimSpace(p.ID)
+	if upsert {
+		if p.ID == "" {
+			p.ID = NewID("proxy")
+		}
+		if p.CreatedAt.IsZero() {
+			p.CreatedAt = time.Now()
+		}
+	}
 	var err error
 	p, err = validateAndNormalizeUserProxyFields(p)
 	if err != nil {
-		return false, err
+		return model.UserProxy{}, false, err
 	}
-	if p.ID == "" {
-		return false, nil
+	if !upsert && p.ID == "" {
+		return model.UserProxy{}, false, nil
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return model.UserProxy{}, false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(
-		`UPDATE user_proxies SET
-			name = ?,
-			proxy_type = ?,
-			host = ?,
-			port = ?,
-			username = ?,
-			password = ?,
-			seq = ?
-		 WHERE id = ?`,
-		p.Name, p.Type, p.Host, p.Port,
-		p.Username, p.Password, p.Seq, p.ID,
-	)
-	if err != nil {
-		return false, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected == 0 {
-		return false, nil
+	if upsert {
+		var createdUnix int64
+		err = tx.QueryRow(
+			`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				name=excluded.name,
+				proxy_type=excluded.proxy_type,
+				host=excluded.host,
+				port=excluded.port,
+				username=excluded.username,
+				password=excluded.password,
+				seq=excluded.seq RETURNING created_at`,
+			p.ID, p.Name, p.Type, p.Host, p.Port,
+			p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
+		).Scan(&createdUnix)
+		if err != nil {
+			return model.UserProxy{}, false, err
+		}
+		p.CreatedAt = time.Unix(createdUnix, 0)
+	} else {
+		res, err := tx.Exec(
+			`UPDATE user_proxies SET
+				name = ?,
+				proxy_type = ?,
+				host = ?,
+				port = ?,
+				username = ?,
+				password = ?,
+				seq = ?
+			 WHERE id = ?`,
+			p.Name, p.Type, p.Host, p.Port,
+			p.Username, p.Password, p.Seq, p.ID,
+		)
+		if err != nil {
+			return model.UserProxy{}, false, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return model.UserProxy{}, false, err
+		}
+		if affected == 0 {
+			return model.UserProxy{}, false, nil
+		}
 	}
 	nextRev, addrCleared, err := clearProxyAddrAndBumpUIStateTx(tx, p.ID)
 	if err != nil {
-		return false, err
+		return model.UserProxy{}, false, err
 	}
 	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-		return false, err
+		return model.UserProxy{}, false, err
 	}
 	if addrCleared {
 		s.recordSettingsVersion(nextRev)
 	}
-	return true, nil
+	return p, true, nil
 }
 
 // clearProxyAddrAndBumpUIStateTx drops the cached resolved address of selectedID from
@@ -1340,28 +1234,23 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 	if p.UpdatedAt.IsZero() {
 		p.UpdatedAt = time.Now()
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(
+			`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, position_sec=excluded.position_sec, duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`,
+			p.ID, p.Kind, p.PositionSec, p.DurationSec, p.UpdatedAt.Unix(),
+		); err != nil {
+			return err
+		}
+		if err := clearBlockedLegacyProgressOwnersTx(tx, p.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`DELETE FROM playback_progress WHERE rowid IN (
+			SELECT rowid FROM playback_progress ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?
+		)`, maxPlaybackProgressEntries)
 		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(
-		`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-		 VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, position_sec=excluded.position_sec, duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`,
-		p.ID, p.Kind, p.PositionSec, p.DurationSec, p.UpdatedAt.Unix(),
-	); err != nil {
-		return err
-	}
-	if err := clearBlockedLegacyProgressOwnersTx(tx, p.ID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE rowid IN (
-		SELECT rowid FROM playback_progress ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?
-	)`, maxPlaybackProgressEntries); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
 // MigratePlaybackProgress moves a legacy checkpoint and removes duplicate legacy IDs
@@ -1370,67 +1259,48 @@ func (s *Store) MigratePlaybackProgress(oldID, newID string, duplicateIDs ...str
 	if strings.TrimSpace(newID) == "" {
 		return errors.New("empty new playback progress id")
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// A same-ID migration moves no row: it must not run the UPDATE at all, because SQLite still
-	// reports one affected row for `SET id = id` and that would retire ownership that still
-	// describes the untouched checkpoint. Explicit duplicate cleanup below continues to run.
-	var cleared []string
-	if oldID != newID {
-		result, err := tx.Exec(`UPDATE OR IGNORE playback_progress SET id = ? WHERE id = ?`, newID, oldID)
-		if err != nil {
-			return err
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		var cleared []string
+		if oldID != newID {
+			result, err := tx.Exec(`UPDATE OR IGNORE playback_progress SET id = ? WHERE id = ?`, newID, oldID)
+			if err != nil {
+				return err
+			}
+			moved, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if moved > 0 {
+				cleared = append(cleared, oldID, newID)
+			}
 		}
-		moved, err := result.RowsAffected()
-		if err != nil {
-			return err
+		allIDs := append([]string{oldID}, duplicateIDs...)
+		for _, id := range allIDs {
+			result, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ?
+				AND EXISTS (SELECT 1 FROM playback_progress WHERE id = ?)`, id, newID, newID)
+			if err != nil {
+				return err
+			}
+			deleted, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if deleted > 0 {
+				cleared = append(cleared, id)
+			}
 		}
-		// Only rows that actually moved or were deleted may give up their retained legacy
-		// ownership: a no-op migration must leave the bookkeeping of the untouched rows exactly
-		// as it was.
-		if moved > 0 {
-			cleared = append(cleared, oldID, newID)
-		}
-	}
-	// Checkpoint IDs are unique across kinds.
-	allIDs := append([]string{oldID}, duplicateIDs...)
-	for _, id := range allIDs {
-		result, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ?
-			AND EXISTS (SELECT 1 FROM playback_progress WHERE id = ?)`, id, newID, newID)
-		if err != nil {
-			return err
-		}
-		deleted, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if deleted > 0 {
-			cleared = append(cleared, id)
-		}
-	}
-	if err := clearBlockedLegacyProgressOwnersTx(tx, cleared...); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+		return clearBlockedLegacyProgressOwnersTx(tx, cleared...)
+	})
 }
 
 // DeletePlaybackProgress removes a saved playback position.
 func (s *Store) DeletePlaybackProgress(id string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
-		return err
-	}
-	if err := clearBlockedLegacyProgressOwnersTx(tx, id); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+			return err
+		}
+		return clearBlockedLegacyProgressOwnersTx(tx, id)
+	})
 }
 
 // GetFusionCalibration loads saved A/V sync offset for a channel key.
@@ -1480,17 +1350,14 @@ func (s *Store) SaveFusionCalibration(cal model.FusionCalibration) error {
 // UPDATE, so skipping unchanged rows keeps a large drag reorder proportional to
 // the rows that actually moved.
 func (s *Store) ReorderConfigs(orderedIDs []string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for i, id := range orderedIDs {
-		if _, err := tx.Exec(`UPDATE configs SET seq = ? WHERE id = ? AND seq != ?`, i, id, i); err != nil {
-			return err
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		for i, id := range orderedIDs {
+			if _, err := tx.Exec(`UPDATE configs SET seq = ? WHERE id = ? AND seq != ?`, i, id, i); err != nil {
+				return err
+			}
 		}
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+		return nil
+	})
 }
 
 // ReorderFavorites transactionally persists seq values matching orderedKeys.
@@ -1498,22 +1365,19 @@ func (s *Store) ReorderConfigs(orderedIDs []string) error {
 // `AND seq != ?` (matching ReorderConfigs), and a single prepared statement is
 // reused across all keys.
 func (s *Store) ReorderFavorites(orderedKeys []string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.Prepare(`UPDATE favorites SET seq = ? WHERE key = ? AND seq != ?`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for i, k := range orderedKeys {
-		if _, err := stmt.Exec(i, k, i); err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		stmt, err := tx.Prepare(`UPDATE favorites SET seq = ? WHERE key = ? AND seq != ?`)
+		if err != nil {
 			return err
 		}
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+		defer stmt.Close()
+		for i, k := range orderedKeys {
+			if _, err := stmt.Exec(i, k, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ErrFavoriteGroupTooLong indicates a favorite group name exceeds the backup string field limit.
@@ -1551,70 +1415,69 @@ func (s *Store) updateFavoriteGroup(key string, expected *model.Favorite, group 
 		}
 	}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return model.Favorite{}, err
-	}
-	defer tx.Rollback()
-
-	var chJSON string
-	var seq int
-	var createdUnix int64
-	err = tx.QueryRow(
-		`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`,
-		key,
-	).Scan(&chJSON, &seq, &createdUnix)
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.Favorite{}, ErrFavoriteNotFound
-	}
-	if err != nil {
-		return model.Favorite{}, err
-	}
-	var ch model.Channel
-	if err := json.Unmarshal([]byte(chJSON), &ch); err != nil {
+	var out model.Favorite
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		var chJSON string
+		var seq int
+		var createdUnix int64
+		err := tx.QueryRow(
+			`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`,
+			key,
+		).Scan(&chJSON, &seq, &createdUnix)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFavoriteNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var ch model.Channel
+		if err := json.Unmarshal([]byte(chJSON), &ch); err != nil {
+			if expected != nil {
+				return ErrFavoriteConflict
+			}
+			return err
+		}
+		if ch == nil {
+			if expected != nil {
+				return ErrFavoriteConflict
+			}
+			ch = model.Channel{}
+		}
 		if expected != nil {
-			return model.Favorite{}, ErrFavoriteConflict
+			storedCanon, storedKey := canonicalFavoriteChannel(ch)
+			if storedKey != expKey || !favoriteChannelsEqual(storedCanon, expCh) || seq != expected.Seq {
+				return ErrFavoriteConflict
+			}
+			if !expected.CreatedAt.IsZero() && createdUnix != expected.CreatedAt.Unix() {
+				return ErrFavoriteConflict
+			}
 		}
-		return model.Favorite{}, err
-	}
-	if ch == nil {
-		if expected != nil {
-			return model.Favorite{}, ErrFavoriteConflict
+		if group == "" {
+			delete(ch, model.KeyGroupTitle)
+		} else {
+			ch[model.KeyGroupTitle] = group
 		}
-		ch = model.Channel{}
-	}
-	if expected != nil {
-		storedCanon, storedKey := canonicalFavoriteChannel(ch)
-		if storedKey != expKey || !favoriteChannelsEqual(storedCanon, expCh) || seq != expected.Seq {
-			return model.Favorite{}, ErrFavoriteConflict
+		ch.EnsureKey()
+		ch[model.KeyEntryID] = key
+		data, err := json.Marshal(ch)
+		if err != nil {
+			return err
 		}
-		if !expected.CreatedAt.IsZero() && createdUnix != expected.CreatedAt.Unix() {
-			return model.Favorite{}, ErrFavoriteConflict
+		if _, err := tx.Exec(`UPDATE favorites SET channel_json = ? WHERE key = ?`, string(data), key); err != nil {
+			return err
 		}
-	}
-	if group == "" {
-		delete(ch, model.KeyGroupTitle)
-	} else {
-		ch[model.KeyGroupTitle] = group
-	}
-	ch.EnsureKey()
-	ch[model.KeyEntryID] = key
-	data, err := json.Marshal(ch)
+		out = model.Favorite{
+			Key:       key,
+			Channel:   ch,
+			Seq:       seq,
+			CreatedAt: time.Unix(createdUnix, 0),
+		}
+		return nil
+	})
 	if err != nil {
 		return model.Favorite{}, err
 	}
-	if _, err := tx.Exec(`UPDATE favorites SET channel_json = ? WHERE key = ?`, string(data), key); err != nil {
-		return model.Favorite{}, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-		return model.Favorite{}, err
-	}
-	return model.Favorite{
-		Key:       key,
-		Channel:   ch,
-		Seq:       seq,
-		CreatedAt: time.Unix(createdUnix, 0),
-	}, nil
+	return out, nil
 }
 
 // UpdateConfigCategoryOrder atomically updates category_list_json and category_map_json and increments rev.
@@ -1639,40 +1502,36 @@ func (s *Store) updateConfigCategoryOrder(id string, expectedRev *int64, categor
 	}
 	catsJSON := mustMarshalJSON(ordered, "[]")
 	catMapJSON := mustMarshalJSON(categoryMap, "{}")
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 	var newRev int64
-	if expectedRev != nil {
-		err = tx.QueryRow(
-			`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ? RETURNING rev`,
-			catsJSON, catMapJSON, time.Now().Unix(), id, *expectedRev,
-		).Scan(&newRev)
-		if errors.Is(err, sql.ErrNoRows) {
-			var exists int
-			if checkErr := tx.QueryRow(`SELECT 1 FROM configs WHERE id = ?`, id).Scan(&exists); errors.Is(checkErr, sql.ErrNoRows) {
-				return 0, fmt.Errorf("配置不存在：%s", id)
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		var err error
+		if expectedRev != nil {
+			err = tx.QueryRow(
+				`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ? RETURNING rev`,
+				catsJSON, catMapJSON, time.Now().Unix(), id, *expectedRev,
+			).Scan(&newRev)
+			if errors.Is(err, sql.ErrNoRows) {
+				var exists int
+				if checkErr := tx.QueryRow(`SELECT 1 FROM configs WHERE id = ?`, id).Scan(&exists); errors.Is(checkErr, sql.ErrNoRows) {
+					return fmt.Errorf("配置不存在：%s", id)
+				}
+				return ErrConfigConflict
 			}
-			return 0, ErrConfigConflict
+		} else {
+			err = tx.QueryRow(
+				`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+				catsJSON, catMapJSON, time.Now().Unix(), id,
+			).Scan(&newRev)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("配置不存在：%s", id)
+			}
 		}
-	} else {
-		err = tx.QueryRow(
-			`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-			catsJSON, catMapJSON, time.Now().Unix(), id,
-		).Scan(&newRev)
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("配置不存在：%s", id)
+		if err != nil {
+			return err
 		}
-	}
+		return bumpConfigRevSeqTx(tx, newRev)
+	})
 	if err != nil {
-		return 0, err
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
-		return 0, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return 0, err
 	}
 	return newRev, nil
@@ -1681,26 +1540,21 @@ func (s *Store) updateConfigCategoryOrder(id string, expectedRev *int64, categor
 // UpdateConfigBanCategories atomically updates ban_category_list_json and increments rev.
 func (s *Store) UpdateConfigBanCategories(id string, banList []string) (int64, error) {
 	banJSON := mustMarshalJSON(banList, "[]")
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 	var newRev int64
-	err = tx.QueryRow(
-		`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-		banJSON, time.Now().Unix(), id,
-	).Scan(&newRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("配置不存在：%s", id)
-	}
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		err := tx.QueryRow(
+			`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+			banJSON, time.Now().Unix(), id,
+		).Scan(&newRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("配置不存在：%s", id)
+		}
+		if err != nil {
+			return err
+		}
+		return bumpConfigRevSeqTx(tx, newRev)
+	})
 	if err != nil {
-		return 0, err
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
-		return 0, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return 0, err
 	}
 	return newRev, nil
@@ -1711,47 +1565,41 @@ func (s *Store) UpdateConfigBanCategories(id string, banList []string) (int64, e
 // channels_json is only read and unmarshaled when banAll needs it and the persisted category list
 // is empty, so Hide All/Show All on a large playlist stay cheap.
 func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, nil, err
-	}
-	defer tx.Rollback()
-
-	var catsJSON string
-	err = tx.QueryRow(`SELECT category_list_json FROM configs WHERE id = ?`, id).Scan(&catsJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil, fmt.Errorf("配置不存在：%s", id)
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	var next []string
-	if banAll {
-		var cats []string
-		_ = json.Unmarshal([]byte(catsJSON), &cats)
-		if len(cats) == 0 {
-			var channelsJSON string
-			if err := tx.QueryRow(`SELECT channels_json FROM configs WHERE id = ?`, id).Scan(&channelsJSON); err != nil {
-				return 0, nil, err
-			}
-			var chs []model.Channel
-			_ = json.Unmarshal([]byte(channelsJSON), &chs)
-			cats = model.ExtractCategories(chs)
-		}
-		next = cats
-	}
-	banJSON := mustMarshalJSON(next, "[]")
 	var newRev int64
-	if err := tx.QueryRow(
-		`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-		banJSON, time.Now().Unix(), id,
-	).Scan(&newRev); err != nil {
-		return 0, nil, err
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
-		return 0, nil, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
+	var next []string
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		var catsJSON string
+		err := tx.QueryRow(`SELECT category_list_json FROM configs WHERE id = ?`, id).Scan(&catsJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("配置不存在：%s", id)
+		}
+		if err != nil {
+			return err
+		}
+		if banAll {
+			var cats []string
+			_ = json.Unmarshal([]byte(catsJSON), &cats)
+			if len(cats) == 0 {
+				var channelsJSON string
+				if err := tx.QueryRow(`SELECT channels_json FROM configs WHERE id = ?`, id).Scan(&channelsJSON); err != nil {
+					return err
+				}
+				var chs []model.Channel
+				_ = json.Unmarshal([]byte(channelsJSON), &chs)
+				cats = model.ExtractCategories(chs)
+			}
+			next = cats
+		}
+		banJSON := mustMarshalJSON(next, "[]")
+		if err := tx.QueryRow(
+			`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+			banJSON, time.Now().Unix(), id,
+		).Scan(&newRev); err != nil {
+			return err
+		}
+		return bumpConfigRevSeqTx(tx, newRev)
+	})
+	if err != nil {
 		return 0, nil, err
 	}
 	return newRev, next, nil

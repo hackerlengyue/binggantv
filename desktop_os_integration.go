@@ -108,6 +108,30 @@ func (a *app) reapplyThemeChrome() {
 	}
 }
 
+func runWhenAppReady[K comparable](key K, isLiveUI func() bool, pending map[K]bool, applyNow, applyDeferred func()) {
+	if mygo.App.IsReady() {
+		applyNow()
+		return
+	}
+	if !isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pending[key] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pending[key] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pending, key)
+		desktopReadyMu.Unlock()
+		applyDeferred()
+	})
+}
+
 // applyNativeAppearance synchronizes the app's appearance setting with MyGo's
 // native OS theme source. In headless tests without an injected hook it is a
 // no-op so unit tests never mutate OS theme state.
@@ -121,29 +145,14 @@ func (a *app) applyNativeAppearance() {
 		a.reapplyThemeChrome()
 		return
 	}
-	if mygo.App.IsReady() {
-		mygo.Theme.SetSource(src)
-		a.reapplyThemeChrome()
-		return
-	}
-	if !a.isLiveUI() {
-		return
-	}
-	desktopReadyMu.Lock()
-	if pendingAppearanceApp[a] {
-		desktopReadyMu.Unlock()
-		return
-	}
-	pendingAppearanceApp[a] = true
-	desktopReadyMu.Unlock()
-
-	mygo.App.WhenReady(func() {
-		desktopReadyMu.Lock()
-		delete(pendingAppearanceApp, a)
-		desktopReadyMu.Unlock()
+	apply := func() {
 		mygo.Theme.SetSource(themeSourceForAppearance(a.settings.appearance))
 		a.reapplyThemeChrome()
-	})
+	}
+	runWhenAppReady(a, a.isLiveUI, pendingAppearanceApp, func() {
+		mygo.Theme.SetSource(src)
+		a.reapplyThemeChrome()
+	}, apply)
 }
 
 // clampProgress01 clamps a progress fraction into [0, 1], mapping NaN and
@@ -196,27 +205,10 @@ func (a *app) registerNativeLanguages() {
 		nativeSetLanguages(tags)
 		return
 	}
-	if mygo.App.IsReady() {
-		mygo.App.SetLanguages(tags...)
-		return
-	}
-	if !a.isLiveUI() {
-		return
-	}
-	desktopReadyMu.Lock()
-	if pendingLanguagesApp[a] {
-		desktopReadyMu.Unlock()
-		return
-	}
-	pendingLanguagesApp[a] = true
-	desktopReadyMu.Unlock()
-
-	mygo.App.WhenReady(func() {
-		desktopReadyMu.Lock()
-		delete(pendingLanguagesApp, a)
-		desktopReadyMu.Unlock()
-		mygo.App.SetLanguages(supportedNativeLanguageTags()...)
-	})
+	runWhenAppReady(a, a.isLiveUI, pendingLanguagesApp,
+		func() { mygo.App.SetLanguages(tags...) },
+		func() { mygo.App.SetLanguages(supportedNativeLanguageTags()...) },
+	)
 }
 
 // applyNativeLocale synchronizes kankan's language preference with MyGo's
@@ -235,31 +227,16 @@ func (a *app) applyNativeLocale(isStartup bool) {
 	if isStartup && tag == "" && strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != "" {
 		return
 	}
-	if mygo.App.IsReady() {
-		mygo.App.SetLocale(tag)
-		return
-	}
-	if !a.isLiveUI() {
-		return
-	}
-	desktopReadyMu.Lock()
-	if pendingLocaleApp[a] {
-		desktopReadyMu.Unlock()
-		return
-	}
-	pendingLocaleApp[a] = true
-	desktopReadyMu.Unlock()
-
-	mygo.App.WhenReady(func() {
-		desktopReadyMu.Lock()
-		delete(pendingLocaleApp, a)
-		desktopReadyMu.Unlock()
-		cur := nativeLocaleTagForSetting(a.settings.language)
-		if isStartup && cur == "" && strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != "" {
-			return
-		}
-		mygo.App.SetLocale(cur)
-	})
+	runWhenAppReady(a, a.isLiveUI, pendingLocaleApp,
+		func() { mygo.App.SetLocale(tag) },
+		func() {
+			cur := nativeLocaleTagForSetting(a.settings.language)
+			if isStartup && cur == "" && strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != "" {
+				return
+			}
+			mygo.App.SetLocale(cur)
+		},
+	)
 }
 
 func applyWindowProgress(w *mygo.Window, pb mygo.ProgressBar) bool {
@@ -707,26 +684,7 @@ func windowsURLSchemeClaimedState(hkcrCmd, hkcuCmd, recordedCmd, currentExe stri
 	if strings.TrimSpace(hkcrCmd) == "" {
 		return false
 	}
-	if strings.TrimSpace(hkcuCmd) == "" || strings.TrimSpace(currentExe) == "" {
-		return true
-	}
-	// An unquoted command whose executable boundary cannot be identified is
-	// left untouched: repairing from a guessed path could redirect a foreign
-	// handler that happens to share a prefix with ours.
-	if !windowsCommandExecutableBoundaryCertain(hkcuCmd) {
-		return true
-	}
-	registeredExe := parseWindowsCommandExecutable(hkcuCmd)
-	if registeredExe == "" || sameWindowsExePath(registeredExe, currentExe) {
-		return true
-	}
-	if !windowsCommandMatchesRecorded(hkcuCmd, recordedCmd) {
-		return true
-	}
-	if !windowsRegisteredExeMissing(registeredExe, exeExists) {
-		return true
-	}
-	return false
+	return !windowsFileAssocCommandNeedsUpdate(hkcuCmd, recordedCmd, currentExe, exeExists)
 }
 
 // windowsFileAssocCommandNeedsUpdate reports whether an existing per-user
@@ -915,45 +873,24 @@ func (m *windowManager) showAboutPanel() {
 
 func (m *windowManager) buildDockMenu() *mygo.Menu {
 	lang := m.app.settings.language
+	item := func(id, labelKey string, fn func()) *mygo.MenuItem {
+		return &mygo.MenuItem{ID: id, Label: i18n.T(lang, labelKey), Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
+	}
 	return mygo.NewMenu([]*mygo.MenuItem{
-		{
-			ID:    "dock-main-window",
-			Label: i18n.T(lang, "主窗口"),
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				m.openMainWindow()
-			},
-		},
-		{
-			ID:    "dock-quick-play",
-			Label: i18n.T(lang, "快速播放"),
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				m.app.quickPlayError = ""
-				m.openQuickPlayWindow()
-			},
-		},
-		{
-			ID:    "dock-browser",
-			Label: i18n.T(lang, "网页嗅探浏览器"),
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				m.openBrowserFromMenu()
-			},
-		},
-		{
-			ID:    "dock-split",
-			Label: i18n.T(lang, "多画面分屏"),
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				m.openSplitFromMenu()
-			},
-		},
+		item("dock-main-window", "主窗口", func() { m.openMainWindow() }),
+		item("dock-quick-play", "快速播放", func() { m.app.quickPlayError = ""; m.openQuickPlayWindow() }),
+		item("dock-browser", "网页嗅探浏览器", func() { m.openBrowserFromMenu() }),
+		item("dock-split", "多画面分屏", func() { m.openSplitFromMenu() }),
 		mygo.Separator(),
-		{
-			ID:    "dock-settings",
-			Label: i18n.T(lang, "设置…"),
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				m.openSettingsWindow()
-			},
-		},
+		item("dock-settings", "设置…", func() { m.openSettingsWindow() }),
 	})
+}
+
+func (m *windowManager) runWhenPlatformReady(targetOS string, pending map[*windowManager]bool, apply, retry func()) {
+	if runtime.GOOS != targetOS {
+		return
+	}
+	runWhenAppReady(m, m.app.isLiveUI, pending, apply, retry)
 }
 
 // setupDockMenu installs the localized macOS Dock menu. It is a no-op on
@@ -967,56 +904,25 @@ func (m *windowManager) setupDockMenu() {
 		nativeSetDockMenu(menu)
 		return
 	}
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	if mygo.App.IsReady() {
+	m.runWhenPlatformReady("darwin", pendingDockMgr, func() {
 		mygo.App.Dock.SetMenu(menu)
-		return
-	}
-	if !m.app.isLiveUI() {
-		return
-	}
-	desktopReadyMu.Lock()
-	if pendingDockMgr[m] {
-		desktopReadyMu.Unlock()
-		return
-	}
-	pendingDockMgr[m] = true
-	desktopReadyMu.Unlock()
-
-	mygo.App.WhenReady(func() {
-		desktopReadyMu.Lock()
-		delete(pendingDockMgr, m)
-		desktopReadyMu.Unlock()
-		m.setupDockMenu()
-	})
+	}, m.setupDockMenu)
 }
 
 func (m *windowManager) buildJumpListTasks() []mygo.JumpListTask {
 	lang := m.app.settings.language
-	return []mygo.JumpListTask{
-		{
-			Title:       i18n.T(lang, "快速播放"),
-			Description: i18n.T(lang, "快速播放"),
-			Args:        []string{"--quick-play"},
-		},
-		{
-			Title:       i18n.T(lang, "网页嗅探浏览器"),
-			Description: i18n.T(lang, "网页嗅探浏览器"),
-			Args:        []string{"--browser"},
-		},
-		{
-			Title:       i18n.T(lang, "多画面分屏"),
-			Description: i18n.T(lang, "多画面分屏"),
-			Args:        []string{"--split"},
-		},
-		{
-			Title:       i18n.T(lang, "设置"),
-			Description: i18n.T(lang, "设置"),
-			Args:        []string{"--settings"},
-		},
+	specs := [][2]string{
+		{"快速播放", "--quick-play"},
+		{"网页嗅探浏览器", "--browser"},
+		{"多画面分屏", "--split"},
+		{"设置", "--settings"},
 	}
+	tasks := make([]mygo.JumpListTask, len(specs))
+	for i, spec := range specs {
+		title := i18n.T(lang, spec[0])
+		tasks[i] = mygo.JumpListTask{Title: title, Description: title, Args: []string{spec[1]}}
+	}
+	return tasks
 }
 
 // setupJumpList installs the localized Windows taskbar JumpList tasks. It is a
@@ -1030,32 +936,11 @@ func (m *windowManager) setupJumpList() {
 		nativeSetJumpListTasks(tasks)
 		return
 	}
-	if runtime.GOOS != "windows" {
-		return
-	}
-	if mygo.App.IsReady() {
+	m.runWhenPlatformReady("windows", pendingJumpListMgr, func() {
 		if err := mygo.App.JumpList.SetTasks(tasks); err != nil {
 			log.Printf("kankan: set jump list tasks: %v", err)
 		}
-		return
-	}
-	if !m.app.isLiveUI() {
-		return
-	}
-	desktopReadyMu.Lock()
-	if pendingJumpListMgr[m] {
-		desktopReadyMu.Unlock()
-		return
-	}
-	pendingJumpListMgr[m] = true
-	desktopReadyMu.Unlock()
-
-	mygo.App.WhenReady(func() {
-		desktopReadyMu.Lock()
-		delete(pendingJumpListMgr, m)
-		desktopReadyMu.Unlock()
-		m.setupJumpList()
-	})
+	}, m.setupJumpList)
 }
 
 // recordRecentDocument registers an existing local file with the OS recent
@@ -1352,10 +1237,6 @@ func buildDroppedLocalVideoChannel(path string, language ...string) (model.Chann
 	return ch, cleanPath, true
 }
 
-func importDroppedPlaylist(a *app, path string, winGen uint64) {
-	importDroppedPlaylistForEpoch(a, path, winGen, a.storeEpoch.Load())
-}
-
 func importDroppedPlaylistForEpoch(a *app, path string, winGen uint64, expectedEpoch uint64) {
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
 		return
@@ -1436,19 +1317,7 @@ func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []dropped
 	m.app.recordRecentFiles(ctx, recent, winScopeMain)
 }
 
-// handlePlayerWindowFileDrop routes files dropped onto the Player window:
-// videos open in the player, sidecar subtitles load into the active player, and
-// playlists open the Main window and import asynchronously.
-func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
-	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
-		return
-	}
-	m.withDroppedFiles(winScopePlayer, e.Paths, func(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
-		m.routePlayerWindowDrop(ctx, files, snap)
-	})
-}
-
-func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
+func (m *windowManager) routeAuxWindowDrop(scope windowScope, ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot, allowSubtitles bool) {
 	var (
 		recent    []string
 		videos    []model.Channel
@@ -1463,17 +1332,19 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 				videos = append(videos, ch)
 			}
 		case droppedFileSubtitle:
-			subtitles = append(subtitles, file.path)
+			if allowSubtitles {
+				subtitles = append(subtitles, file.path)
+			}
 		case droppedFilePlaylist:
 			playlists = append(playlists, file.path)
 		}
 	}
 	if len(videos) == 0 && len(subtitles) == 0 && len(playlists) == 0 {
-		m.app.setNoticeFor(winScopePlayer, unsupportedDropNotice(m.app.settings.language, winScopePlayer), true)
+		m.app.setNoticeFor(scope, unsupportedDropNotice(m.app.settings.language, scope), true)
 		return
 	}
 	// A subtitle-only drop still belongs to the playback request it landed on.
-	canLoadSubtitle := m.app.player.loadReqID == snap.loadReqID && m.app.player.sessionActive && m.app.player.channel != nil
+	canLoadSubtitle := allowSubtitles && m.app.player.loadReqID == snap.loadReqID && m.app.player.sessionActive && m.app.player.channel != nil
 	if len(videos) > 0 {
 		if !m.app.isVideoDropFresh(snap) {
 			recent = nil
@@ -1483,8 +1354,10 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 			openDroppedLocalVideo(m.app, videos[0], videos, 0)
 			// An external handoff may leave the old built-in request in place or
 			// close it. Attach the sidecar only when this video owns a new request.
-			canLoadSubtitle = m.app.player.loadReqID != oldReqID &&
-				m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
+			if allowSubtitles {
+				canLoadSubtitle = m.app.player.loadReqID != oldReqID &&
+					m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
+			}
 		}
 	}
 	if len(subtitles) > 0 && canLoadSubtitle {
@@ -1499,7 +1372,21 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 			}
 		}
 	}
-	m.app.recordRecentFiles(ctx, recent, winScopePlayer)
+	m.app.recordRecentFiles(ctx, recent, scope)
+}
+
+// handlePlayerWindowFileDrop routes files dropped onto the Player window:
+// videos open in the player, sidecar subtitles load into the active player, and
+// playlists open the Main window and import asynchronously.
+func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
+	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
+		return
+	}
+	m.withDroppedFiles(winScopePlayer, e.Paths, m.routePlayerWindowDrop)
+}
+
+func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
+	m.routeAuxWindowDrop(winScopePlayer, ctx, files, snap, true)
 }
 
 // handleQuickPlayWindowFileDrop routes files dropped onto the Quick Play
@@ -1513,41 +1400,5 @@ func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 }
 
 func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
-	var (
-		recent    []string
-		videos    []model.Channel
-		playlists []string
-	)
-	for _, file := range files {
-		switch file.kind {
-		case droppedFileVideo:
-			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
-				recent = append(recent, cleanPath)
-				videos = append(videos, ch)
-			}
-		case droppedFilePlaylist:
-			playlists = append(playlists, file.path)
-		}
-	}
-	if len(videos) == 0 && len(playlists) == 0 {
-		m.app.setNoticeFor(winScopeQuick, unsupportedDropNotice(m.app.settings.language, winScopeQuick), true)
-		return
-	}
-	if len(videos) > 0 {
-		if m.app.isVideoDropFresh(snap) {
-			openDroppedLocalVideo(m.app, videos[0], videos, 0)
-		} else {
-			recent = nil
-		}
-	}
-	if len(playlists) > 0 && !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
-		openDroppedMainWindow(m)
-		if !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
-			winGen := m.app.currentMainWinGen()
-			for _, p := range playlists {
-				importDroppedPlaylistForEpoch(m.app, p, winGen, snap.storeEpoch)
-			}
-		}
-	}
-	m.app.recordRecentFiles(ctx, recent, winScopeQuick)
+	m.routeAuxWindowDrop(winScopeQuick, ctx, files, snap, false)
 }

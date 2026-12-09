@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -376,6 +378,9 @@ func privateDBFile(path string) error {
 func tightenDBPermissions(dbPath string) error {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		if err := privateDBFile(dbPath + suffix); err != nil {
+			if suffix != "" && isSidecarAbsentErr(err) {
+				continue
+			}
 			return fmt.Errorf("secure database file %q: %w", filepath.Base(dbPath)+suffix, err)
 		}
 	}
@@ -403,6 +408,39 @@ func (s *Store) finishSensitiveWrite(err error) error {
 		s.tightenSidecarPermissions()
 	}
 	return err
+}
+
+func (s *Store) withTx(fn func(*sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) withSensitiveTx(fn func(*sql.Tx) error) error {
+	return s.finishSensitiveWrite(s.withTx(fn))
+}
+
+func (s *Store) withSettingsRevisionTx(fn func(*sql.Tx) error) error {
+	var next uint64
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		var err error
+		next, err = bumpUIStateRevisionTx(tx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.recordSettingsVersion(next)
+	return nil
 }
 
 // tightenSidecarPermissionsForPath is the path-level half of tightenSidecarPermissions so
@@ -560,14 +598,15 @@ func openStore(dbPath string, verifyMode openVerifyMode) (*Store, error) {
 		}
 	}
 	if !inMem && heldCleanLockEx && cleanLock != nil {
+		// Clear any owned .clean stamp BEFORE releasing LOCK_EX, then downgrade to
+		// LOCK_SH and clear once more to close Linux's non-atomic flock(2) EX->SH
+		// downgrade window (Windows uses an atomic 2-byte LockFileEx protocol).
+		removeCleanShutdownStamp(dbPath)
 		if err := cleanLock.downgradeToShared(); err != nil {
 			_ = db.Close()
 			s.releaseSettingsVersionRef()
 			return nil, fmt.Errorf("downgrade clean shutdown lock: %w", err)
 		}
-		// Clear any .clean marker that could have been written during a non-atomic
-		// EX->SH downgrade window (Linux flock(2) / Windows LockFileEx); startup
-		// verification already completed safely while LOCK_EX was continuously held.
 		removeCleanShutdownStamp(dbPath)
 	}
 	initErr := s.init()
@@ -1062,6 +1101,11 @@ const (
 	// Any UTF-8 basename <= 60 bytes has maxAliasUTF8Len <= 240 (max 4x byte expansion
 	// under NFD + case-folding + pre-NFD singletons), so 240 + len(".clean.lock") = 251 <= 255.
 	cleanShutdownFastPathMaxBaseBytes = 60
+	quarantineDirSuffix               = ".corrupt-*"
+	// os.MkdirTemp formats a random uint32 in base 10 (at most 10 ASCII digits).
+	quarantineDirMaxRandDigits = 10
+	quarantineDirMaxOverhead   = len(".corrupt-") + quarantineDirMaxRandDigits
+	quarantineFastPathMaxBytes = (maxCleanShutdownSidecarNameBytes - quarantineDirMaxOverhead) / 4
 )
 
 var (
@@ -1147,25 +1191,119 @@ func maxAliasUTF8Len(key string, caseInsensitive, nfdInsensitive bool) int {
 	return total
 }
 
-func cleanShutdownSidecarBase(dbPath string) string {
-	base := filepath.Base(dbPath)
-	if len(base) <= cleanShutdownFastPathMaxBaseBytes {
-		return dbPath
+func swapASCIICase(s string) (string, bool) {
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			if !changed {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+				changed = true
+			}
+			b.WriteByte(c - 'a' + 'A')
+		case c >= 'A' && c <= 'Z':
+			if !changed {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+				changed = true
+			}
+			b.WriteByte(c - 'A' + 'a')
+		default:
+			if changed {
+				b.WriteByte(c)
+			}
+		}
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+// probeDirCaseInsensitive determines directory case-sensitivity empirically when
+// OS metadata queries (pathconf _PC_CASE_SENSITIVE on Darwin or
+// FileCaseSensitiveInfo on Windows) are indeterminate or unsupported on a mount
+// (such as SMB, exFAT, FAT32, or FUSE). It prefers read-only Lstat/SameFile
+// probing against an existing entry containing ASCII letters, falling back to a
+// temporary probe file in dir before returning defaultInsensitive.
+func probeDirCaseInsensitive(dir string, defaultInsensitive bool) bool {
+	if entries, err := os.ReadDir(dir); err == nil {
+		limit := min(len(entries), 64)
+		for _, entry := range entries[:limit] {
+			name := entry.Name()
+			swapped, ok := swapASCIICase(name)
+			if !ok {
+				continue
+			}
+			fi1, err1 := os.Lstat(filepath.Join(dir, name))
+			if err1 != nil {
+				continue
+			}
+			fi2, err2 := os.Lstat(filepath.Join(dir, swapped))
+			if err2 == nil {
+				return os.SameFile(fi1, fi2)
+			}
+			if errors.Is(err2, os.ErrNotExist) {
+				return false
+			}
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".kankan-case-probe-a*")
+	if err == nil {
+		tmpPath := tmp.Name()
+		_ = tmp.Close()
+		defer func() { _ = os.Remove(tmpPath) }()
+		fi1, err1 := os.Lstat(tmpPath)
+		if err1 == nil {
+			if swapped, ok := swapASCIICase(filepath.Base(tmpPath)); ok {
+				fi2, err2 := os.Lstat(filepath.Join(dir, swapped))
+				if err2 == nil {
+					return os.SameFile(fi1, fi2)
+				}
+				if errors.Is(err2, os.ErrNotExist) {
+					return false
+				}
+			}
+		}
+	}
+	return defaultInsensitive
+}
+
+func boundedSidecarBase(dbPath string, fastPathMaxBytes, suffixOverhead int, hashedPrefix string) (base string, hashed bool) {
+	origBase := filepath.Base(dbPath)
+	if len(origBase) <= fastPathMaxBytes {
+		return origBase, false
 	}
 	dir := filepath.Dir(dbPath)
 	caseInsensitive := dirIsCaseInsensitive(dir)
 	nfdInsensitive := dirIsNFDInsensitive(dir)
-	canonBase := base
+	canonBase := origBase
 	if caseInsensitive || nfdInsensitive {
 		canonBase = canonicalOnDiskBase(dbPath)
 	}
 	key := canonicalSidecarKey(canonBase, caseInsensitive, nfdInsensitive)
 	maxLen := maxAliasUTF8Len(key, caseInsensitive, nfdInsensitive)
-	if maxLen+len(cleanShutdownStampLockSuffix) <= maxCleanShutdownSidecarNameBytes {
-		return dbPath
+	if len(origBase)+suffixOverhead <= maxCleanShutdownSidecarNameBytes && maxLen+suffixOverhead <= maxCleanShutdownSidecarNameBytes {
+		return origBase, false
 	}
 	sum := sha256.Sum256([]byte(key))
-	return filepath.Join(dir, ".kankan-clean-"+hex.EncodeToString(sum[:16]))
+	return hashedPrefix + hex.EncodeToString(sum[:16]), true
+}
+
+func cleanShutdownSidecarBase(dbPath string) string {
+	base, hashed := boundedSidecarBase(dbPath, cleanShutdownFastPathMaxBaseBytes, len(cleanShutdownStampLockSuffix), ".kankan-clean-")
+	if !hashed {
+		return dbPath
+	}
+	return filepath.Join(filepath.Dir(dbPath), base)
+}
+
+func quarantineDirPattern(dbPath string) string {
+	base, _ := boundedSidecarBase(dbPath, quarantineFastPathMaxBytes, quarantineDirMaxOverhead, ".kankan-corrupt-")
+	return base + quarantineDirSuffix
 }
 
 func cleanShutdownStampPath(dbPath string) string {
@@ -1302,17 +1440,21 @@ func removeCleanShutdownStampLocked(dbPath string) {
 	_ = os.Remove(stampPath)
 }
 
+func isSidecarAbsentErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
 func walOrJournalHasPendingState(dbPath string) bool {
 	if walInfo, err := os.Lstat(dbPath + "-wal"); err == nil {
 		if !walInfo.Mode().IsRegular() || walInfo.Size() != 0 {
 			return true
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !isSidecarAbsentErr(err) {
 		return true
 	}
 	if _, err := os.Lstat(dbPath + "-journal"); err == nil {
 		return true
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !isSidecarAbsentErr(err) {
 		return true
 	}
 	return false
@@ -1345,10 +1487,12 @@ func parseCleanShutdownStamp(raw []byte) (int64, int64, string, bool) {
 	return size, mtimeUnixNano, hashHex, true
 }
 
-// hashRegularDBFile computes the SHA-256 hex digest of dbPath after verifying via Lstat/SameFile
-// that the opened handle refers to the exact regular file observed in lstatInfo.
+// hashRegularDBFile computes the SHA-256 hex digest of dbPath after opening it
+// without following symlinks (and without blocking on a swapped FIFO) and
+// verifying via Lstat/SameFile that the handle refers to the exact regular file
+// observed in lstatInfo.
 func hashRegularDBFile(dbPath string, lstatInfo os.FileInfo) (int64, int64, string, error) {
-	f, err := os.Open(dbPath)
+	f, err := openRegularNoFollow(dbPath)
 	if err != nil {
 		return 0, 0, "", err
 	}
@@ -1425,7 +1569,7 @@ func readOwnedCleanShutdownStamp(stampPath string) ([]byte, bool) {
 	if lstatInfo.Size() <= 0 || lstatInfo.Size() > maxCleanShutdownStampSize {
 		return nil, false
 	}
-	f, err := os.Open(stampPath)
+	f, err := openRegularNoFollow(stampPath)
 	if err != nil {
 		return nil, false
 	}
@@ -1646,7 +1790,7 @@ func quarantineDatabase(path string) (string, error) {
 	// lock sidecar would split lock inodes across processes if quarantine fails
 	// (or another process already holds LOCK_SH on the original inode).
 	removeCleanShutdownStamp(path)
-	dir, err := os.MkdirTemp(filepath.Dir(path), filepath.Base(path)+".corrupt-*")
+	dir, err := os.MkdirTemp(filepath.Dir(path), quarantineDirPattern(path))
 	if err != nil {
 		return "", err
 	}
@@ -1679,7 +1823,7 @@ func quarantineDatabase(path string) (string, error) {
 	sidecars := []string{"-wal", "-shm", "-journal"}
 	for _, suffix := range append(sidecars, "") {
 		info, err := os.Lstat(path + suffix)
-		if suffix != "" && errors.Is(err, os.ErrNotExist) {
+		if suffix != "" && isSidecarAbsentErr(err) {
 			continue
 		}
 		if err != nil {
@@ -1694,7 +1838,7 @@ func quarantineDatabase(path string) (string, error) {
 		moved = append(moved, suffix)
 	}
 	for _, suffix := range sidecars {
-		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(path + suffix); !isSidecarAbsentErr(err) {
 			// A concurrent writer may have created a sidecar. Restore the database
 			// without replacing the new sidecar and stop recovery.
 			return rollback(fmt.Errorf("sidecar remains after quarantine: %s", path+suffix))
@@ -1845,7 +1989,7 @@ func migrateHeaderKeysOnCurrentSchema(tx *sql.Tx) error {
 // and the pre-upgrade request-header semantics. It returns ok=false for snapshots whose runtime
 // ID cannot be derived from the snapshot alone (Stalker commands, local-file playback), leaving
 // those rows untouched.
-func channelNetworkProgressIDs(ch model.Channel) (legacyID, currentID string, ok bool) {
+func channelNetworkProgressTarget(ch model.Channel) (prefix, target string, ok bool) {
 	if ch == nil {
 		return "", "", false
 	}
@@ -1855,27 +1999,42 @@ func channelNetworkProgressIDs(ch model.Channel) (legacyID, currentID string, ok
 	if channelLocalMediaRoute(ch) {
 		return "", "", false
 	}
-	var base string
 	switch {
 	case ch.MediaID() != "":
-		base = "media:" + ch.MediaID()
+		return "media:", ch.MediaID(), true
 	case ch.FusionIdentity() != "":
 		// Network Fusion playback IDs are FusionIdentity plus the header fingerprint (see
 		// app.currentPlaybackProgressID).
-		base = ch.FusionIdentity()
+		return "", ch.FusionIdentity(), true
 	case strings.TrimSpace(ch[model.KeyStalkerCmd]) != "":
 		return "", "", false
 	case strings.TrimSpace(ch.URL()) != "":
-		base = "net:" + ch.URL()
+		return "net:", ch.URL(), true
 	default:
 		return "", "", false
 	}
-	legacyID, currentID = base, base
-	if identity := ch.LegacyRequestHeaderIdentity(); identity != "" {
-		legacyID += "\x00" + identity
+}
+
+func channelNetworkProgressIDs(ch model.Channel) (legacyID, currentID string, ok bool) {
+	prefix, target, ok := channelNetworkProgressTarget(ch)
+	if !ok {
+		return "", "", false
 	}
-	if identity := ch.RequestHeaderIdentity(); identity != "" {
-		currentID += "\x00" + identity
+	uaLit := ch[model.KeyHTTPUserAgentLiteral]
+	httpHeader, httpUA, httpRef := ch[model.KeyHTTPHeader], ch[model.KeyHTTPUserAgent], ch[model.KeyHTTPReferrer]
+	legacyHdr := model.LegacyRequestHeaderIdentityForParts(httpHeader, httpUA, httpRef, uaLit)
+	currentHdr := model.RequestHeaderIdentityForParts(httpHeader, httpUA, httpRef, uaLit)
+	if legacyHdr == "" {
+		legacyID = prefix + target
+	} else {
+		legacyID = prefix + target + "\x00" + legacyHdr
+	}
+	if currentHdr == legacyHdr {
+		currentID = legacyID
+	} else if currentHdr == "" {
+		currentID = prefix + target
+	} else {
+		currentID = prefix + target + "\x00" + currentHdr
 	}
 	return legacyID, currentID, true
 }
@@ -1939,21 +2098,50 @@ func (scan *progressOwnerScan) noteSnapshot(ch model.Channel) {
 	}
 	scan.noteRoute(ch)
 	// Alternate routes are playable channels in their own right, so each stored route is a
-	// candidate owner of its own progress ID.
-	for _, sub := range ch.SubChannels() {
-		scan.noteRoute(sub)
+	// candidate owner of its own progress ID. Skip JSON unmarshaling when no sub-channels exist.
+	if ch[model.KeySubChannels] != "" {
+		for _, sub := range ch.SubChannels() {
+			scan.noteRoute(sub)
+		}
 	}
 }
 
 // noteRouteForIDs records ownership evidence for ch only when its legacy progress ID belongs to
 // wanted, keeping memory bounded to the checkpoint IDs actually being resolved.
 func (scan *progressOwnerScan) noteRouteForIDs(ch model.Channel, wanted map[string]struct{}) bool {
-	legacyID, currentID, ok := channelNetworkProgressIDs(ch)
+	if ch == nil {
+		return false
+	}
+	return scan.noteRouteForIDsWithHeaders(ch, ch[model.KeyHTTPHeader], ch[model.KeyHTTPUserAgent], ch[model.KeyHTTPReferrer], wanted)
+}
+
+func (scan *progressOwnerScan) noteRouteForIDsWithHeaders(ch model.Channel, httpHeader, httpUA, httpRef string, wanted map[string]struct{}) bool {
+	prefix, target, ok := channelNetworkProgressTarget(ch)
 	if !ok {
 		return false
 	}
-	if _, relevant := wanted[legacyID]; !relevant {
+	uaLit := ch[model.KeyHTTPUserAgentLiteral]
+	legacyHdr := model.LegacyRequestHeaderIdentityForParts(httpHeader, httpUA, httpRef, uaLit)
+	// Probe wanted with a stack buffer so non-matching routes allocate nothing.
+	var stackBuf [256]byte
+	buf := append(stackBuf[:0], prefix...)
+	buf = append(buf, target...)
+	if legacyHdr != "" {
+		buf = append(buf, '\x00')
+		buf = append(buf, legacyHdr...)
+	}
+	if _, relevant := wanted[string(buf)]; !relevant {
 		return false
+	}
+	legacyID := string(buf)
+	currentHdr := model.RequestHeaderIdentityForParts(httpHeader, httpUA, httpRef, uaLit)
+	var currentID string
+	if currentHdr == legacyHdr {
+		currentID = legacyID
+	} else if currentHdr == "" {
+		currentID = prefix + target
+	} else {
+		currentID = prefix + target + "\x00" + currentHdr
 	}
 	if legacyID == currentID {
 		scan.liveUnchanged[legacyID] = struct{}{}
@@ -1967,14 +2155,29 @@ func (scan *progressOwnerScan) noteRouteForIDs(ch model.Channel, wanted map[stri
 	return true
 }
 
+func (scan *progressOwnerScan) noteSnapshotForIDsWithSource(ch model.Channel, cfg *model.Config, sctx *source.MergeSourceContext, wanted map[string]struct{}) bool {
+	if len(ch) == 0 || len(wanted) == 0 {
+		return false
+	}
+	matched := false
+	source.ForEachMaterializedRouteHeaders(ch, cfg, sctx, func(route model.Channel, httpHeader, httpUA, httpRef string) {
+		if scan.noteRouteForIDsWithHeaders(route, httpHeader, httpUA, httpRef, wanted) {
+			matched = true
+		}
+	})
+	return matched
+}
+
 func (scan *progressOwnerScan) noteSnapshotForIDs(ch model.Channel, wanted map[string]struct{}) bool {
 	if len(ch) == 0 || len(wanted) == 0 {
 		return false
 	}
 	matched := scan.noteRouteForIDs(ch, wanted)
-	for _, sub := range ch.SubChannels() {
-		if scan.noteRouteForIDs(sub, wanted) {
-			matched = true
+	if ch[model.KeySubChannels] != "" {
+		for _, sub := range ch.SubChannels() {
+			if scan.noteRouteForIDs(sub, wanted) {
+				matched = true
+			}
 		}
 	}
 	return matched
@@ -2027,17 +2230,25 @@ FROM configs LEFT JOIN config_last_play lp ON lp.config_id = configs.id`
 				cfg.MetaData = nil
 			}
 		}
+		sctx := source.NewMergeSourceContext(cfg)
 		snapshot := func(ch model.Channel) {
 			if len(ch) == 0 {
 				return
 			}
-			note(source.SnapshotChannelWithSource(ch, cfg))
+			note(source.SnapshotChannelInPlaceWithContext(ch, cfg, sctx))
 		}
-		if len(bytes.TrimSpace(channelsRaw)) > 0 {
-			var channels []model.Channel
-			if err := json.Unmarshal(channelsRaw, &channels); err == nil {
-				for _, ch := range channels {
-					snapshot(ch)
+		if trimmed := bytes.TrimSpace(channelsRaw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			dec := jsontext.NewDecoder(bytes.NewReader(trimmed))
+			if tok, err := dec.ReadToken(); err == nil && tok.Kind() == jsontext.KindBeginArray {
+				reusedCh := make(model.Channel, 16)
+				for dec.PeekKind() != jsontext.KindEndArray {
+					ch, ok, err := readStreamedChannelInto(dec, reusedCh)
+					if err != nil {
+						break
+					}
+					if ok {
+						snapshot(ch)
+					}
 				}
 			}
 		}
@@ -2054,6 +2265,7 @@ FROM configs LEFT JOIN config_last_play lp ON lp.config_id = configs.id`
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	reusedRowCh := make(model.Channel, 16)
 	for _, table := range []string{"favorites", "recently_play"} {
 		rows, err := tx.Query(`SELECT channel_json FROM ` + table)
 		if err != nil {
@@ -2065,8 +2277,9 @@ FROM configs LEFT JOIN config_last_play lp ON lp.config_id = configs.id`
 				_ = rows.Close()
 				return err
 			}
-			var ch model.Channel
-			if err := json.Unmarshal([]byte(raw), &ch); err != nil {
+			dec := jsontext.NewDecoder(strings.NewReader(raw))
+			ch, ok, err := readStreamedChannelInto(dec, reusedRowCh)
+			if err != nil || !ok {
 				continue
 			}
 			note(ch)
@@ -2720,20 +2933,17 @@ func (s *Store) updateConfigMetadata(cfg, origin *model.Config, checkRev bool) (
 	if cfg == nil || strings.TrimSpace(cfg.ID) == "" {
 		return 0, errors.New("invalid config")
 	}
-	// Keep the proxy and metadata checks in the same transaction as the update.
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	if err := clearMissingConfigProxyTx(tx, cfg); err != nil {
-		return 0, err
-	}
 	headersJSON := mustMarshalJSON(cfg.Headers, "{}")
 	metaJSON := mustMarshalJSON(cfg.MetaData, "{}")
 	mergeIDsJSON := mustMarshalJSON(cfg.MergeSourceIDs, "[]")
 	now := time.Now()
-	q := `
+	var newRev int64
+	// Keep the proxy and metadata checks in the same transaction as the update.
+	if err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		if err := clearMissingConfigProxyTx(tx, cfg); err != nil {
+			return err
+		}
+		q := `
 UPDATE configs SET
 	title = ?,
 	remote_url = ?,
@@ -2752,21 +2962,21 @@ UPDATE configs SET
 	updated_at = ?,
 	rev = rev + 1
 WHERE id = ?`
-	args := []any{
-		cfg.DisplayTitle(), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
-		headersJSON, metaJSON, cfg.RefreshInterval,
-		boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
-		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay),
-		mergeIDsJSON, strings.TrimSpace(cfg.ProxyID), now.Unix(), cfg.ID,
-	}
-	if origin != nil {
-		if err := checkMetadataCollections(tx, cfg, origin); err != nil {
-			return 0, err
+		args := []any{
+			cfg.DisplayTitle(), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
+			headersJSON, metaJSON, cfg.RefreshInterval,
+			boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
+			boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay),
+			mergeIDsJSON, strings.TrimSpace(cfg.ProxyID), now.Unix(), cfg.ID,
 		}
-		// Each scalar column must still hold the value the form loaded, or the value being
-		// written, and nothing else. A third value means another writer changed it after the
-		// form opened: the UPDATE matches no row and the caller reports a conflict.
-		q += `
+		if origin != nil {
+			if err := checkMetadataCollections(tx, cfg, origin); err != nil {
+				return err
+			}
+			// Each scalar column must still hold the value the form loaded, or the value being
+			// written, and nothing else. A third value means another writer changed it after the
+			// form opened: the UPDATE matches no row and the caller reports a conflict.
+			q += `
 	AND (title = ? OR title = ?)
 	AND (remote_url = ? OR remote_url = ?)
 	AND (username = ? OR username = ?)
@@ -2778,58 +2988,42 @@ WHERE id = ?`
 	AND (no_preview = ? OR no_preview = ?)
 	AND (hide_delay = ? OR hide_delay = ?)
 	AND (proxy_id = ? OR proxy_id = ?)`
-		args = append(args,
-			cfg.DisplayTitle(), origin.DisplayTitle(),
-			cfg.RemoteURL, origin.RemoteURL,
-			cfg.Username, origin.Username,
-			cfg.Password, origin.Password,
-			cfg.EPGURL, origin.EPGURL,
-			cfg.RefreshInterval, origin.RefreshInterval,
-			boolToInt(cfg.AutoRefresh), boolToInt(origin.AutoRefresh),
-			boolToInt(cfg.AutoRefreshPreview), boolToInt(origin.AutoRefreshPreview),
-			boolToInt(cfg.NoPreview), boolToInt(origin.NoPreview),
-			boolToInt(cfg.HideDelay), boolToInt(origin.HideDelay),
-			strings.TrimSpace(cfg.ProxyID), strings.TrimSpace(origin.ProxyID),
-		)
-		// The row must still be at the revision origin was read from, even when that
-		// revision is 0: a row persisted before config revisions existed must still
-		// reject a concurrent bump atomically on its first metadata write. A
-		// background commit (a channel refresh, an archive) advances the revision
-		// without changing any editable column, so the column checks above alone
-		// would let this stale write revert metadata the background row no longer
-		// carries. Checking the revision in the same UPDATE makes that write match
-		// no row.
-		if checkRev {
-			q += `
+			args = append(args,
+				cfg.DisplayTitle(), origin.DisplayTitle(),
+				cfg.RemoteURL, origin.RemoteURL,
+				cfg.Username, origin.Username,
+				cfg.Password, origin.Password,
+				cfg.EPGURL, origin.EPGURL,
+				cfg.RefreshInterval, origin.RefreshInterval,
+				boolToInt(cfg.AutoRefresh), boolToInt(origin.AutoRefresh),
+				boolToInt(cfg.AutoRefreshPreview), boolToInt(origin.AutoRefreshPreview),
+				boolToInt(cfg.NoPreview), boolToInt(origin.NoPreview),
+				boolToInt(cfg.HideDelay), boolToInt(origin.HideDelay),
+				strings.TrimSpace(cfg.ProxyID), strings.TrimSpace(origin.ProxyID),
+			)
+			if checkRev {
+				q += `
 	AND rev = ?`
-			args = append(args, origin.Rev)
+				args = append(args, origin.Rev)
+			}
 		}
-	}
-	q += `
+		q += `
 RETURNING rev;
 `
-	var newRev int64
-	err = tx.QueryRow(q, args...).Scan(&newRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		if origin != nil {
-			// The row is gone, or it moved past the revision this snapshot was
-			// read from, or a metadata column moved to a third value while the
-			// form was open. All mean this write is stale.
-			return 0, ErrConfigConflict
+		err := tx.QueryRow(q, args...).Scan(&newRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			if origin != nil {
+				return ErrConfigConflict
+			}
+			return fmt.Errorf("配置不存在：%s", cfg.ID)
 		}
-		return 0, fmt.Errorf("配置不存在：%s", cfg.ID)
-	}
-	if err != nil {
-		return 0, fmt.Errorf("update config metadata %s: %w", cfg.ID, err)
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
+		if err != nil {
+			return fmt.Errorf("update config metadata %s: %w", cfg.ID, err)
+		}
+		return bumpConfigRevSeqTx(tx, newRev)
+	}); err != nil {
 		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	// The committed WAL frames carry the source URL, Xtream credentials and headers.
-	s.tightenSidecarPermissions()
 	cfg.UpdatedAt = now
 	cfg.Rev = newRev
 	return newRev, nil
@@ -2930,24 +3124,19 @@ func (s *Store) SavePreparedConfigCASWithDeps(p *PreparedConfigSave, expectedRev
 		return 0, errors.New("nil prepared config")
 	}
 	cfg := p.Config
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
-		return 0, err
-	}
-	if err := clearMissingConfigProxyTx(tx, cfg); err != nil {
-		return 0, err
-	}
-
-	if expectedRev == math.MaxInt64 {
-		return 0, errors.New("config revision exhausted")
-	}
-
-	const q = `
+	var nextRev int64
+	var archive bool
+	if err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
+			return err
+		}
+		if err := clearMissingConfigProxyTx(tx, cfg); err != nil {
+			return err
+		}
+		if expectedRev == math.MaxInt64 {
+			return errors.New("config revision exhausted")
+		}
+		const q = `
 UPDATE configs SET
 	title=?,
 	config_type=?,
@@ -2981,33 +3170,26 @@ UPDATE configs SET
 	rev = rev + 1
 WHERE id = ? AND rev = ? RETURNING rev, archive;
 `
-	var nextRev int64
-	var archive bool
-	err = tx.QueryRow(q,
-		cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
-		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
-		p.channelsJSON, p.catsJSON, p.banCatsJSON, p.categoryMapJSON, cfg.SelectedCategory,
-		cfg.ChannelCount, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
-		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Invalid),
-		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID,
-		cfg.UpdatedAt.Unix(),
-		cfg.ID, expectedRev,
-	).Scan(&nextRev, &archive)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrConfigConflict
-	}
-	if err != nil {
-		return 0, fmt.Errorf("save prepared config %s: %w", cfg.ID, err)
-	}
-	if err := bumpConfigRevSeqTx(tx, nextRev); err != nil {
+		err := tx.QueryRow(q,
+			cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
+			p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
+			p.channelsJSON, p.catsJSON, p.banCatsJSON, p.categoryMapJSON, cfg.SelectedCategory,
+			cfg.ChannelCount, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
+			boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Invalid),
+			cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID,
+			cfg.UpdatedAt.Unix(),
+			cfg.ID, expectedRev,
+		).Scan(&nextRev, &archive)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConfigConflict
+		}
+		if err != nil {
+			return fmt.Errorf("save prepared config %s: %w", cfg.ID, err)
+		}
+		return bumpConfigRevSeqTx(tx, nextRev)
+	}); err != nil {
 		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	// Credential-bearing WAL frames were just committed; keep the sidecars owner-only
-	// even if something widened them after Open.
-	s.tightenSidecarPermissions()
 	cfg.Rev = nextRev
 	cfg.Archive = archive
 	if archive {
@@ -3069,33 +3251,21 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 	if p == nil || p.Config == nil {
 		return errors.New("nil prepared config")
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
+	var inserted bool
+	if err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
+			return err
+		}
+		if err := assignPreparedConfigSeqTx(tx, p); err != nil {
+			return err
+		}
+		var err error
+		inserted, err = execSaveConfig(tx, p, false, false)
+		return err
+	}); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
-		return err
-	}
-	if err := assignPreparedConfigSeqTx(tx, p); err != nil {
-		return err
-	}
-	inserted, err := execSaveConfig(tx, p, false, false)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
-	// WAL frames are credentials too.
-	s.tightenSidecarPermissions()
 	if p.Config.Archive || inserted {
-		// writeConfigRow persisted selected=0: an archived config is never selected, and a
-		// plain save never marks a newly inserted row selected. Publish that committed state
-		// onto the caller's copy only now that the transaction committed: a failed save
-		// (for example ErrConfigConflict) must leave Selected exactly as the caller passed it.
 		p.Config.Selected = false
 	}
 	return nil
@@ -3346,15 +3516,10 @@ func (s *Store) GetConfigMetadata(id string) (*model.Config, error) {
 
 // DeleteConfig removes a config by ID.
 func (s *Store) DeleteConfig(id string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		_, err := deleteConfigTx(tx, id)
 		return err
-	}
-	defer tx.Rollback()
-	if _, err := deleteConfigTx(tx, id); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
 func deleteConfigTx(tx *sql.Tx, id string) (bool, error) {
@@ -3378,28 +3543,21 @@ func (s *Store) DeleteConfigAndReconcile(id string) (string, error) {
 
 // DeleteConfigsAndReconcile applies the selection fallback once, after the entire batch.
 func (s *Store) DeleteConfigsAndReconcile(ids []string) (string, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	deletedSelected := false
-	for _, id := range ids {
-		selected, err := deleteConfigTx(tx, id)
-		if err != nil {
-			return "", err
+	var activeID string
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		deletedSelected := false
+		for _, id := range ids {
+			selected, err := deleteConfigTx(tx, id)
+			if err != nil {
+				return err
+			}
+			deletedSelected = deletedSelected || selected
 		}
-		deletedSelected = deletedSelected || selected
-	}
-	activeID, err := reconcileSelectionTx(tx, deletedSelected)
-	if err != nil {
-		return "", err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-		return "", err
-	}
-	return activeID, nil
+		var err error
+		activeID, err = reconcileSelectionTx(tx, deletedSelected)
+		return err
+	})
+	return activeID, err
 }
 
 // SetConfigArchiveAndReconcile atomically toggles a config's archive status and reconciles
@@ -3413,35 +3571,28 @@ func (s *Store) SetConfigArchiveAndReconcile(id string, archive bool) (string, e
 // persisted selection in a single transaction, returning both the resulting active config ID and
 // the target config's updated rev column.
 func (s *Store) SetConfigArchiveAndReconcileWithRev(id string, archive bool) (string, int64, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", 0, err
-	}
-	defer tx.Rollback()
-
-	var wasSelected int
-	_ = tx.QueryRow(`SELECT selected FROM configs WHERE id = ?`, id).Scan(&wasSelected)
+	var activeID string
 	var newRev int64
-	err = tx.QueryRow(
-		`UPDATE configs SET archive = ?, selected = CASE WHEN ? != 0 THEN 0 ELSE selected END, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-		boolToInt(archive), boolToInt(archive), time.Now().Unix(), id,
-	).Scan(&newRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, fmt.Errorf("配置不存在：%s", id)
-	}
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		var wasSelected int
+		_ = tx.QueryRow(`SELECT selected FROM configs WHERE id = ?`, id).Scan(&wasSelected)
+		err := tx.QueryRow(
+			`UPDATE configs SET archive = ?, selected = CASE WHEN ? != 0 THEN 0 ELSE selected END, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+			boolToInt(archive), boolToInt(archive), time.Now().Unix(), id,
+		).Scan(&newRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("配置不存在：%s", id)
+		}
+		if err != nil {
+			return err
+		}
+		if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
+			return err
+		}
+		activeID, err = reconcileSelectionTx(tx, archive && wasSelected != 0)
+		return err
+	})
 	if err != nil {
-		return "", 0, err
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
-		return "", 0, err
-	}
-	// Only fall back to another usable config when the currently applied config was archived.
-	// Deleting/archiving an unapplied config or unarchiving must never silently apply another config.
-	activeID, err := reconcileSelectionTx(tx, archive && wasSelected != 0)
-	if err != nil {
-		return "", 0, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return "", 0, err
 	}
 	return activeID, newRev, nil
@@ -3501,33 +3652,21 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 	if p.Config.Archive {
 		return errors.New("已归档的配置不能设为当前应用配置")
 	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
+	if err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
+			return err
+		}
+		if err := assignPreparedConfigSeqTx(tx, p); err != nil {
+			return err
+		}
+		if err := clearOtherConfigSelectionsTx(tx, p.Config.ID); err != nil {
+			return err
+		}
+		_, err := execSaveConfig(tx, p, true, true)
+		return err
+	}); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
-		return err
-	}
-	if err := assignPreparedConfigSeqTx(tx, p); err != nil {
-		return err
-	}
-	if err := clearOtherConfigSelectionsTx(tx, p.Config.ID); err != nil {
-		return err
-	}
-	// The selection is staged for the SQL write; the caller's Config learns about it only
-	// after commit, so a rejected save (ErrConfigConflict) leaves Selected untouched.
-	if _, err := execSaveConfig(tx, p, true, true); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
-	// WAL frames are credentials too.
-	s.tightenSidecarPermissions()
 	p.Config.Selected = !p.Config.Archive
 	return nil
 }
@@ -3551,35 +3690,24 @@ func (s *Store) SaveAndSelectConfig(cfg *model.Config) error {
 // SelectConfig marks exactly one non-archived existing config as selected.
 // Passing an empty id clears all selections.
 func (s *Store) SelectConfig(id string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if strings.TrimSpace(id) == "" {
-		if _, err := tx.Exec(`UPDATE configs SET selected = 0 WHERE selected != 0`); err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		if strings.TrimSpace(id) == "" {
+			_, err := tx.Exec(`UPDATE configs SET selected = 0 WHERE selected != 0`)
 			return err
 		}
-		return s.finishSensitiveWrite(tx.Commit())
-	}
-
-	var archive int
-	err = tx.QueryRow(`SELECT archive FROM configs WHERE id = ?`, id).Scan(&archive)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("配置不存在：%s", id)
-	}
-	if err != nil {
-		return err
-	}
-	if archive != 0 {
-		return errors.New("已归档的配置不能应用")
-	}
-
-	if err := setConfigSelectionTx(tx, id); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+		var archive int
+		err := tx.QueryRow(`SELECT archive FROM configs WHERE id = ?`, id).Scan(&archive)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("配置不存在：%s", id)
+		}
+		if err != nil {
+			return err
+		}
+		if archive != 0 {
+			return errors.New("已归档的配置不能应用")
+		}
+		return setConfigSelectionTx(tx, id)
+	})
 }
 
 func clearOtherConfigSelectionsTx(tx *sql.Tx, id string) error {
@@ -3646,40 +3774,40 @@ func (s *Store) DeleteFavorites(keys []string) (int, error) {
 		return 0, nil
 	}
 
-	tx, err := s.db.Begin()
+	deleted := 0
+	err := s.withSensitiveTx(func(tx *sql.Tx) error {
+		const deleteFavoritesChunkSize = 500
+		args := make([]any, 0, min(len(uniq), deleteFavoritesChunkSize))
+		var queryBuf strings.Builder
+		for start := 0; start < len(uniq); start += deleteFavoritesChunkSize {
+			chunk := uniq[start:min(start+deleteFavoritesChunkSize, len(uniq))]
+			queryBuf.Reset()
+			queryBuf.WriteString(`DELETE FROM favorites WHERE key IN (`)
+			args = args[:0]
+			for i, k := range chunk {
+				if i > 0 {
+					queryBuf.WriteByte(',')
+				}
+				queryBuf.WriteByte('?')
+				args = append(args, k)
+			}
+			queryBuf.WriteByte(')')
+			res, err := tx.Exec(queryBuf.String(), args...)
+			if err != nil {
+				return fmt.Errorf("delete favorites: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			deleted += int(n)
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-
-	const deleteFavoritesChunkSize = 500
-	deleted := 0
-	args := make([]any, 0, min(len(uniq), deleteFavoritesChunkSize))
-	var queryBuf strings.Builder
-	for start := 0; start < len(uniq); start += deleteFavoritesChunkSize {
-		chunk := uniq[start:min(start+deleteFavoritesChunkSize, len(uniq))]
-		queryBuf.Reset()
-		queryBuf.WriteString(`DELETE FROM favorites WHERE key IN (`)
-		args = args[:0]
-		for i, k := range chunk {
-			if i > 0 {
-				queryBuf.WriteByte(',')
-			}
-			queryBuf.WriteByte('?')
-			args = append(args, k)
-		}
-		queryBuf.WriteByte(')')
-		res, err := tx.Exec(queryBuf.String(), args...)
-		if err != nil {
-			return 0, fmt.Errorf("delete favorites: %w", err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		deleted += int(n)
-	}
-	return deleted, s.finishSensitiveWrite(tx.Commit())
+	return deleted, nil
 }
 
 // ToggleFavorite atomically adds or removes a channel snapshot from favorites.
@@ -3879,25 +4007,19 @@ func (s *Store) UpdateFavorite(oldKey string, fav model.Favorite) error {
 		created = time.Now().Unix()
 	}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if oldKey != "" && oldKey != newKey {
-		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, oldKey); err != nil {
-			return err
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		if oldKey != "" && oldKey != newKey {
+			if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, oldKey); err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json, seq=excluded.seq, created_at=excluded.created_at`,
-		newKey, string(data), fav.Seq, created,
-	); err != nil {
+		_, err := tx.Exec(
+			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json, seq=excluded.seq, created_at=excluded.created_at`,
+			newKey, string(data), fav.Seq, created,
+		)
 		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
 // ErrFavoriteConflict indicates a favorite was modified or restored by another action after
@@ -4287,36 +4409,21 @@ func (s *Store) SetSetting(key, val string) error {
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	persisted := val
-	if key == uiStateSettingKey {
-		persisted, err = sanitizeProxyInUIStateTx(tx, val)
-		if err != nil {
-			return err
+	return s.withSettingsRevisionTx(func(tx *sql.Tx) error {
+		persisted := val
+		if key == uiStateSettingKey {
+			var err error
+			persisted, err = sanitizeProxyInUIStateTx(tx, val)
+			if err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		key, persisted,
-	); err != nil {
+		_, err := tx.Exec(
+			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+			key, persisted,
+		)
 		return err
-	}
-	next, err := bumpUIStateRevisionTx(tx)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.recordSettingsVersion(next)
-	// kv_settings holds the settings blob with proxy credentials and API keys, so the write's
-	// WAL frames must not stay group/other-readable if the sidecar was widened mid-session.
-	s.tightenSidecarPermissions()
-	return nil
+	})
 }
 
 // SaveDeviceLocalSetting writes a device-local key that must never enter a backup payload.
@@ -4333,18 +4440,13 @@ func (s *Store) SaveDeviceLocalSetting(key, val string) error {
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
+	return s.withSensitiveTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(
+			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+			key, val,
+		)
 		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(
-		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		key, val,
-	); err != nil {
-		return err
-	}
-	return s.finishSensitiveWrite(tx.Commit())
+	})
 }
 
 // DeleteSetting removes one key from kv_settings without touching other persisted keys. The
@@ -4368,30 +4470,19 @@ func (s *Store) ResetUIPreferences() error {
 }
 
 func (s *Store) deleteSettings(keys ...string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if slices.Contains(keys, uiStateSettingKey) {
-		if _, err := migrateSearchHistory(tx); err != nil {
-			return err
+	return s.withSettingsRevisionTx(func(tx *sql.Tx) error {
+		if slices.Contains(keys, uiStateSettingKey) {
+			if _, err := migrateSearchHistory(tx); err != nil {
+				return err
+			}
 		}
-	}
-	for _, key := range keys {
-		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
-			return err
+		for _, key := range keys {
+			if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
+				return err
+			}
 		}
-	}
-	next, err := bumpUIStateRevisionTx(tx)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.recordSettingsVersion(next)
-	return s.finishSensitiveWrite(nil)
+		return nil
+	})
 }
 
 // clearPortableSettings preserves the bookkeeping and device-local rows across
@@ -4411,26 +4502,12 @@ func clearPortableSettings(tx *sql.Tx) error {
 func (s *Store) ResetSettings() error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := migrateSearchHistory(tx); err != nil {
-		return err
-	}
-	if err := clearPortableSettings(tx); err != nil {
-		return err
-	}
-	next, err := bumpUIStateRevisionTx(tx)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.recordSettingsVersion(next)
-	return s.finishSensitiveWrite(nil)
+	return s.withSettingsRevisionTx(func(tx *sql.Tx) error {
+		if _, err := migrateSearchHistory(tx); err != nil {
+			return err
+		}
+		return clearPortableSettings(tx)
+	})
 }
 
 type rowScanner interface {
