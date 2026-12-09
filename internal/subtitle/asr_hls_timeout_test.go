@@ -888,8 +888,15 @@ func TestResolveHLSAudioStreamFinding4QueryTokenAndBinaryResponseAbort(t *testin
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			// Stream 2 MiB in chunks; client must close immediately after headers.
+			// Stream 2 MiB in paced chunks so the Linux loopback TCP kernel buffer
+			// does not absorb the full 2 MiB before the client's header-time Close
+			// reaches the server.
 			for range 64 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
 				n, err := w.Write(chunk)
 				bytesWritten.Add(int64(n))
 				if err != nil {
