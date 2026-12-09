@@ -161,17 +161,32 @@ func (f *coverProbeFixture) runCount(t *testing.T) int {
 }
 
 // drainCoverProbeUntil pumps the fixture's UI dispatch queue and lays out a
-// frame after each job until cond holds or timeout fires.
+// frame until cond holds or timeout fires. Draining queued dispatches before
+// checking cond avoids racing ahead of publishUI(changeCatalogCards) when a
+// fast worker populates the cache before its UI callback runs.
 func drainCoverProbeUntil(t *testing.T, f *coverProbeFixture, tt *ui.Tester, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.After(timeout)
-	for !cond() {
+	for {
+		for {
+			select {
+			case fn := <-f.updates:
+				fn()
+			default:
+				goto drained
+			}
+		}
+	drained:
 		if tt != nil {
 			tt.Frame()
+		}
+		if cond() {
+			return
 		}
 		select {
 		case fn := <-f.updates:
 			fn()
+		case <-time.After(15 * time.Millisecond):
 		case <-deadline:
 			t.Fatal("timed out waiting for the mounted card's probe work")
 		}
@@ -212,9 +227,11 @@ func TestMountedCardProbeRetriesAfterBoundedQueueEviction(t *testing.T) {
 	key := f.key(cfg.Channels[0])
 
 	// Hold the only capture slot so the card's mount request has to wait in the
-	// bounded queue, the way a large scrolling burst does.
+	// bounded queue, the way a large scrolling burst does. Use a loopback URL so
+	// preview.Manager passes it straight to fake-ffmpeg (public hosts go through
+	// the loopback guard proxy, which strips the "hold" marker from -i).
 	a.previewMgr.RequestThumbnail(a.baseContext(), preview.ThumbnailRequest{
-		Key: "hold-blocker", StreamURL: "http://example.test/hold-blocker.ts", Force: true,
+		Key: "hold-blocker", StreamURL: "http://127.0.0.1/hold-blocker.ts", Force: true,
 	}, nil)
 
 	tt := newUITester(t, mountCoverProbeChannelsPage(a), 900, 600)
@@ -227,7 +244,7 @@ func TestMountedCardProbeRetriesAfterBoundedQueueEviction(t *testing.T) {
 	// dropped before any of the later fillers.
 	for i := 0; i < 70; i++ {
 		a.previewMgr.RequestThumbnail(a.baseContext(), preview.ThumbnailRequest{
-			Key: fmt.Sprintf("filler-%d", i), StreamURL: "http://example.test/hold-filler.ts", Force: true,
+			Key: fmt.Sprintf("filler-%d", i), StreamURL: "http://127.0.0.1/hold-filler.ts", Force: true,
 		}, nil)
 	}
 	if busy, _ := a.previewMgr.IsPendingOrCooling(key); busy {
@@ -443,7 +460,9 @@ func TestCompactGridLatencyProbeReactsToSettingsAndRefresh(t *testing.T) {
 // search strip, whose cards used to mount thumbnails without scheduling any
 // preview probe at all.
 func TestGlobalSearchStripSchedulesAndRetriesCardProbes(t *testing.T) {
-	news := model.Channel{model.KeyName: "News One", model.KeyURL: "http://example.test/news1.ts"}
+	// Loopback URL passes straight to fake-ffmpeg so the "hold" marker keeps
+	// the capture pending deterministically until CancelAll drops it.
+	news := model.Channel{model.KeyName: "News One", model.KeyURL: "http://127.0.0.1/news1-hold.ts"}
 	f := newCoverProbeFixture(t, coverProbeFixtureOptions{}, news)
 	a := f.app
 	a.activeTab = "search"
@@ -672,13 +691,11 @@ func TestMountedCardCoverUpdatesAfterNetworkChange(t *testing.T) {
 			tt := newUITester(t, mount, 1200, 800)
 			tt.Frame()
 			drainCoverProbeUntil(t, f, tt, 5*time.Second, func() bool {
-				_, ok := a.previewMgr.GetMemoryThumbnail(oldKey)
-				return ok
+				if _, ok := a.previewMgr.GetMemoryThumbnail(oldKey); !ok {
+					return false
+				}
+				return countImageColorPixels(tt.Image(), isRed) > 0
 			})
-			tt.Frame()
-			if reds := countImageColorPixels(tt.Image(), isRed); reds == 0 {
-				t.Fatalf("%s did not render initial red cover", tc.name)
-			}
 
 			// Next capture produces solid GREEN under the new User-Agent key.
 			writeSolidJPEG(t, filepath.Join(f.dir, "frame.jpg"), color.RGBA{R: 20, G: 230, B: 30, A: 255})
@@ -689,10 +706,11 @@ func TestMountedCardCoverUpdatesAfterNetworkChange(t *testing.T) {
 			}
 			a.publishUI(changeSettings | changeCatalog)
 			drainCoverProbeUntil(t, f, tt, 5*time.Second, func() bool {
-				_, ok := a.previewMgr.GetMemoryThumbnail(newKey)
-				return ok
+				if _, ok := a.previewMgr.GetMemoryThumbnail(newKey); !ok {
+					return false
+				}
+				return countImageColorPixels(tt.Image(), isGreen) > 0
 			})
-			tt.Frame()
 			img := tt.Image()
 			if greens := countImageColorPixels(img, isGreen); greens == 0 {
 				t.Fatalf("%s still rendered old cover after network change (reds=%d, greens=%d)",
