@@ -1551,7 +1551,7 @@ struct SwiftMEPlayerEmbeddedSubtitleTests {
                            aspectMode: 0, autoPlay: false, volume: 0, muted: true, rate: rate,
                            videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
                            videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
-                           loopFile: false, abLoopA: -1, abLoopB: -1)
+                           loopFile: false, abLoopA: -1, abLoopB: -1, liveStream: false, lowMemoryProfile: false)
     }
 
     private func waitFor(_ description: @autoclosure () -> String, timeout: Duration = .seconds(45), until condition: () -> Bool) async throws {

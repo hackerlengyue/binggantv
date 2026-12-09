@@ -1,6 +1,7 @@
 package action
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -227,5 +228,121 @@ func TestSegmentedNilSelectionDoesNotPanic(t *testing.T) {
 	tt.Frame()
 	if _, ok := tt.AccessByRole(ui.RoleRadio, "Week"); !ok {
 		t.Fatalf("choosing with no selection lost the options: %q", tt.Texts())
+	}
+}
+
+func TestSegmentedBlockShrinksBesideSiblingAndFillsColumn(t *testing.T) {
+	cases := []struct {
+		name  string
+		items []string
+	}{
+		{"two", []string{"First option", "Second option"}},
+		{"three", []string{"Alpha option", "Beta option", "Gamma option"}},
+		{"five", []string{"One item", "Two item", "Three item", "Four item", "Five item"}},
+	}
+	for _, tc := range cases {
+		t.Run("row_beside_sibling_"+tc.name, func(t *testing.T) {
+			sel := ui.NewSignal(0)
+			var group ui.Element
+			tt := testkit.NewTester(t, func() {
+				theme.Apply()
+				ui.Row().Style(s.Width(140), s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Box().Style(s.Width(44), s.Height(32), s.NoShrink(true))
+					group = Segmented(sel, tc.items, SegmentedProps{Block: true})
+				})
+			}, 400, 120)
+			tt.Advance(time.Second)
+			tt.Frame()
+			gb := group.Bounds()
+			if gb.X+gb.W > 140.5 {
+				t.Fatalf("block segmented right edge = %.2f (bounds=%+v), want <= 140", gb.X+gb.W, gb)
+			}
+			if gb.W <= 0 || gb.W > 88.5 {
+				t.Fatalf("block segmented width beside 44-DIP sibling + 8-DIP gap = %.2f, want in (0, 88]", gb.W)
+			}
+			last := segment(t, tt, tc.items[len(tc.items)-1])
+			if last.X+last.W > 140.5 {
+				t.Fatalf("last segment right edge = %.2f, want <= 140", last.X+last.W)
+			}
+		})
+	}
+
+	t.Run("column_fills_full_width", func(t *testing.T) {
+		sel := ui.NewSignal(0)
+		var group ui.Element
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			ui.Column().Style(s.Width(260), s.Height(200), s.Align(s.Center)).Children(func() {
+				group = Segmented(sel, periods, SegmentedProps{Block: true})
+			})
+		}, 400, 240)
+		tt.Advance(time.Second)
+		tt.Frame()
+		gb := group.Bounds()
+		if gb.W < 259 || gb.W > 261 {
+			t.Fatalf("block segmented width in 260-DIP column = %.2f, want 260", gb.W)
+		}
+		if gb.H < 36 || gb.H > 44 {
+			t.Fatalf("block segmented height in 200-DIP column = %.2f, want natural ~40", gb.H)
+		}
+	})
+
+	t.Run("unconstrained_non_block_no_spurious_tooltip", func(t *testing.T) {
+		sel := ui.NewSignal(0)
+		tt := testkit.NewTester(t, testkit.Centered(func() {
+			Segmented(sel, periods, SegmentedProps{})
+		}), 400, 120)
+		tt.Advance(time.Second)
+		week := segment(t, tt, "Week")
+		tt.MoveTo(week.Center())
+		tt.Advance(time.Second)
+		tt.Frame()
+		if n := strings.Count(strings.Join(tt.Texts(), "\n"), "Week"); n != 1 {
+			t.Errorf("unconstrained non-block Week text count = %d, want 1 (no spurious tooltip): %q", n, tt.Texts())
+		}
+	})
+}
+
+func TestSegmentedBlockFiveItemsIn140RowPaintsLabelsAndTooltip(t *testing.T) {
+	tk := theme.Light()
+	sel := ui.NewSignal(0)
+	items := []string{"Alpha Option", "Beta Option", "Gamma Option", "Delta Option", "Epsilon Option"}
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Row().Style(s.Width(140)).Children(func() {
+			Segmented(sel, items, SegmentedProps{Block: true})
+		})
+	}, 400, 120)
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	for i, label := range items {
+		segBounds := segment(t, tt, label)
+		if segBounds.X+segBounds.W > 140.5 {
+			t.Fatalf("segment %d (%q) overflows 140-DIP row: %+v", i, label, segBounds)
+		}
+		lblRect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("segment %d (%q) text node missing", i, label)
+		}
+		if lblRect.W <= 0 {
+			t.Fatalf("segment %d (%q) label rect has zero width: %+v (seg=%+v)", i, label, lblRect, segBounds)
+		}
+		bg := tk.BgLayout
+		if i == 0 {
+			bg = tk.BgElevated
+		}
+		if ink := testkit.Ink(tt, 400, lblRect, bg); testkit.Near(ink, bg) {
+			t.Errorf("segment %d (%q) painted no visible glyph/ellipsis pixels in %+v (ink=%+v bg=%+v)", i, label, lblRect, ink, bg)
+		}
+		tt.MoveTo(segBounds.Center())
+		tt.Advance(time.Second)
+		tt.Frame()
+		if n := strings.Count(strings.Join(tt.Texts(), "\n"), label); n != 2 {
+			t.Errorf("segment %d (%q) hover text count = %d, want 2 (label + truncation tooltip): %q", i, label, n, tt.Texts())
+		}
+		tt.MoveTo(ui.Point{X: 390, Y: 110})
+		tt.Advance(time.Second)
+		tt.Frame()
 	}
 }

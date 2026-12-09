@@ -3135,17 +3135,34 @@ func splitHeaderKV(seg string) (string, string, byte, bool) {
 // semicolonValueHeaders are HTTP headers whose standard syntax natively uses ';' inside a single
 // header value (cookie pairs, media-type parameters, link params, etc.).
 var semicolonValueHeaders = map[string]struct{}{
-	"cookie":                    {},
-	"content-type":              {},
-	"content-disposition":       {},
-	"accept":                    {},
-	"accept-language":           {},
-	"accept-encoding":           {},
-	"cache-control":             {},
-	"link":                      {},
-	"forwarded":                 {},
-	"prefer":                    {},
-	"strict-transport-security": {},
+	"cookie":                     {},
+	"content-type":               {},
+	"content-disposition":        {},
+	"accept":                     {},
+	"accept-language":            {},
+	"accept-encoding":            {},
+	"cache-control":              {},
+	"link":                       {},
+	"forwarded":                  {},
+	"prefer":                     {},
+	"strict-transport-security":  {},
+}
+
+// isHeaderParamContinuation reports whether a ';'-delimited key=value segment
+// is a parameter of the currently active header (e.g. Sec-CH-UA's `v="..."` or
+// Alt-Svc's `ma=...` / `persist=...`) rather than the start of a new header.
+func isHeaderParamContinuation(headerName, paramKey string, delim byte) bool {
+	if delim != '=' {
+		return false
+	}
+	switch strings.ToLower(headerName) {
+	case "sec-ch-ua", "sec-ch-ua-full-version-list":
+		return strings.EqualFold(paramKey, "v")
+	case "alt-svc":
+		return strings.EqualFold(paramKey, "ma") || strings.EqualFold(paramKey, "persist")
+	default:
+		return false
+	}
 }
 
 // ParseCustomHeaders parses header assignments used by playlists and local settings.
@@ -3185,6 +3202,145 @@ func forHeaderLine(raw string, visit func(line, separator string)) {
 	}
 }
 
+func hasLaterUnescapedQuote(line string, afterIdx int) bool {
+	for i := afterIdx + 1; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
+		if line[i] == '"' {
+			return true
+		}
+	}
+	return false
+}
+
+// isHeaderValueOpeningQuote reports whether the '"' at quoteIdx begins a new
+// semicolon-delimited "HeaderName=\"...\"" assignment rather than closing an
+// earlier unmatched quote opened at openIdx.
+func isHeaderValueOpeningQuote(line string, openIdx, quoteIdx, lastSemi int) bool {
+	if lastSemi <= openIdx {
+		return false
+	}
+	prefix := strings.TrimSpace(line[lastSemi+1 : quoteIdx])
+	if !strings.HasSuffix(prefix, "=") {
+		return false
+	}
+	name := strings.TrimSpace(prefix[:len(prefix)-1])
+	if name == "" {
+		return false
+	}
+	if _, _, delim, ok := splitHeaderKV(name + "=x"); !ok || delim != '=' {
+		return false
+	}
+	return hasLaterUnescapedQuote(line, quoteIdx)
+}
+
+func hasClosingQuote(line string, openIdx int) bool {
+	lastSemi := -1
+	for i := openIdx + 1; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
+		if line[i] == ';' {
+			lastSemi = i
+			continue
+		}
+		if line[i] == '"' {
+			if isHeaderValueOpeningQuote(line, openIdx, i, lastSemi) {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hasClosingParen(line string, openIdx int) bool {
+	depth := 1
+	inQuote := false
+	for i := openIdx + 1; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
+		if inQuote {
+			if line[i] == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch line[i] {
+		case '"':
+			if hasClosingQuote(line, i) {
+				inQuote = true
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cutCustomHeaderSegment splits line at the first ';' outside balanced
+// double-quoted strings (respecting '\"' escapes) and balanced '(...)'
+// comment groups (respecting '\(' / '\)' escapes and quoted strings). Unmatched
+// '"' or '(' are treated as literal characters so they cannot swallow
+// subsequent headers.
+func cutCustomHeaderSegment(line string) (segment, rest string, found bool) {
+	inQuote := false
+	parenDepth := 0
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inQuote {
+			if ch == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if parenDepth > 0 {
+			if ch == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			switch ch {
+			case '"':
+				if hasClosingQuote(line, i) {
+					inQuote = true
+				}
+			case '(':
+				parenDepth++
+			case ')':
+				parenDepth--
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if hasClosingQuote(line, i) {
+				inQuote = true
+			}
+		case '(':
+			if hasClosingParen(line, i) {
+				parenDepth++
+			}
+		case ';':
+			return line[:i], line[i+1:], true
+		}
+	}
+	return line, "", false
+}
+
 func visitCustomHeaderLine(line string, visit func(name, value string)) {
 	line = strings.Trim(line, " \t")
 	if line == "" {
@@ -3205,13 +3361,21 @@ func visitCustomHeaderLine(line string, visit func(name, value string)) {
 		visit(name, value)
 	}
 	for line != "" {
-		segment, rest, _ := strings.Cut(line, ";")
-		line = strings.Trim(rest, " \t")
-		segment = strings.Trim(segment, " \t")
+		rawSegment, rawRest, _ := cutCustomHeaderSegment(line)
+		line = rawRest
+		segment := strings.Trim(rawSegment, " \t")
 		if segment == "" {
 			continue
 		}
-		key, val, _, ok := splitHeaderKV(segment)
+		key, val, delim, ok := splitHeaderKV(segment)
+		if ok && name != "" && isHeaderParamContinuation(name, key, delim) {
+			if continuation.Len() == 0 {
+				continuation.WriteString(value)
+			}
+			continuation.WriteByte(';')
+			continuation.WriteString(strings.TrimRight(rawSegment, " \t"))
+			continue
+		}
 		if !ok && name != "" {
 			if continuation.Len() == 0 {
 				continuation.WriteString(value)
@@ -3229,11 +3393,13 @@ func visitCustomHeaderLine(line string, visit func(name, value string)) {
 		}
 		name, value = key, val
 		if _, wholeLine := semicolonValueHeaders[strings.ToLower(key)]; wholeLine {
-			if line != "" {
+			trimmedRest := strings.Trim(rawRest, " \t")
+			if trimmedRest != "" {
 				if value != "" {
-					value += "; "
+					value += ";" + strings.TrimRight(rawRest, " \t")
+				} else {
+					value = trimmedRest
 				}
-				value += line
 			}
 			break
 		}
@@ -3750,13 +3916,19 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		// strictly on unescaped commas for any URL combination (including
 		// extensionless endpoints and queries with commas), while keeping
 		// pre-existing "%2C" escapes verbatim.
-		encoded := make([]string, len(res.URLTvgs))
-		for i, tvg := range res.URLTvgs {
-			encoded[i] = escapeAttr(escapeEPGListEntry(tvg))
+		encoded := make([]string, 0, len(res.URLTvgs))
+		for _, tvg := range res.URLTvgs {
+			trimmed := strings.TrimSpace(tvg)
+			if exportURLTvgEmbedsCredentials(trimmed) {
+				continue
+			}
+			encoded = append(encoded, escapeAttr(escapeEPGListEntry(tvg)))
 		}
-		b.WriteString(` url-tvg="`)
-		b.WriteString(strings.Join(encoded, ","))
-		b.WriteString(`" x-kankan-epg-list="1"`)
+		if len(encoded) > 0 {
+			b.WriteString(` url-tvg="`)
+			b.WriteString(strings.Join(encoded, ","))
+			b.WriteString(`" x-kankan-epg-list="1"`)
+		}
 	}
 	if res.Catchup != "" {
 		b.WriteString(` catchup="`)
@@ -4055,6 +4227,39 @@ func pathHasNoXtreamCredentialMarker(pathPart string) bool {
 		rest = tail
 	}
 	return true
+}
+
+// exportURLTvgEmbedsCredentials reports whether an EPG url-tvg entry carries
+// credentials (authority userinfo, Xtream path credentials, or sensitive query
+// params) while allowing benign '@' characters in the URL path, query, or
+// fragment (e.g. "https://epg.example/guides/@regional.xml").
+func exportURLTvgEmbedsCredentials(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if exportSimpleURLHasNoSecrets(s) {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return true
+	}
+	if u.User != nil {
+		return true
+	}
+	// Guard scheme-less "user:pass@host/path" where url.Parse treats "user" as
+	// scheme and "pass@host/path" as opaque.
+	if u.Opaque != "" {
+		auth := u.Opaque
+		if i := strings.IndexAny(auth, "/?#"); i >= 0 {
+			auth = auth[:i]
+		}
+		if strings.Contains(auth, "@") {
+			return true
+		}
+	}
+	return model.ShareURLHasEmbeddedSecrets(s)
 }
 
 // exportValueHasUserinfo reports whether a URL or bare host:port value embeds

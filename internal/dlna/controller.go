@@ -1070,7 +1070,8 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 				return ErrNoActiveCast
 			}
 		}
-		if expectedURI, ok := ctx.Value(expectedTrackURIKey{}).(string); ok && expectedURI != "" {
+		expectedURI, _ := ctx.Value(expectedTrackURIKey{}).(string)
+		if expectedURI != "" {
 			if c.hasPublishedTrackAdvanceFrom(session, expectedURI) {
 				return ErrStaleTrack
 			}
@@ -1091,7 +1092,15 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 		if dev.usesOpenHomePlaylist() {
 			err = c.client.openHomeSeekSecondAbsolute(ctx, dev.OpenHomePlaylistControlURL, d)
 		} else {
+			seekURI := expectedURI
+			if seekURI == "" {
+				seekURI = c.currentObservedTrackURI()
+			}
 			err = c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
+			if isSOAPFaultCode(err, upnpErrorSeekModeNotSupported) &&
+				c.canFallbackToAbsTimeSeekLocked(ctx, session, seekURI) {
+				err = c.client.seekWithServiceUnit(ctx, dev.AVTransportURL, dev.AVTransportService(), seekUnitAbsTime, d)
+			}
 		}
 		if err == nil {
 			c.bumpPositionEpoch()
@@ -1102,6 +1111,50 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 		notifyFn(notifyCastID, notifyPos)
 	}
 	return err
+}
+
+// canFallbackToAbsTimeSeekLocked verifies under the command gate that the
+// renderer is still playing expectedURI on a single-track medium before
+// retrying a fault-710 REL_TIME seek once with ABS_TIME.
+func (c *Controller) canFallbackToAbsTimeSeekLocked(ctx context.Context, session *castSession, expectedURI string) bool {
+	expectedURI = strings.TrimSpace(expectedURI)
+	if session == nil || expectedURI == "" || ctx.Err() != nil {
+		return false
+	}
+	dev := session.device
+	if dev.AVTransportURL == "" {
+		return false
+	}
+	media, mErr := c.client.GetMediaInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+	if mErr != nil || ctx.Err() != nil {
+		return false
+	}
+	if media.nrTracksInvalid || media.NrTracks > 1 {
+		return false
+	}
+	pos, posErr := c.client.getPositionTrackInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+	if posErr != nil || ctx.Err() != nil {
+		return false
+	}
+	if pos.trackInvalid || pos.track > 1 {
+		return false
+	}
+	mediaURI := strings.TrimSpace(media.CurrentURI)
+	trackURI := strings.TrimSpace(pos.TrackURI)
+	matchedURI := false
+	if !positionProbeInconclusive(trackURI) {
+		if !SameMediaURI(trackURI, expectedURI) {
+			return false
+		}
+		matchedURI = true
+	}
+	if !positionProbeInconclusive(mediaURI) {
+		if !SameMediaURI(mediaURI, expectedURI) {
+			return false
+		}
+		matchedURI = true
+	}
+	return matchedURI
 }
 
 func (c *Controller) hasPublishedTrackAdvanceFrom(session *castSession, expectedURI string) bool {

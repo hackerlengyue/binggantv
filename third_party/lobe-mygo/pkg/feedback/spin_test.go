@@ -101,3 +101,71 @@ func TestSpinStopsAnimatingWhenNotSpinning(t *testing.T) {
 		t.Error("the indicator still asks for frames while hidden")
 	}
 }
+
+// ringTop is a pixel on the ring of a 48 DIP percent ring at 100%: the ring
+// sits 20 DIPs into the tester's padded column, its radius 18.
+var ringTop = ui.Point{X: 44, Y: 26}
+
+func TestSpinPercentRingFollowsScopedPrimary(t *testing.T) {
+	a := *theme.Light()
+	a.Primary = s.RGB(200, 30, 40)
+	aDark := *theme.Dark()
+	aDark.Primary = a.Primary
+	brandA := theme.NewConfig(a, aDark)
+	b := *theme.Light()
+	b.Primary = s.RGB(30, 200, 40)
+	bDark := *theme.Dark()
+	bDark.Primary = b.Primary
+	brandB := theme.NewConfig(b, bDark)
+
+	picked := ui.NewSignal(false)
+	pct := float32(100)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		theme.Scope(func() *ui.Theme {
+			if picked.Get() {
+				return brandB.Theme(false)
+			}
+			return brandA.Theme(false)
+		}).Children(func() {
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				Spin(SpinProps{CustomSize: 48, Percent: &pct}, nil)
+			})
+		})
+	}, 100, 100)
+	if got := testkit.PixelAt(tt, 100, ringTop.X, ringTop.Y); !testkit.Near(got, brandA.Tokens(false).Primary) {
+		t.Fatalf("ring at 100%% = %+v, want brand A's primary %+v", got, brandA.Tokens(false).Primary)
+	}
+	picked.Set(true)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 100, ringTop.X, ringTop.Y); !testkit.Near(got, brandB.Tokens(false).Primary) {
+		t.Fatalf("ring after the scope switch = %+v, want brand B's primary %+v", got, brandB.Tokens(false).Primary)
+	}
+}
+
+func TestSpinPercentRingKeepsScopedColorWhenInactive(t *testing.T) {
+	winCfg := theme.NewConfig(*theme.Light(), *theme.Dark())
+	scopedPrimary := s.RGB(5, 90, 95)
+	// The scope differs from the window only in Primary and Accent, which
+	// MyGo fades when a window is not drawn active: TokensFor cannot tell the
+	// scope's dimmed copy from the window's, so only the reader keeps the
+	// scope's color.
+	derived := theme.DeriveTheme(winCfg.Theme(false), func(th *ui.Theme, tk *theme.Tokens) {
+		tk.Primary = scopedPrimary
+		th.Accent = scopedPrimary
+	})
+	pct := float32(100)
+	tt := testkit.NewTester(t, func() {
+		winCfg.Apply()
+		theme.Scope(derived).Children(func() {
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				Spin(SpinProps{CustomSize: 48, Percent: &pct}, nil)
+			})
+		})
+	}, 100, 100)
+	tt.SetWindowActive(false)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 100, ringTop.X, ringTop.Y); !testkit.Near(got, scopedPrimary) {
+		t.Fatalf("ring in an inactive window = %+v, want the scope's %+v", got, scopedPrimary)
+	}
+}

@@ -89,6 +89,56 @@ func (b *sourceResponseBody) Close() error {
 	return err
 }
 
+// guardedClientCache lazily caches a single restricted-dial-guarded *http.Client
+// per client instance for non-restricted server/portal hosts so multi-request
+// fetches reuse HTTP keep-alive connections instead of cloning and tearing down
+// transports on every call. Restricted (LAN/loopback) hosts bypass the cache so
+// doSourceRequest preserves exact initialRestricted SSRF redirect semantics.
+type guardedClientCache struct {
+	mu      sync.Mutex
+	base    *http.Client
+	guarded *http.Client
+	owned   bool
+}
+
+func (c *guardedClientCache) clientFor(base *http.Client, host string) *http.Client {
+	if isRestrictedMediaHost(host) {
+		return base
+	}
+	if base != nil && IsRestrictedDialGuarded(base) {
+		return base
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.guarded != nil && c.base == base {
+		return c.guarded
+	}
+	if c.owned && c.guarded != nil {
+		c.guarded.CloseIdleConnections()
+	}
+	src := base
+	if src == nil {
+		src = DefaultHTTPClient(sourceRequestTimeout)
+	}
+	guarded := WithRestrictedDialGuard(src)
+	c.base = base
+	c.guarded = guarded
+	c.owned = guarded != src && IsRestrictedDialGuarded(guarded)
+	return guarded
+}
+
+func (c *guardedClientCache) closeIdle() {
+	c.mu.Lock()
+	guarded, owned := c.guarded, c.owned
+	c.base = nil
+	c.guarded = nil
+	c.owned = false
+	c.mu.Unlock()
+	if owned && guarded != nil {
+		guarded.CloseIdleConnections()
+	}
+}
+
 // DoWithBodyIdle cancels a request if headers or an individual body read
 // stalls. The transport can still apply its own, shorter header deadline.
 // The caller must close the returned body.

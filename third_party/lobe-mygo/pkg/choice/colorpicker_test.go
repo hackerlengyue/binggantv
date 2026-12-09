@@ -260,3 +260,99 @@ func TestColorSwatchesSquareTranslucent(t *testing.T) {
 		t.Errorf("other checker cell %+v, want BgContainer", got)
 	}
 }
+
+func TestColorPickerSwatchAccessibleLabelAndDisabledCursor(t *testing.T) {
+	v := ui.NewSignal(s.RGB(22, 119, 255))
+	disabled := ui.NewSignal(false)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ColorPicker(v, ColorPickerProps{}).Disabled(disabled)
+		})
+	}, 200, 100)
+	b := role(t, tt, ui.RoleButton, "#1677FF")
+	v.Set(s.RGB(0, 128, 64))
+	tt.Frame()
+	role(t, tt, ui.RoleButton, "#008040")
+
+	disabled.Set(true)
+	tt.Frame()
+	tt.MoveTo(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	if got := tt.Cursor(); got != s.CursorNotAllowed {
+		t.Errorf("disabled color picker cursor = %v, want CursorNotAllowed", got)
+	}
+}
+
+func TestColorPickerFocusRingsVisibleOnPanelControls(t *testing.T) {
+	v := ui.NewSignal(s.RGB(22, 119, 255))
+	tt := pickerTester(t, v, ColorPickerProps{})
+	openPicker(t, tt)
+
+	area := role(t, tt, ui.RoleSlider, "Saturation and brightness")
+	hue := role(t, tt, ui.RoleSlider, "Hue")
+
+	// Capture pixels around saturation area before Tab focus (FocusRingOffset=2, Width=2 -> ring at -3).
+	beforeArea := testkit.PixelAt(tt, 400, area.X+area.W/2, area.Y-3)
+	// Tab until Saturation and brightness has focus (first Tab may focus trigger).
+	for range 4 {
+		tt.Key(0, ui.KeyTab)
+		tt.Frame()
+		if info, ok := tt.AccessByRole(ui.RoleSlider, "Saturation and brightness"); ok && info.Focused {
+			break
+		}
+	}
+	if info, ok := tt.AccessByRole(ui.RoleSlider, "Saturation and brightness"); !ok || !info.Focused {
+		t.Fatalf("could not Tab-focus saturation area")
+	}
+	afterArea := testkit.PixelAt(tt, 400, area.X+area.W/2, area.Y-3)
+	if testkit.Near(beforeArea, afterArea) {
+		t.Errorf("saturation area showed no focus ring change on Tab: before=%+v after=%+v", beforeArea, afterArea)
+	}
+
+	// Tab to hue slider and verify focus ring appears around its thumb.
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if info, ok := tt.AccessByRole(ui.RoleSlider, "Hue"); !ok || !info.Focused {
+		t.Fatalf("Hue slider not focused after Tab")
+	}
+	// Hue for RGB(22,119,255) is ~215 deg -> thumb is near 215/360 of track width.
+	hueFrac := float32(toHSV(v.Peek()).h / 360)
+	thumbCX := hue.X + thumbSize/2 + hueFrac*(hue.W-thumbSize)
+	ringFound := false
+	for x := hue.X; x <= hue.X+hue.W; x += 2 {
+		if got := testkit.PixelAt(tt, 400, x, hue.Y-3); !testkit.Near(got, theme.Light().BgElevated) {
+			ringFound = true
+			break
+		}
+	}
+	if !ringFound {
+		t.Errorf("hue slider thumb showed no focus ring pixels above (x=%v..%v, thumbCX=%v, y=%v)", hue.X, hue.X+hue.W, thumbCX, hue.Y)
+	}
+}
+
+func TestColorPickerCheckerboardScopedTokens(t *testing.T) {
+	winCfg := theme.NewConfig(*theme.Light(), *theme.Dark())
+	customFill := s.RGB(180, 60, 200)
+	derived := theme.DeriveTheme(winCfg.Theme(false), func(th *ui.Theme, tk *theme.Tokens) {
+		tk.FillSecondary = customFill
+		th.Accent = customFill
+	})
+	clear := s.RGBA(0, 0, 0, 0)
+	v := ui.NewSignal(clear)
+	tt := testkit.NewTester(t, func() {
+		winCfg.Apply()
+		theme.Scope(derived).Children(func() {
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				ColorPicker(v, ColorPickerProps{}).Label("Bg")
+			})
+		})
+	}, 200, 100)
+	b := role(t, tt, ui.RoleButton, "Bg")
+	tt.SetWindowActive(false)
+	tt.Frame()
+	// Sample cell (2,2) at offset (10,10) inside the 28x28 swatch, away from rounded corners & inset shadow.
+	if got := testkit.PixelAt(tt, 200, b.X+10, b.Y+10); !testkit.Near(got, customFill) {
+		t.Errorf("inactive scoped checkerboard cell = %+v, want %+v", got, customFill)
+	}
+}

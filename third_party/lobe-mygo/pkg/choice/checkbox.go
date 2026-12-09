@@ -19,6 +19,8 @@ const (
 type CheckboxProps struct {
 	// Indeterminate shows a dash instead of a check, for a box over a partly checked group.
 	Indeterminate bool
+	// IndeterminateWhen, when non-nil, dynamically controls the indeterminate state in place of Indeterminate.
+	IndeterminateWhen func() bool
 	// Shape rounds the box: CheckboxSquare has 4 DIP corners, CheckboxCircle is round.
 	Shape CheckboxShape
 	// Size is the box's side in DIPs; 0 is 16.
@@ -70,15 +72,30 @@ func Checkbox[L ui.StringValue](checked *ui.Signal[bool], label L, p CheckboxPro
 	}
 	read := textReader(label)
 
+	mixed := func() bool {
+		if p.IndeterminateWhen != nil {
+			return p.IndeterminateWhen()
+		}
+		return p.Indeterminate
+	}
+
 	row := ui.CheckboxBase(checked)
-	row.AccessMixed(p.Indeterminate)
-	if p.Indeterminate {
+	row.AccessMixed(mixed)
+	if p.Indeterminate || p.IndeterminateWhen != nil {
 		row.OnClick(func() {
-			checked.Set(true)
+			if ui.Untrack(mixed) {
+				checked.Set(true)
+			} else {
+				checked.Set(!checked.Peek())
+			}
 			row.SetChanged()
 		})
 	}
-	row.Style(s.Gap(8), s.Cursor(s.CursorPointer)).Group()
+	row.Style(
+		s.Gap(8),
+		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
+	).Group().FocusRing(false)
 
 	radius := float32(4)
 	glyphScale := float32(0.75)
@@ -86,7 +103,7 @@ func Checkbox[L ui.StringValue](checked *ui.Signal[bool], label L, p CheckboxPro
 		radius, glyphScale = size/2, 0.66
 	}
 
-	filled := func() bool { return p.Indeterminate || checked.Get() }
+	filled := func() bool { return mixed() || checked.Get() }
 
 	row.Children(func() {
 		box := ui.Box().Style(
@@ -113,13 +130,23 @@ func Checkbox[L ui.StringValue](checked *ui.Signal[bool], label L, p CheckboxPro
 				)
 			}),
 		)
+		box.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if row.FocusVisible() {
+				pt.FocusRing(r, radius)
+			}
+		})
+		ui.Effect(func() {
+			row.FocusVisible()
+			box.Repaint()
+		})
 		box.Children(func() {
 			ui.Show(filled, func() {
-				glyph := checkGlyph
-				if p.Indeterminate {
-					glyph = dashGlyph
-				}
-				ui.Icon(glyph).Style(s.FontSize(size * glyphScale))
+				ui.Icon(func() *ui.SVG {
+					if mixed() {
+						return dashGlyph
+					}
+					return checkGlyph
+				}).Style(s.FontSize(size * glyphScale))
 			})
 		})
 		showText(label, read)

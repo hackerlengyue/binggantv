@@ -256,6 +256,62 @@ func (a *app) clampBoundsToWorkArea(b mygo.Rectangle) mygo.Rectangle {
 	return clampRectToWorkAreas(b, connectedDisplayWorkAreas())
 }
 
+// fitWindowSizeToWorkArea shrinks an initial window's width/height (and its
+// min size constraints) so a newly centered window fits inside workArea with a
+// small margin rather than pushing its titlebar above Y=0 on scaled laptop
+// displays (e.g. Windows 11 at 150-200% DPI). An empty workArea leaves the
+// requested dimensions unchanged.
+func fitWindowSizeToWorkArea(width, height, minW, minH int, workArea mygo.Rectangle) (w, h, mw, mh int) {
+	w, h, mw, mh = width, height, minW, minH
+	if workArea.Width <= 0 || workArea.Height <= 0 {
+		return w, h, mw, mh
+	}
+	marginW := min(24, workArea.Width/16)
+	marginH := min(24, workArea.Height/12)
+	maxW := max(1, workArea.Width-marginW)
+	maxH := max(1, workArea.Height-marginH)
+	if w > maxW {
+		w = maxW
+	}
+	if h > maxH {
+		h = maxH
+	}
+	if mw > w && w > 0 {
+		mw = w
+	}
+	if mh > h && h > 0 {
+		mh = h
+	}
+	return w, h, mw, mh
+}
+
+// targetDisplayWorkArea returns the work area of the display currently hosting
+// mainWin (or the primary display when mainWin is absent). Empty in headless
+// tests or before App.Run.
+func (m *windowManager) targetDisplayWorkArea() mygo.Rectangle {
+	areas := connectedDisplayWorkAreas()
+	if len(areas) == 0 {
+		return mygo.Rectangle{}
+	}
+	var mainWin *mygo.Window
+	if m != nil {
+		m.mu.Lock()
+		mainWin = m.mainWin
+		m.mu.Unlock()
+	}
+	if mainWin != nil && !mainWin.IsDestroyed() {
+		if b := mainWin.Bounds(); b.Width > 0 && b.Height > 0 {
+			return bestWorkAreaFor(b, areas)
+		}
+	}
+	if mygo.App.IsReady() {
+		if primary := mygo.Screen.PrimaryDisplay().WorkArea; primary.Width > 0 && primary.Height > 0 {
+			return primary
+		}
+	}
+	return areas[0]
+}
+
 // windowScope names the native windows a queued UI dispatch dirties. Bursts of
 // player-only ticks, scan-progress updates or settings edits then repaint just
 // the windows they can actually change instead of every open window.
@@ -432,6 +488,8 @@ type windowManager struct {
 	app                           *app
 	sidebarItem                   *mygo.MenuItem
 	browserSidebarItem            *mygo.MenuItem
+	playerSidebarItem             *mygo.MenuItem
+	splitSidebarItem              *mygo.MenuItem
 	darwinBrowserMenu             bool
 	darwinPlayerMenu              bool
 
@@ -772,9 +830,24 @@ var windowTitleApplier func(w *mygo.Window, title string)
 // set it to observe theme chrome updates without native windows.
 var windowButtonsThemeApplier func(w *mygo.Window, theme mygo.ThemeSource)
 
+// windowButtonsAppearanceApplier sets the native window appearance that colors
+// a window's title bar, its traffic lights and the fullscreen title bar macOS
+// slides down on hover. MyGo's SetWindowButtonsTheme is a no-op on macOS, where
+// only the window's appearance reaches those system-drawn pieces. It reports
+// false when the window has no native handle yet.
+var windowButtonsAppearanceApplier func(w *mygo.Window, theme mygo.ThemeSource) bool
+
 // windowCloseApplier closes a window from menu commands. Tests set it to
 // observe Close Window routing without a native backend.
 var windowCloseApplier func(w *mygo.Window)
+
+// windowMenuApplier and appMenuApplier apply per-window and application-wide
+// menu bars. Tests set them to verify Windows/Linux per-window SetMenu
+// isolation without creating native OS windows; nil calls SetMenu directly.
+var (
+	windowMenuApplier func(w *mygo.Window, menu *mygo.Menu)
+	appMenuApplier    func(menu *mygo.Menu)
+)
 
 // focusedWindowProvider returns the currently focused window. Tests may
 // override it; nil uses mygo.FocusedWindow when the native app is ready.
@@ -805,6 +878,9 @@ func applyWindowButtonsTheme(w *mygo.Window, theme mygo.ThemeSource) {
 		windowButtonsThemeApplier(w, theme)
 		return
 	}
+	if windowButtonsAppearanceApplier != nil && windowButtonsAppearanceApplier(w, theme) {
+		return
+	}
 	w.SetWindowButtonsTheme(theme)
 }
 
@@ -817,6 +893,25 @@ func applyWindowClose(w *mygo.Window) {
 		return
 	}
 	w.Close()
+}
+
+func applyWindowMenu(w *mygo.Window, menu *mygo.Menu) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	if windowMenuApplier != nil {
+		windowMenuApplier(w, menu)
+		return
+	}
+	w.SetMenu(menu)
+}
+
+func applyApplicationMenu(menu *mygo.Menu) {
+	if appMenuApplier != nil {
+		appMenuApplier(menu)
+		return
+	}
+	mygo.App.SetMenu(menu)
 }
 
 // applyThemeChrome keeps all 5 always-dark windows' native caption buttons on
@@ -1201,14 +1296,22 @@ func (m *windowManager) menuOwnsPlayerF11(goos string) bool {
 func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.MenuItem {
 	browserMenu := goos == "darwin" && m.isBrowserWindowFocused()
 	playerMenu := goos == "darwin" && !browserMenu && m.isPlayerWindowFocused()
-	return m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu)
+	return m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu, false)
 }
 
 func (m *windowManager) buildBrowserWindowMenuItems(lang, goos string) []*mygo.MenuItem {
-	return m.buildApplicationMenuItemsForContext(lang, goos, true, false)
+	return m.buildApplicationMenuItemsForContext(lang, goos, true, false, false)
 }
 
-func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, browserMenu, playerMenu bool) []*mygo.MenuItem {
+func (m *windowManager) buildPlayerWindowMenuItems(lang, goos string) []*mygo.MenuItem {
+	return m.buildApplicationMenuItemsForContext(lang, goos, false, true, false)
+}
+
+func (m *windowManager) buildSplitWindowMenuItems(lang, goos string) []*mygo.MenuItem {
+	return m.buildApplicationMenuItemsForContext(lang, goos, false, false, true)
+}
+
+func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, browserMenu, playerMenu, splitMenu bool) []*mygo.MenuItem {
 	m.mu.Lock()
 	hasMainWin := m.mainWin != nil
 	m.mu.Unlock()
@@ -1222,16 +1325,21 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		if recording || m.app == nil {
 			return ""
 		}
+		if splitMenu && actionID == "main.toggle_sidebar" {
+			return ""
+		}
 		b := m.app.shortcutReg().BindingFor(actionID)
 		if !b.IsMenuAcceleratorEligible() {
 			return ""
 		}
 		accel := b.MenuAccelerator()
-		if len(playerClaimed) > 0 {
-			if key := canonicalMenuAccelerator(accel, goos); key != "" {
-				if _, taken := playerClaimed[key]; taken {
-					return ""
-				}
+		canon := canonicalMenuAccelerator(accel, goos)
+		if splitMenu && canon == "f11" {
+			return ""
+		}
+		if len(playerClaimed) > 0 && canon != "" {
+			if _, taken := playerClaimed[canon]; taken {
+				return ""
 			}
 		}
 		if browserMenu && isBrowserAddressBarAccelerator(accel, goos) {
@@ -1252,9 +1360,14 @@ func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, b
 		},
 	}
 	sidebarItem.SetEnabled(hasMainWin)
-	if browserMenu && goos != "darwin" {
+	switch {
+	case browserMenu && goos != "darwin":
 		m.browserSidebarItem = sidebarItem
-	} else {
+	case playerMenu && goos != "darwin":
+		m.playerSidebarItem = sidebarItem
+	case splitMenu && goos != "darwin":
+		m.splitSidebarItem = sidebarItem
+	default:
 		m.sidebarItem = sidebarItem
 	}
 
@@ -1591,7 +1704,7 @@ func (m *windowManager) roleYieldAccelerators(goos string, playerMenu bool) map[
 func (m *windowManager) buildApplicationMenu(lang, goos string) *mygo.Menu {
 	browserMenu := goos == "darwin" && m.isBrowserWindowFocused()
 	playerMenu := goos == "darwin" && !browserMenu && m.isPlayerWindowFocused()
-	items := m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu)
+	items := m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu, false)
 	return buildMenuForOS(items, goos, m.roleYieldAccelerators(goos, playerMenu))
 }
 
@@ -1603,7 +1716,33 @@ func (m *windowManager) applyBrowserWindowMenu(win *mygo.Window, lang, goos stri
 	if m == nil || win == nil || win.IsDestroyed() || goos == "darwin" {
 		return
 	}
-	win.SetMenu(m.buildBrowserWindowMenu(lang, goos))
+	applyWindowMenu(win, m.buildBrowserWindowMenu(lang, goos))
+}
+
+func (m *windowManager) buildPlayerWindowMenu(lang, goos string) *mygo.Menu {
+	return buildMenuForOS(m.buildPlayerWindowMenuItems(lang, goos), goos, m.roleYieldAccelerators(goos, true))
+}
+
+func (m *windowManager) applyPlayerWindowMenu(win *mygo.Window, lang, goos string) {
+	if m == nil || win == nil || win.IsDestroyed() || goos == "darwin" {
+		return
+	}
+	applyWindowMenu(win, m.buildPlayerWindowMenu(lang, goos))
+}
+
+func (m *windowManager) buildSplitWindowMenu(lang, goos string) *mygo.Menu {
+	var splitYield map[string]struct{}
+	if m != nil && m.app != nil && m.app.shortcutRecordingID == "" && goos != "darwin" {
+		splitYield = map[string]struct{}{"f11": {}}
+	}
+	return buildMenuForOS(m.buildSplitWindowMenuItems(lang, goos), goos, m.roleYieldAccelerators(goos, false), splitYield)
+}
+
+func (m *windowManager) applySplitWindowMenu(win *mygo.Window, lang, goos string) {
+	if m == nil || win == nil || win.IsDestroyed() || goos == "darwin" {
+		return
+	}
+	applyWindowMenu(win, m.buildSplitWindowMenu(lang, goos))
 }
 
 func (m *windowManager) syncMenuForWindowFocusForOS(goos string) bool {
@@ -1638,23 +1777,36 @@ func (m *windowManager) syncMenuForBrowserFocus() {
 }
 
 func (m *windowManager) setupMenu() {
+	m.setupMenuForOS(runtime.GOOS)
+}
+
+func (m *windowManager) setupMenuForOS(goos string) {
 	lang := m.app.settings.language
-	goos := runtime.GOOS
 	browserMenu := goos == "darwin" && m.isBrowserWindowFocused()
 	playerMenu := goos == "darwin" && !browserMenu && m.isPlayerWindowFocused()
-	topMenus := m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu)
+	topMenus := m.buildApplicationMenuItemsForContext(lang, goos, browserMenu, playerMenu, false)
 	m.mu.Lock()
 	if goos == "darwin" {
 		m.darwinBrowserMenu = browserMenu
 		m.darwinPlayerMenu = playerMenu
 	}
 	bw := m.browserWin
+	pw := m.playerWin
+	sw := m.splitWin
 	m.mu.Unlock()
 
 	menu := buildMenuForOS(topMenus, goos, m.roleYieldAccelerators(goos, playerMenu))
-	mygo.App.SetMenu(menu)
-	if goos != "darwin" && bw != nil && !bw.IsDestroyed() {
-		m.applyBrowserWindowMenu(bw, lang, goos)
+	applyApplicationMenu(menu)
+	if goos != "darwin" {
+		if bw != nil && !bw.IsDestroyed() {
+			m.applyBrowserWindowMenu(bw, lang, goos)
+		}
+		if pw != nil && !pw.IsDestroyed() {
+			m.applyPlayerWindowMenu(pw, lang, goos)
+		}
+		if sw != nil && !sw.IsDestroyed() {
+			m.applySplitWindowMenu(sw, lang, goos)
+		}
 	}
 	if m.app != nil && (m.app.isLiveUI() || mygo.App.IsReady()) {
 		m.setupDockMenu()
@@ -1711,7 +1863,7 @@ func (m *windowManager) modalBlocksSidebarMenu() bool {
 }
 
 func (m *windowManager) forEachSidebarItem(fn func(*mygo.MenuItem)) {
-	for _, item := range []*mygo.MenuItem{m.sidebarItem, m.browserSidebarItem} {
+	for _, item := range []*mygo.MenuItem{m.sidebarItem, m.browserSidebarItem, m.playerSidebarItem, m.splitSidebarItem} {
 		if item != nil {
 			fn(item)
 		}
@@ -1835,14 +1987,15 @@ func (m *windowManager) openManagedWindow(spec managedWindowSpec) *mygo.Window {
 			minW, minH = sz.width, sz.height
 		}
 	}
+	w, h, minW, minH := fitWindowSizeToWorkArea(spec.width, spec.height, minW, minH, m.targetDisplayWorkArea())
 	bg := spec.backgroundColor
 	if bg == "" {
 		bg = "light-dark(#f8f8f8, #000000)"
 	}
 	opts := mygo.WindowOptions{
 		Title:           spec.title,
-		Width:           spec.width,
-		Height:          spec.height,
+		Width:           w,
+		Height:          h,
 		MinWidth:        minW,
 		MinHeight:       minH,
 		StateKey:        spec.stateKey,
@@ -1895,6 +2048,13 @@ func (m *windowManager) openManagedWindow(spec managedWindowSpec) *mygo.Window {
 	}
 	if spec.darkButtons {
 		applyWindowButtonsTheme(win, mygo.ThemeDark)
+	}
+	if !win.IsDestroyed() && !win.IsMaximized() && !win.IsFullScreen() {
+		if b := win.Bounds(); b.Width > 0 && b.Height > 0 {
+			if clamped := m.app.clampBoundsToWorkArea(b); clamped != b {
+				win.SetBounds(clamped)
+			}
+		}
 	}
 	return win
 }
@@ -1996,11 +2156,17 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 		view:            m.app.splitWindowView,
 		beforeCreate:    m.app.seedSplitSlotFromCurrentPlayer,
 		setup:           func(win *mygo.Window) { bindWindowHiddenHooks(win, m.app.notifyDesktopSplitWindowHidden) },
+		onClosedLocked:  func() { m.splitSidebarItem = nil },
 		onClosed: func() {
 			m.app.notifyDesktopSplitWindowHidden(false)
 			m.app.closeSplitRuntime()
 		},
-		afterListeners: func(*mygo.Window) { m.app.notifyDesktopSplitWindowHidden(false) },
+		afterListeners: func(win *mygo.Window) {
+			m.app.notifyDesktopSplitWindowHidden(false)
+			if runtime.GOOS != "darwin" {
+				m.applySplitWindowMenu(win, m.app.settings.language, runtime.GOOS)
+			}
+		},
 	})
 }
 
@@ -2015,6 +2181,15 @@ func (m *windowManager) exitSplitWindowFullScreen() bool {
 		return false
 	}
 	win.SetFullScreen(false)
+	return true
+}
+
+func (m *windowManager) toggleSplitWindowFullScreen() bool {
+	win := m.lockedWindow(&m.splitWin)
+	if win == nil || win.IsDestroyed() {
+		return false
+	}
+	win.ToggleFullScreen()
 	return true
 }
 
@@ -2180,13 +2355,23 @@ func (m *windowManager) closePlayerCompanionWindows() {
 }
 
 func playerWindowOptions(title string, pinned bool, content mygo.Content) mygo.WindowOptions {
+	w, h, minW, minH := playerWindowWidth, playerWindowHeight, playerWindowMinWidth, playerWindowMinHeight
+	if areas := connectedDisplayWorkAreas(); len(areas) > 0 {
+		area := areas[0]
+		if mygo.App.IsReady() {
+			if primary := mygo.Screen.PrimaryDisplay().WorkArea; primary.Width > 0 && primary.Height > 0 {
+				area = primary
+			}
+		}
+		w, h, minW, minH = fitWindowSizeToWorkArea(w, h, minW, minH, area)
+	}
 	return mygo.WindowOptions{
 		Title:             title,
 		AlwaysOnTop:       pinned,
-		Width:             playerWindowWidth,
-		Height:            playerWindowHeight,
-		MinWidth:          playerWindowMinWidth,
-		MinHeight:         playerWindowMinHeight,
+		Width:             w,
+		Height:            h,
+		MinWidth:          minW,
+		MinHeight:         minH,
 		StateKey:          playerWindowStateKey,
 		HideWindowButtons: runtime.GOOS == "windows" || runtime.GOOS == "linux",
 		AutoHideMenuBar:   true,
@@ -2361,7 +2546,11 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 
 	m.app.notifyDesktopPlayerWindowHidden(false)
 	applyWindowButtonsTheme(win, mygo.ThemeDark)
-	m.syncMenuForWindowFocus()
+	if runtime.GOOS == "darwin" {
+		m.syncMenuForWindowFocus()
+	} else {
+		m.applyPlayerWindowMenu(win, m.app.settings.language, runtime.GOOS)
+	}
 	// Windows restores a StateKey fullscreen window synchronously during
 	// creation, before that initial state can be observed through
 	// OnEnterFullScreen; syncing it here keeps m.app.player.fullScreen from
@@ -2601,6 +2790,7 @@ func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 	prevPinned := m.playerMiniPrevPinned
 	if closedPlayer {
 		m.playerWin = nil
+		m.playerSidebarItem = nil
 		m.cancelDrop(winScopePlayer)
 		m.playerMiniHasBounds = false
 		m.playerMiniPrevPinned = false
@@ -2837,15 +3027,27 @@ func (s playerWindowStateStore) LoadWindowStates() (map[string]mygo.WindowState,
 	if err := json.Unmarshal(data, &states); err != nil {
 		return nil, err // a damaged file is ignored and replaced by the next save
 	}
+	areas := connectedDisplayWorkAreas()
 	for key, ws := range states {
 		if !playerWindowBoundsUsable(mygo.Rectangle{X: ws.X, Y: ws.Y, Width: ws.Width, Height: ws.Height}) {
 			delete(states, key)
 			continue
 		}
 		minSize := windowStateMinSizes[key]
+		changed := false
 		if ws.Width < minSize.width || ws.Height < minSize.height {
 			ws.Width = max(ws.Width, minSize.width)
 			ws.Height = max(ws.Height, minSize.height)
+			changed = true
+		}
+		if len(areas) > 0 && !ws.Maximized && !ws.FullScreen {
+			raw := mygo.Rectangle{X: ws.X, Y: ws.Y, Width: ws.Width, Height: ws.Height}
+			if clamped := clampRectToWorkAreas(raw, areas); clamped != raw {
+				ws.X, ws.Y, ws.Width, ws.Height = clamped.X, clamped.Y, clamped.Width, clamped.Height
+				changed = true
+			}
+		}
+		if changed {
 			ws.PixelX, ws.PixelY, ws.PixelWidth, ws.PixelHeight = 0, 0, 0, 0
 			states[key] = ws
 		}

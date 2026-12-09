@@ -116,7 +116,7 @@ func validateStreamURL(rawURL string, mode Mode) (*url.URL, error) {
 	switch strings.ToLower(streamURL.Scheme) {
 	case "http", "https":
 		return streamURL, nil
-	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "srt", "mmst":
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "srt", "mms", "mmsh", "mmst":
 		if mode == ModeEnhanced {
 			return streamURL, nil
 		}
@@ -1250,10 +1250,25 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 	return meta, classifyMediaProbeError(err)
 }
 
+func ffprobeInputTarget(streamURL *url.URL) string {
+	lower := strings.ToLower(streamURL.Scheme)
+	if lower == "mms" {
+		rewritten := *streamURL
+		rewritten.Scheme = "mmsh"
+		return rewritten.String()
+	}
+	if streamURL.Scheme != lower {
+		rewritten := *streamURL
+		rewritten.Scheme = lower
+		return rewritten.String()
+	}
+	return streamURL.String()
+}
+
 func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, httpArgs []string, opts source.SameOriginProxyOptions, proxyBridge *scanProxyBridge, useProxyUpstream, rtspOverTCP, fast bool) (ProbeMetadata, error) {
 	scheme := strings.ToLower(streamURL.Scheme)
 	isHTTP := scheme == "http" || scheme == "https"
-	inputTarget := streamURL.String()
+	inputTarget := ffprobeInputTarget(streamURL)
 	if useProxyUpstream {
 		// ApplyHeaders ignores padded User-Agent names. Run passes the resolved
 		// value separately, so omit those names before the proxy validates headers.

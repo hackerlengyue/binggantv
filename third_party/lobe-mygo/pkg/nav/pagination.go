@@ -76,6 +76,7 @@ var pageTransition = ui.Animate(&ui.Transition{
 // next buttons, the first and last pages, the pages around the current one, and ellipses between
 // that jump several pages and show a double chevron under the pointer.
 func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
+	c := ui.Current()
 	size := p.PageSize
 	if size <= 0 {
 		size = 10
@@ -91,7 +92,7 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 	}
 
 	root := ui.Row().Style(s.Gap(4), s.Align(s.Center))
-	root.Label(func() string { return l10n.Text("pagination") })
+	root.Label(l10n.Bind("pagination"))
 	if p.HideOnSinglePage && count == 1 {
 		return root
 	}
@@ -131,7 +132,7 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 			)
 		}
 		prev := pagerButton(
-			func() string { return l10n.Text("paginationPrevious") },
+			l10n.Bind("paginationPrevious"),
 			func() bool { return p.Disabled || cur() <= 1 },
 			func() bool { return false },
 			side, fontSize,
@@ -146,11 +147,11 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 				switch it {
 				case ellipsisPrev, ellipsisNext:
 					label, icon, delta := func() string {
-						return l10n.Format("paginationNextPages", map[string]any{"count": jump})
+						return l10n.FormatOf(c, "paginationNextPages", map[string]any{"count": jump})
 					}, lucide.ChevronsRight, jump
 					if it == ellipsisPrev {
 						label, icon, delta = func() string {
-							return l10n.Format("paginationPreviousPages", map[string]any{"count": jump})
+							return l10n.FormatOf(c, "paginationPreviousPages", map[string]any{"count": jump})
 						}, lucide.ChevronsLeft, -jump
 					}
 					e := pagerEllipsis(label, p.Disabled, side, func() { goTo(curPeek() + delta) })
@@ -180,7 +181,7 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 		)
 
 		next := pagerButton(
-			func() string { return l10n.Text("paginationNext") },
+			l10n.Bind("paginationNext"),
 			func() bool { return p.Disabled || cur() >= count },
 			func() bool { return false },
 			side, fontSize,

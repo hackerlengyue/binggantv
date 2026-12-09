@@ -17,6 +17,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/preview"
+	"binggantv/internal/store"
 )
 
 func TestDesktopOSApplyNativeAppearanceMapping(t *testing.T) {
@@ -344,7 +345,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 		t.Fatalf("pending player playlist appeared in recent documents: %v", recentDocs)
 	}
 
-	// 4. QuickPlay window: video plays + recent; playlist & subtitle ignored.
+	// 4. QuickPlay window: video plays + recent; playlist opens Main window and imports; subtitle ignored.
 	reset()
 	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{playlistPath, subPath, video2Path},
@@ -353,12 +354,76 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(videoCalls) != 1 || videoCalls[0].ch.Name() != "clip.MP4" {
 		t.Fatalf("quickplay drop videoCalls = %+v", videoCalls)
 	}
-	if len(playlistCalls) != 0 || len(subCalls) != 0 {
-		t.Fatalf("quickplay drop should ignore non-video files, got playlists=%v subs=%v", playlistCalls, subCalls)
+	if mainOpened != 1 {
+		t.Fatalf("quickplay playlist drop mainOpened = %d, want 1", mainOpened)
+	}
+	if len(playlistCalls) != 1 || playlistCalls[0].path != playlistPath || playlistCalls[0].winGen != 9 {
+		t.Fatalf("quickplay drop playlistCalls = %+v, want [{%s 9}]", playlistCalls, playlistPath)
+	}
+	if len(subCalls) != 0 {
+		t.Fatalf("quickplay drop should ignore subtitle files, got subs=%v", subCalls)
 	}
 	publishRecents()
 	if !reflect.DeepEqual(recentDocs, []string{video2Path}) {
 		t.Fatalf("quickplay drop recentDocs = %v", recentDocs)
+	}
+
+	// 5. Unsupported-only file drops emit a localized error notice across all three windows.
+	for _, tc := range []struct {
+		name  string
+		scope windowScope
+		drop  func(paths []string)
+		paths []string
+	}{
+		{
+			name:  "main-unsupported",
+			scope: winScopeMain,
+			drop:  func(paths []string) { wm.handleMainWindowFileDrop(&mygo.FileDropEvent{Paths: paths}, 9) },
+			paths: []string{unknownPath},
+		},
+		{
+			name:  "main-subtitle-only",
+			scope: winScopeMain,
+			drop:  func(paths []string) { wm.handleMainWindowFileDrop(&mygo.FileDropEvent{Paths: paths}, 9) },
+			paths: []string{subPath},
+		},
+		{
+			name:  "player-unsupported",
+			scope: winScopePlayer,
+			drop:  func(paths []string) { wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{Paths: paths}) },
+			paths: []string{unknownPath},
+		},
+		{
+			name:  "quickplay-unsupported",
+			scope: winScopeQuick,
+			drop:  func(paths []string) { wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: paths}) },
+			paths: []string{unknownPath},
+		},
+		{
+			name:  "quickplay-subtitle-only",
+			scope: winScopeQuick,
+			drop:  func(paths []string) { wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: paths}) },
+			paths: []string{subPath},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reset()
+			a.scopedNotices = nil
+			tc.drop(tc.paths)
+			drainDispatch(tc.name + " routing")
+			drainDispatch(tc.name + " notice")
+			if len(videoCalls) != 0 || len(playlistCalls) != 0 || len(subCalls) != 0 || mainOpened != 0 {
+				t.Fatalf("%s: unexpected actions videos=%v playlists=%v subs=%v mainOpened=%d", tc.name, videoCalls, playlistCalls, subCalls, mainOpened)
+			}
+			if len(a.scopedNotices) != 1 {
+				t.Fatalf("%s: scopedNotices = %+v, want 1 warning notice", tc.name, a.scopedNotices)
+			}
+			got := a.scopedNotices[0]
+			wantMsg := unsupportedDropNotice(a.settings.language, tc.scope)
+			if got.scope != tc.scope || got.toast.Type != "error" || got.toast.Title != wantMsg {
+				t.Fatalf("%s: notice = %+v, want scope=%v type=error title=%q", tc.name, got, tc.scope, wantMsg)
+			}
+		})
 	}
 }
 
@@ -789,5 +854,223 @@ func TestDesktopAppVersionMatchesManifest(t *testing.T) {
 	}
 	if desktopAppVersion != manifest.Version {
 		t.Fatalf("desktop version %q differs from manifest %q", desktopAppVersion, manifest.Version)
+	}
+}
+
+func TestQuickPlayQueuedPlaylistDropSkippedAfterReplaceRestore(t *testing.T) {
+	dir := t.TempDir()
+	playlistPath := filepath.Join(dir, "queued.m3u")
+	if err := os.WriteFile(playlistPath, []byte("#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://example.com/live.m3u8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp()
+	a.storeEpoch.Store(1)
+	jobs := make(chan func(), 4)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	oldImporter := droppedPlaylistImporter
+	oldOpener := droppedMainWindowOpener
+	t.Cleanup(func() {
+		droppedPlaylistImporter = oldImporter
+		droppedMainWindowOpener = oldOpener
+	})
+	imported := 0
+	openedMain := 0
+	droppedPlaylistImporter = func(_ *app, _ string, _ uint64) { imported++ }
+	droppedMainWindowOpener = func(_ *windowManager) { openedMain++ }
+
+	wm := &windowManager{app: a}
+	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: []string{playlistPath}})
+
+	// Wait for the background metadata filter to enqueue the UI apply callback.
+	var queued func()
+	select {
+	case queued = <-jobs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued Quick Play drop callback was not dispatched")
+	}
+
+	// Complete a replace backup restore before the queued drop callback runs.
+	a.storeEpoch.Add(1)
+
+	queued()
+	if imported != 0 || openedMain != 0 {
+		t.Fatalf("queued drop after replace restore modified restored DB: imported=%d openedMain=%d", imported, openedMain)
+	}
+}
+
+func TestQuickPlayQueuedPlaylistDropDoesNotCommitAfterReplaceRestoreDuringOpenMain(t *testing.T) {
+	dir := t.TempDir()
+	playlistPath := filepath.Join(dir, "stale-drop.m3u")
+	if err := os.WriteFile(playlistPath, []byte("#EXTM3U\n#EXTINF:-1,StaleDroppedChannel\nhttp://example.com/stale.m3u8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a configs-only backup containing solely "restored-cfg".
+	backupSrc := newTestAppWithStore(t)
+	if err := backupSrc.saveAndActivateConfig(&model.Config{
+		ID:    "restored-cfg",
+		Title: "Restored Only Config",
+		Type:  model.ConfigTypeBlank,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(dir, "replace-configs.json")
+	if err := backupSrc.exportBackupToPath(backupPath); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newTestAppWithStore(t)
+	if err := a.saveAndActivateConfig(&model.Config{
+		ID:    "pre-restore-cfg",
+		Title: "Pre Restore Config",
+		Type:  model.ConfigTypeBlank,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	jobs := make(chan func(), 32)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+	oldImporter := droppedPlaylistImporter
+	oldOpener := droppedMainWindowOpener
+	t.Cleanup(func() {
+		droppedPlaylistImporter = oldImporter
+		droppedMainWindowOpener = oldOpener
+	})
+	// Use the real SQLite playlist importer (not a stub) so importDroppedFileForEpochAsync runs end-to-end.
+	droppedPlaylistImporter = nil
+	openedMain := 0
+	droppedMainWindowOpener = func(_ *windowManager) {
+		openedMain++
+		// Simulate a configs-only Replace restore committing and clearing storeRestorePending
+		// while the Quick Play drop handler is opening the Main window.
+		a.backupBusy = true
+		a.importBackupFromPathAsync(a.store, backupPath, store.BackupRestoreReplace, a.settings.language, store.BackupSelection{Configs: true})
+		deadline := time.After(5 * time.Second)
+		for a.backupBusy || a.storeRestorePending.Load() {
+			select {
+			case fn := <-jobs:
+				fn()
+			case <-deadline:
+				t.Fatal("timed out waiting for configs-only replace restore during openMainWindow")
+			}
+		}
+	}
+
+	epochBefore := a.storeEpoch.Load()
+	wm := &windowManager{app: a}
+	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: []string{playlistPath}})
+
+	// Wait for the off-thread file metadata filter to queue apply() at epochBefore.
+	var applyDrop func()
+	select {
+	case applyDrop = <-jobs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued Quick Play drop callback was not dispatched")
+	}
+	applyDrop()
+
+	// Drain any remaining asynchronous callbacks to confirm no stale import writes afterward.
+	drainTimer := time.NewTimer(80 * time.Millisecond)
+	defer drainTimer.Stop()
+drainLoop:
+	for {
+		select {
+		case fn := <-jobs:
+			fn()
+		case <-drainTimer.C:
+			break drainLoop
+		}
+	}
+
+	if openedMain != 1 {
+		t.Fatalf("openedMain = %d, want 1", openedMain)
+	}
+	if a.storeEpoch.Load() == epochBefore {
+		t.Fatalf("expected replace restore to advance storeEpoch from %d", epochBefore)
+	}
+	cfgs, err := a.store.ListConfigs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgs) != 1 || cfgs[0].ID != "restored-cfg" {
+		t.Fatalf("stale Quick Play dropped playlist leaked into restored SQLite DB: configs=%+v", cfgs)
+	}
+	if len(a.configs) != 1 || a.configs[0].ID != "restored-cfg" {
+		t.Fatalf("stale Quick Play dropped playlist leaked into in-memory configs: configs=%+v", a.configs)
+	}
+	if len(a.localPlaylistImports) != 0 {
+		t.Fatalf("expected pending localPlaylistImports map to stay empty, got %+v", a.localPlaylistImports)
+	}
+
+	// Direct importDroppedFileForEpochAsync guard: even if called directly with the pre-restore
+	// snap.storeEpoch after storeRestorePending cleared, AND if a second replace restore commits
+	// while a fresh importDroppedFileForEpochAsync parse is in flight, SQLite stays clean.
+	a.importDroppedFileForEpochAsync(playlistPath, 0, epochBefore)
+	if len(a.localPlaylistImports) != 0 {
+		t.Fatalf("stale-epoch importDroppedFileForEpochAsync should reject at entry, got %+v", a.localPlaylistImports)
+	}
+
+	curEpoch := a.storeEpoch.Load()
+	a.importDroppedFileForEpochAsync(playlistPath, 0, curEpoch)
+	var finishParse func()
+	select {
+	case finishParse = <-jobs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight importDroppedFileForEpochAsync did not enqueue completion")
+	}
+	// Advance restore epoch before the parsed playlist attempts to commit to SQLite.
+	a.storeEpoch.Add(1)
+	finishParse()
+	if len(a.localPlaylistImports) != 0 {
+		t.Fatalf("expected localPlaylistImports cleaned up on epoch mismatch, got %+v", a.localPlaylistImports)
+	}
+	cfgs, err = a.store.ListConfigs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgs) != 1 || cfgs[0].ID != "restored-cfg" {
+		t.Fatalf("in-flight playlist import committed across restore epoch: configs=%+v", cfgs)
+	}
+}
+
+func TestQuickPlayRejectedNetworkShareDropDoesNotCancelPendingVideo(t *testing.T) {
+	a := newApp()
+	a.playbackIntentGen.Store(7)
+	launchCancelled := false
+	a.launchFileCancel = func() { launchCancelled = true }
+	oldVideo := droppedLocalVideoOpener
+	oldImporter := droppedPlaylistImporter
+	t.Cleanup(func() {
+		droppedLocalVideoOpener = oldVideo
+		droppedPlaylistImporter = oldImporter
+	})
+	var openedVideos []model.Channel
+	droppedLocalVideoOpener = func(_ *app, ch model.Channel, _ []model.Channel, _ int) {
+		openedVideos = append(openedVideos, ch)
+	}
+	imported := 0
+	droppedPlaylistImporter = func(_ *app, _ string, _ uint64) { imported++ }
+
+	// Pending video metadata snapshot captured before the rejected drop arrives.
+	pendingSnap := dropPlaybackSnapshot{
+		intentGen:  a.playbackIntentGen.Load(),
+		loadReqID:  a.player.loadReqID,
+		storeEpoch: a.storeEpoch.Load(),
+	}
+
+	wm := &windowManager{app: a}
+	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{Paths: []string{`\\server\share\list.m3u`}})
+
+	if a.playbackIntentGen.Load() != pendingSnap.intentGen {
+		t.Fatalf("rejected UNC drop advanced playbackIntentGen: got %d, want %d", a.playbackIntentGen.Load(), pendingSnap.intentGen)
+	}
+	if launchCancelled {
+		t.Fatal("rejected UNC drop cancelled pending launchFileCancel")
+	}
+	if !a.isVideoDropFresh(pendingSnap) {
+		t.Fatal("rejected UNC drop invalidated pending video playback snapshot")
+	}
+	if imported != 0 || len(openedVideos) != 0 {
+		t.Fatalf("rejected UNC drop unexpectedly routed: imported=%d videos=%d", imported, len(openedVideos))
 	}
 }

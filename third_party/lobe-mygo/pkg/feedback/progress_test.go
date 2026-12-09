@@ -109,3 +109,70 @@ func TestProgressDescriptionText(t *testing.T) {
 		t.Errorf("description did not follow its source: %q", tt.Texts())
 	}
 }
+
+// circleTop is a pixel on the ring of a Middle-size circle at 100%: the
+// circle sits 20 DIPs into the tester's column, 40 DIPs wide, its stroke 3
+// DIPs wide around a radius of 17.
+var circleTop = ui.Point{X: 40, Y: 23}
+
+func TestProgressCircleFollowsScopedPrimary(t *testing.T) {
+	a := *theme.Light()
+	a.Primary = s.RGB(200, 30, 40)
+	aDark := *theme.Dark()
+	aDark.Primary = a.Primary
+	brandA := theme.NewConfig(a, aDark)
+	b := *theme.Light()
+	b.Primary = s.RGB(30, 200, 40)
+	bDark := *theme.Dark()
+	bDark.Primary = b.Primary
+	brandB := theme.NewConfig(b, bDark)
+
+	picked := ui.NewSignal(false)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		theme.Scope(func() *ui.Theme {
+			if picked.Get() {
+				return brandB.Theme(false)
+			}
+			return brandA.Theme(false)
+		}).Children(func() {
+			ui.Column().Style(s.Padding(20), s.Width(240)).Children(func() {
+				Progress(100.0, ProgressProps{Type: ProgressCircle})
+			})
+		})
+	}, 240, 140)
+	if got := testkit.PixelAt(tt, 240, circleTop.X, circleTop.Y); !testkit.Near(got, brandA.Tokens(false).Primary) {
+		t.Fatalf("ring at 100%% = %+v, want brand A's primary %+v", got, brandA.Tokens(false).Primary)
+	}
+	picked.Set(true)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 240, circleTop.X, circleTop.Y); !testkit.Near(got, brandB.Tokens(false).Primary) {
+		t.Fatalf("ring after the scope switch = %+v, want brand B's primary %+v", got, brandB.Tokens(false).Primary)
+	}
+}
+
+func TestProgressCircleKeepsScopedStatusColorWhenInactive(t *testing.T) {
+	winCfg := theme.NewConfig(*theme.Light(), *theme.Dark())
+	scopedPrimary := s.RGB(5, 90, 95)
+	// The scope differs from the window only in Primary and Accent, which
+	// MyGo fades when a window is not drawn active: TokensFor cannot tell the
+	// scope's dimmed copy from the window's, so only the reader keeps the
+	// scope's color.
+	derived := theme.DeriveTheme(winCfg.Theme(false), func(th *ui.Theme, tk *theme.Tokens) {
+		tk.Primary = scopedPrimary
+		th.Accent = scopedPrimary
+	})
+	tt := testkit.NewTester(t, func() {
+		winCfg.Apply()
+		theme.Scope(derived).Children(func() {
+			ui.Column().Style(s.Padding(20), s.Width(240)).Children(func() {
+				Progress(100.0, ProgressProps{Type: ProgressCircle})
+			})
+		})
+	}, 240, 140)
+	tt.SetWindowActive(false)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 240, circleTop.X, circleTop.Y); !testkit.Near(got, scopedPrimary) {
+		t.Fatalf("ring in an inactive window = %+v, want the scope's %+v", got, scopedPrimary)
+	}
+}

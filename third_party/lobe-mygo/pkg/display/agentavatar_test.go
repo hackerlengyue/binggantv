@@ -276,3 +276,39 @@ func TestAgentAvatarAsksForFramesOnlyWhenAnimated(t *testing.T) {
 		t.Error("an animated agent asks for no next frame")
 	}
 }
+
+func TestAgentAvatarScopedTokensSurviveInactiveWindow(t *testing.T) {
+	winCfg := theme.NewConfig(*theme.Light(), *theme.Dark())
+	customPurple := s.RGB(20, 175, 95)
+	scoped := ui.NewSignal(true)
+	derived := theme.DeriveTheme(winCfg.Theme(false), func(th *ui.Theme, tk *theme.Tokens) {
+		tk.Purple8 = customPurple
+		th.Accent = customPurple
+	})
+	tt := testkit.NewTester(t, func() {
+		winCfg.Apply()
+		theme.Scope(func() *ui.Theme {
+			if scoped.Get() {
+				return derived
+			}
+			return winCfg.Theme(false)
+		}).Children(func() {
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				AgentAvatar(AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, Name: "agent"})
+			})
+		})
+	}, 300, 300)
+	if got := agentAt(t, tt, 50, 18); !testkit.Near(got, customPurple) {
+		t.Fatalf("scoped agent body = %+v, want %+v", got, customPurple)
+	}
+	tt.SetWindowActive(false)
+	tt.Frame()
+	if got := agentAt(t, tt, 50, 18); !testkit.Near(got, customPurple) {
+		t.Errorf("inactive scoped agent body = %+v, want %+v", got, customPurple)
+	}
+	scoped.Set(false)
+	tt.Frame()
+	if got := agentAt(t, tt, 50, 18); !testkit.Near(got, theme.Light().Purple8) {
+		t.Errorf("unscoped agent body = %+v, want Light Purple8 %+v", got, theme.Light().Purple8)
+	}
+}

@@ -74,7 +74,7 @@ func (v *imageViewer) chromeControls() {
 	closePill := viewerPill()
 	closePill.Style(s.Position(s.Absolute), s.Top(16), s.Right(16))
 	closePill.Children(func() {
-		chromeIconButton(l10n.Text("close"), lucide.X(), func() { v.close() })
+		chromeIconButton(l10n.Bind("close"), lucide.X(), func() { v.close() })
 	})
 	ui.Show(func() bool { return v.itemCount() > 1 }, func() {
 		counter := ui.Row()
@@ -98,7 +98,7 @@ func (v *imageViewer) chromeControls() {
 		prev.Children(func() {
 			ui.Show(func() bool { return v.index.Get() > 0 }, func() {
 				viewerPill().Children(func() {
-					chromeIconButton(l10n.Text("imagePrevious"), lucide.ChevronLeft(), func() {
+					chromeIconButton(l10n.Bind("imagePrevious"), lucide.ChevronLeft(), func() {
 						v.showIndex(v.index.Peek() - 1)
 					})
 				})
@@ -109,7 +109,7 @@ func (v *imageViewer) chromeControls() {
 		next.Children(func() {
 			ui.Show(func() bool { return v.index.Get() < v.itemCount()-1 }, func() {
 				viewerPill().Children(func() {
-					chromeIconButton(l10n.Text("imageNext"), lucide.ChevronRight(), func() {
+					chromeIconButton(l10n.Bind("imageNext"), lucide.ChevronRight(), func() {
 						v.showIndex(v.index.Peek() + 1)
 					})
 				})
@@ -122,9 +122,9 @@ func (v *imageViewer) chromeControls() {
 		pill := viewerPill()
 		pill.Style(s.Padding(4, 6))
 		pill.Children(func() {
-			chromeIconButton(l10n.Text("imageRotateLeft"), lucide.RotateCcw(), func() { v.rotate(-1) })
-			chromeIconButton(l10n.Text("imageRotateRight"), lucide.RotateCw(), func() { v.rotate(1) })
-			chromeIconButton(l10n.Text("imageZoomOut"), lucide.ZoomOut(), func() {
+			chromeIconButton(l10n.Bind("imageRotateLeft"), lucide.RotateCcw(), func() { v.rotate(-1) })
+			chromeIconButton(l10n.Bind("imageRotateRight"), lucide.RotateCw(), func() { v.rotate(1) })
+			chromeIconButton(l10n.Bind("imageZoomOut"), lucide.ZoomOut(), func() {
 				v.zoomTo(v.fitPeek(), v.scale.Peek()/zoomStep, v.viewport.Peek().W/2, v.viewport.Peek().H/2)
 			})
 			ui.Row().Style(s.Width(56), s.Height(36), s.Justify(s.Center), s.Align(s.Center)).Children(func() {
@@ -134,15 +134,16 @@ func (v *imageViewer) chromeControls() {
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 				)
 			})
-			chromeIconButton(l10n.Text("imageZoomIn"), lucide.ZoomIn(), func() {
+			chromeIconButton(l10n.Bind("imageZoomIn"), lucide.ZoomIn(), func() {
 				v.zoomTo(v.fitPeek(), v.scale.Peek()*zoomStep, v.viewport.Peek().W/2, v.viewport.Peek().H/2)
 			})
 			ui.Show(func() bool { return v.naturalRatio() > 1.001 }, func() {
+				c := ui.Current()
 				chromeIconButton(func() string {
 					if v.actualSize() {
-						return l10n.Text("imageActualSize")
+						return l10n.TextOf(c, "imageActualSize")
 					}
-					return l10n.Text("imageFitToScreen")
+					return l10n.TextOf(c, "imageFitToScreen")
 				}, func() *ui.SVG {
 					if v.actualSize() {
 						return lucide.Expand()
@@ -157,7 +158,7 @@ func (v *imageViewer) chromeControls() {
 				})
 			})
 			ui.Show(func() bool { return v.itemAtTracked(v.index.Get()).onDownload != nil }, func() {
-				chromeIconButton(l10n.Text("download"), lucide.Download(), func() {
+				chromeIconButton(l10n.Bind("download"), lucide.Download(), func() {
 					item := v.itemAt(v.index.Peek())
 					if item.onDownload != nil {
 						item.onDownload(item.src)

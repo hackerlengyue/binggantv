@@ -353,6 +353,91 @@ func TestApplyLiveAudioDelayUsesEnginePolicyConstant(t *testing.T) {
 	}
 }
 
+func TestAudioDelayAppleplayerStartupAndEngineRouting(t *testing.T) {
+	tests := []struct {
+		name         string
+		activeEngine string
+		offsetMs     int
+		homePodMode  bool
+		wantApplied  bool
+		wantEffMs    int
+	}{
+		{
+			name:         "in-flight open with empty engine rejects nonzero offset",
+			activeEngine: "",
+			offsetMs:     120,
+			homePodMode:  false,
+			wantApplied:  false,
+			wantEffMs:    120,
+		},
+		{
+			name:         "in-flight open with empty engine rejects homepod compensation",
+			activeEngine: "",
+			offsetMs:     0,
+			homePodMode:  true,
+			wantApplied:  false,
+			wantEffMs:    -player.HomePodAudioDelayCompensationMs,
+		},
+		{
+			name:         "avplayer rejects nonzero offset",
+			activeEngine: player.EngineAVPlayer,
+			offsetMs:     -150,
+			homePodMode:  false,
+			wantApplied:  false,
+			wantEffMs:    -150,
+		},
+		{
+			name:         "ksplayer applies nonzero offset live",
+			activeEngine: player.EngineKSPlayer,
+			offsetMs:     100,
+			homePodMode:  true,
+			wantApplied:  true,
+			wantEffMs:    100 - player.HomePodAudioDelayCompensationMs,
+		},
+		{
+			name:         "empty engine applies zero effective delay live",
+			activeEngine: "",
+			offsetMs:     player.HomePodAudioDelayCompensationMs,
+			homePodMode:  true,
+			wantApplied:  true,
+			wantEffMs:    0,
+		},
+		{
+			name:         "avplayer applies zero effective delay live",
+			activeEngine: player.EngineAVPlayer,
+			offsetMs:     0,
+			homePodMode:  false,
+			wantApplied:  true,
+			wantEffMs:    0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeNativePlayerSurface(backendKindAppleplayer)
+			fake.emit(player.BackendSnapshot{ActiveEngine: tc.activeEngine})
+			const sentinel = 9999
+			fake.SetAudioDelayMs(sentinel)
+
+			applied, effMs := applyLiveAudioDelay(fake, tc.offsetMs, tc.homePodMode)
+			if applied != tc.wantApplied {
+				t.Fatalf("applyLiveAudioDelay applied = %v, want %v", applied, tc.wantApplied)
+			}
+			if effMs != tc.wantEffMs {
+				t.Fatalf("applyLiveAudioDelay effectiveMs = %d, want %d", effMs, tc.wantEffMs)
+			}
+			state := audioTracksTestSnapshot(fake)
+			if tc.wantApplied {
+				if state.audioDelayMs != tc.wantEffMs {
+					t.Fatalf("SetAudioDelayMs recorded %d, want %d", state.audioDelayMs, tc.wantEffMs)
+				}
+			} else if state.audioDelayMs != sentinel {
+				t.Fatalf("SetAudioDelayMs unexpectedly called with %d when applied == false", state.audioDelayMs)
+			}
+		})
+	}
+}
+
 func BenchmarkLocalizedAudioTrackLabel(b *testing.B) {
 	track := player.BackendTrack{Language: "eng", Name: "eng", Codec: "aac", Channels: 2, SampleRate: 48000}
 	for _, lang := range []i18n.Lang{i18n.LangZhHans, i18n.LangEn} {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -20,12 +21,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"github.com/ncruces/go-sqlite3"
 
 	"binggantv/internal/browser"
@@ -174,9 +177,9 @@ func TestSidebarKeyboardNavigationWithoutSettingsTrap(t *testing.T) {
 	})
 	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
-	// Focus sidebar by clicking 频道, then step down through every item including configs.
-	if err := tt.Click("频道"); err != nil {
-		t.Fatalf("click 频道: %v", err)
+	// Focus sidebar by clicking 主页, then step down through every item including configs.
+	if err := tt.Click("主页"); err != nil {
+		t.Fatalf("click 主页: %v", err)
 	}
 	wantSteps := []struct {
 		tab   string
@@ -199,6 +202,385 @@ func TestSidebarKeyboardNavigationWithoutSettingsTrap(t *testing.T) {
 	}
 	if settingsOpens != 0 {
 		t.Fatalf("arrow navigation in sidebar must never open Settings, opened %d times", settingsOpens)
+	}
+}
+
+func TestMainWindowVibrantSidebarTranslucency(t *testing.T) {
+	a := newApp()
+	a.settings.language = "English"
+	a.settings.appearance = "跟随系统"
+	a.collapsed = false
+	// Keep the sidebar config list intact while leaving the lower content pane
+	// empty of channel cards so body-background pixel probes do not depend on
+	// per-OS DirectWrite vs CoreText card row heights in LTR or Arabic RTL.
+	a.searchQuery = "___vibrancy_empty_probe___"
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.SetVibrancy(true)
+	tt.SetDark(false)
+	tt.Frame()
+
+	// Sample the empty lower portion of the sidebar rail and the right content body.
+	sideX, sideY := 24, int(fallbackWindowHeight)-40
+	bodyX, bodyY := int(fallbackWindowWidth)-80, int(fallbackWindowHeight)-40
+	luma := func(c color.RGBA) float64 {
+		return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+	}
+	// unpremulLuma returns the un-premultiplied luminance of a premultiplied pixel.
+	unpremulLuma := func(px color.RGBA) float64 {
+		if px.A == 0 {
+			return 0
+		}
+		scale := 255.0 / float64(px.A)
+		ur := min(255.0, float64(px.R)*scale)
+		ug := min(255.0, float64(px.G)*scale)
+		ub := min(255.0, float64(px.B)*scale)
+		return 0.2126*ur + 0.7152*ug + 0.0722*ub
+	}
+	// sampleInkLuma un-premultiplies opaque/semi-opaque glyph or icon pixels
+	// inside r (above a transparent vibrant rail) and returns their average
+	// un-premultiplied luminance.
+	sampleInkLuma := func(img *image.RGBA, r ui.Rect) (avg float64, count int) {
+		var sum float64
+		for y := int(r.Y); y < int(r.Y+r.H); y++ {
+			for x := int(r.X); x < int(r.X+r.W); x++ {
+				px := img.RGBAAt(x, y)
+				if px.A < 80 {
+					continue
+				}
+				sum += unpremulLuma(px)
+				count++
+			}
+		}
+		if count == 0 {
+			return 0, 0
+		}
+		return sum / float64(count), count
+	}
+	findNavLabel := func(stage, key string) ui.Rect {
+		t.Helper()
+		lbl := i18n.T(a.settings.language, key)
+		r, ok := tt.Find(lbl)
+		if !ok {
+			t.Fatalf("%s: could not find sidebar label %q in texts %q", stage, lbl, tt.Texts())
+		}
+		return r
+	}
+	// splitNavButtonParts splits a full-width sidebar nav item/button rect
+	// (returned by tt.Find via Label) into strictly disjoint icon and text
+	// sampling rects for LTR and RTL layouts (8px inset + 16px icon + 8px gap).
+	splitNavButtonParts := func(btn ui.Rect, rtl bool) (iconRect, textRect ui.Rect) {
+		if rtl {
+			iconRect = ui.Rect{X: btn.X + btn.W - 26, Y: btn.Y, W: 20, H: btn.H}
+			textRect = ui.Rect{X: btn.X + 8, Y: btn.Y, W: max(float32(0), btn.W-36), H: btn.H}
+			return iconRect, textRect
+		}
+		iconRect = ui.Rect{X: btn.X + 6, Y: btn.Y, W: 20, H: btn.H}
+		textRect = ui.Rect{X: btn.X + 28, Y: btn.Y, W: max(float32(0), btn.W-36), H: btn.H}
+		return iconRect, textRect
+	}
+	// fillSamplePointFor returns a point inside the trailing empty interior of a
+	// nav pill or label (away from both the leading icon and the label glyphs).
+	fillSamplePointFor := func(lbl ui.Rect, rtl bool) (int, int) {
+		y := int(lbl.Y + lbl.H/2)
+		if rtl {
+			return int(lbl.X) + 6, y
+		}
+		return int(lbl.X+lbl.W) - 6, y
+	}
+	// Verify the sidebar derived theme keeps distinct active Accent vs
+	// InactiveAccent tokens in both light and dark modes (so setting them equal
+	// cannot silently slip past the pixel checks below).
+	for _, dark := range []bool{false, true} {
+		sth := kankanSidebarLobeTheme.theme(dark)
+		if sth.Accent == sth.InactiveAccent {
+			t.Fatalf("dark=%v: sidebar theme Accent (%+v) must differ from InactiveAccent (%+v)", dark, sth.Accent, sth.InactiveAccent)
+		}
+	}
+	premulColor := func(c s.Color) color.RGBA {
+		a := float64(c.A) / 255.0
+		return color.RGBA{
+			R: uint8(math.Round(float64(c.R) * a)),
+			G: uint8(math.Round(float64(c.G) * a)),
+			B: uint8(math.Round(float64(c.B) * a)),
+			A: c.A,
+		}
+	}
+	rgbaMaxDiff := func(a, b color.RGBA) int {
+		abs := func(v int) int {
+			if v < 0 {
+				return -v
+			}
+			return v
+		}
+		d := abs(int(a.R) - int(b.R))
+		d = max(d, abs(int(a.G)-int(b.G)))
+		d = max(d, abs(int(a.B)-int(b.B)))
+		d = max(d, abs(int(a.A)-int(b.A)))
+		return d
+	}
+	assertVibrantSurface := func(stage string, dark, rtl, focusedActive bool, sx, bx int) color.RGBA {
+		t.Helper()
+		img := tt.Image()
+		if got := img.RGBAAt(sx, sideY); got.A != 0 {
+			t.Fatalf("%s: vibrant sidebar pixel at (%d,%d) = %+v, want alpha 0", stage, sx, sideY, got)
+		}
+		body := img.RGBAAt(bx, bodyY)
+		if dark {
+			if body.A != 255 || luma(body) > 60 {
+				t.Fatalf("%s: dark content pane pixel at (%d,%d) = %+v (luma=%.1f), want opaque dark", stage, bx, bodyY, body, luma(body))
+			}
+		} else {
+			if body.A != 255 || luma(body) < 200 {
+				t.Fatalf("%s: light content pane pixel at (%d,%d) = %+v (luma=%.1f), want opaque light", stage, bx, bodyY, body, luma(body))
+			}
+		}
+		// Sample Settings text AND Settings icon from strictly disjoint rects so
+		// an invisible icon or frozen text polarity is caught immediately.
+		settingsBtn := findNavLabel(stage, "设置")
+		iconRect, textRect := splitNavButtonParts(settingsBtn, rtl)
+		textLuma, textN := sampleInkLuma(img, textRect)
+		iconLuma, iconN := sampleInkLuma(img, iconRect)
+		if dark {
+			if textN == 0 || textLuma < 150 {
+				t.Fatalf("%s: dark settings text luma = %.1f (pixels=%d), want bright ink (>=150)", stage, textLuma, textN)
+			}
+			if iconN == 0 || iconLuma < 150 {
+				t.Fatalf("%s: dark settings icon luma = %.1f (pixels=%d), want visible bright icon (>=150)", stage, iconLuma, iconN)
+			}
+		} else {
+			if textN == 0 || textLuma > 130 {
+				t.Fatalf("%s: light settings text luma = %.1f (pixels=%d), want dark ink (<=130)", stage, textLuma, textN)
+			}
+			if iconN == 0 || iconLuma > 130 {
+				t.Fatalf("%s: light settings icon luma = %.1f (pixels=%d), want visible dark icon (<=130)", stage, iconLuma, iconN)
+			}
+		}
+		// Sample the selected "Home" nav pill's icon, text, and background
+		// fill. When focusedActive is true (sidebar focused & window active),
+		// the pill MUST render the theme's active Accent (NOT InactiveAccent);
+		// when focusedActive is false (unfocused or inactive window), it MUST
+		// render InactiveAccent (NOT Accent).
+		homeLbl := findNavLabel(stage, "主页")
+		selIconRect, selTextRect := splitNavButtonParts(homeLbl, rtl)
+		selTextLuma, selTextN := sampleInkLuma(img, selTextRect)
+		selIconLuma, selIconN := sampleInkLuma(img, selIconRect)
+		if dark {
+			if selTextN == 0 || selTextLuma < 150 {
+				t.Fatalf("%s: dark selected Channels text luma = %.1f (pixels=%d), want bright ink (>=150)", stage, selTextLuma, selTextN)
+			}
+			if selIconN == 0 || selIconLuma < 150 {
+				t.Fatalf("%s: dark selected Channels icon luma = %.1f (pixels=%d), want bright icon (>=150)", stage, selIconLuma, selIconN)
+			}
+		} else {
+			if selTextN == 0 || selTextLuma > 130 {
+				t.Fatalf("%s: light selected Channels text luma = %.1f (pixels=%d), want dark ink (<=130)", stage, selTextLuma, selTextN)
+			}
+			if selIconN == 0 || selIconLuma > 130 {
+				t.Fatalf("%s: light selected Channels icon luma = %.1f (pixels=%d), want dark icon (<=130)", stage, selIconLuma, selIconN)
+			}
+		}
+		selX, selY := fillSamplePointFor(homeLbl, rtl)
+		selPx := img.RGBAAt(selX, selY)
+		if selPx.A == 0 || selPx.A >= 200 {
+			t.Fatalf("%s: selected Channels pill pixel at (%d,%d) = %+v, want translucent sidebar accent (0 < A < 200)", stage, selX, selY, selPx)
+		}
+		selLuma := unpremulLuma(selPx)
+		if dark {
+			if selLuma < 180 {
+				t.Fatalf("%s: dark selected Channels fill unpremul luma = %.1f (px=%+v), want light translucent tint (>=180)", stage, selLuma, selPx)
+			}
+		} else {
+			if selLuma > 80 {
+				t.Fatalf("%s: light selected Channels fill unpremul luma = %.1f (px=%+v), want dark translucent tint (<=80)", stage, selLuma, selPx)
+			}
+		}
+		sidebarTh := kankanSidebarLobeTheme.theme(dark)
+		wantFill, otherFill := premulColor(sidebarTh.Accent), premulColor(sidebarTh.InactiveAccent)
+		wantName, otherName := "Accent", "InactiveAccent"
+		if !focusedActive {
+			wantFill, otherFill = otherFill, wantFill
+			wantName, otherName = otherName, wantName
+		}
+		if d := rgbaMaxDiff(selPx, wantFill); d > 3 {
+			t.Fatalf("%s: selected Channels pill pixel = %+v, want %s %+v (maxDiff=%d > 3; %s=%+v)", stage, selPx, wantName, wantFill, d, otherName, otherFill)
+		}
+		if rgbaMaxDiff(selPx, wantFill) >= rgbaMaxDiff(selPx, otherFill) {
+			t.Fatalf("%s: selected Channels pill pixel = %+v is not closer to %s %+v than %s %+v", stage, selPx, wantName, wantFill, otherName, otherFill)
+		}
+		return selPx
+	}
+	focusSidebarSelected := func(stage string, bx int) {
+		t.Helper()
+		lbl := findNavLabel(stage, "主页")
+		tt.ClickAt(ui.Point{X: lbl.X + lbl.W/2, Y: lbl.Y + lbl.H/2})
+		tt.Frame()
+		tt.MoveTo(ui.Point{X: float32(bx), Y: float32(bodyY)})
+		tt.Frame()
+	}
+	assertActiveVsInactiveDiff := func(stage string, activePx, inactivePx color.RGBA) {
+		t.Helper()
+		if d := rgbaMaxDiff(activePx, inactivePx); d < 3 {
+			t.Fatalf("%s: active selected pill %+v and inactive selected pill %+v must be measurably distinct (maxDiff=%d < 3)", stage, activePx, inactivePx, d)
+		}
+	}
+	assertHoverTint := func(stage string, dark, rtl bool, sx, bx int) {
+		t.Helper()
+		lbl := findNavLabel(stage, "设置")
+		hx, hy := fillSamplePointFor(lbl, rtl)
+		// Before hovering, the unselected item's interior MUST match the
+		// transparent vibrant sidebar backdrop (A == 0), so a permanently
+		// painted hover fill fails immediately.
+		backdropPx := tt.Image().RGBAAt(sx, sideY)
+		unhoveredPx := tt.Image().RGBAAt(hx, hy)
+		if unhoveredPx != backdropPx || unhoveredPx.A != 0 {
+			t.Fatalf("%s: unhovered Settings pixel at (%d,%d) = %+v, want translucent sidebar backdrop %+v (A=0)", stage, hx, hy, unhoveredPx, backdropPx)
+		}
+		tt.MoveTo(ui.Point{X: lbl.X + lbl.W/2, Y: lbl.Y + lbl.H/2})
+		tt.Frame()
+		hpx := tt.Image().RGBAAt(hx, hy)
+		if hpx == unhoveredPx || hpx.A == 0 || hpx.A >= 200 {
+			t.Fatalf("%s: sidebar hover pixel at (%d,%d) = %+v (unhovered=%+v), want distinct translucent hover fill (0 < A < 200)", stage, hx, hy, hpx, unhoveredPx)
+		}
+		hLuma := unpremulLuma(hpx)
+		if dark {
+			if hLuma < 180 {
+				t.Fatalf("%s: dark sidebar hover unpremul luma = %.1f (px=%+v), want light tint (>=180)", stage, hLuma, hpx)
+			}
+		} else {
+			if hLuma > 80 {
+				t.Fatalf("%s: light sidebar hover unpremul luma = %.1f (px=%+v), want dark tint (<=80)", stage, hLuma, hpx)
+			}
+		}
+		wantHover := premulColor(kankanLobeTheme.Tokens(dark).FillSecondary)
+		if d := rgbaMaxDiff(hpx, wantHover); d > 3 {
+			t.Fatalf("%s: hovered Settings pixel = %+v, want FillSecondary %+v (maxDiff=%d > 3)", stage, hpx, wantHover, d)
+		}
+		// Moving pointer away MUST restore the unhovered transparent backdrop.
+		tt.MoveTo(ui.Point{X: float32(bx), Y: float32(bodyY)})
+		tt.Frame()
+		afterPx := tt.Image().RGBAAt(hx, hy)
+		if afterPx != unhoveredPx {
+			t.Fatalf("%s: post-hover Settings pixel at (%d,%d) = %+v, want restored unhovered backdrop %+v", stage, hx, hy, afterPx, unhoveredPx)
+		}
+	}
+
+	// 1. Vibrant Light mode: focus the sidebar Channels pill first so active Accent
+	// (not InactiveAccent) is tested — removing theme.Scope turns it opaque A=255,
+	// and removing focusSidebarSelected leaves it at InactiveAccent and fails.
+	focusSidebarSelected("initial-vibrant-light", bodyX)
+	lightActivePx := assertVibrantSurface("initial-vibrant-light", false, false, true, sideX, bodyX)
+	assertHoverTint("light-hover", false, false, sideX, bodyX)
+
+	// 2. Live flip Light -> Dark under vibrancy: sidebar stays transparent and
+	// text, icon, focused selected pill, and hover tint all flip polarity to Dark.
+	tt.SetDark(true)
+	tt.Frame()
+	focusSidebarSelected("live-flip-to-dark", bodyX)
+	darkActivePx := assertVibrantSurface("live-flip-to-dark", true, false, true, sideX, bodyX)
+	assertHoverTint("dark-hover", true, false, sideX, bodyX)
+
+	// 3. Inactive-window focus check in Dark mode: checks BOTH Settings ink/icon
+	// and the selected Channels pill's InactiveAccent translucent tint, distinct
+	// from the active Accent pill.
+	tt.SetWindowActive(false)
+	tt.Frame()
+	darkInactivePx := assertVibrantSurface("inactive-dark", true, false, false, sideX, bodyX)
+	assertActiveVsInactiveDiff("ltr-dark-active-vs-inactive", darkActivePx, darkInactivePx)
+	tt.SetWindowActive(true)
+	tt.Frame()
+
+	// 4. Live flip Dark -> Light under vibrancy: everything flips back cleanly.
+	tt.SetDark(false)
+	tt.Frame()
+	focusSidebarSelected("live-flip-back-to-light", bodyX)
+	lightActivePx2 := assertVibrantSurface("live-flip-back-to-light", false, false, true, sideX, bodyX)
+	if rgbaMaxDiff(lightActivePx, lightActivePx2) > 1 {
+		t.Fatalf("live-flip-back-to-light: restored active pill %+v differs from initial light active pill %+v", lightActivePx2, lightActivePx)
+	}
+
+	// Inactive-window focus check in Light mode (including selected Channels pill).
+	tt.SetWindowActive(false)
+	tt.Frame()
+	lightInactivePx := assertVibrantSurface("inactive-light", false, false, false, sideX, bodyX)
+	assertActiveVsInactiveDiff("ltr-light-active-vs-inactive", lightActivePx2, lightInactivePx)
+	tt.SetWindowActive(true)
+	tt.Frame()
+
+	// 5. RTL check: sidebar flips to the right edge and stays vibrant & reactive
+	// across Light -> Dark -> Light, including focused selected pill, hover tint,
+	// and inactive-window polarity.
+	a.settings.language = "العربية"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+	rtlSideX := int(fallbackWindowWidth) - 24
+	rtlBodyX := 80
+	focusSidebarSelected("rtl-vibrant-light", rtlBodyX)
+	rtlLightActivePx := assertVibrantSurface("rtl-vibrant-light", false, true, true, rtlSideX, rtlBodyX)
+	assertHoverTint("rtl-light-hover", false, true, rtlSideX, rtlBodyX)
+	tt.SetWindowActive(false)
+	tt.Frame()
+	rtlLightInactivePx := assertVibrantSurface("rtl-inactive-light", false, true, false, rtlSideX, rtlBodyX)
+	assertActiveVsInactiveDiff("rtl-light-active-vs-inactive", rtlLightActivePx, rtlLightInactivePx)
+	tt.SetWindowActive(true)
+	tt.Frame()
+	tt.SetDark(true)
+	tt.Frame()
+	focusSidebarSelected("rtl-vibrant-dark", rtlBodyX)
+	rtlDarkActivePx := assertVibrantSurface("rtl-vibrant-dark", true, true, true, rtlSideX, rtlBodyX)
+	assertHoverTint("rtl-dark-hover", true, true, rtlSideX, rtlBodyX)
+	tt.SetWindowActive(false)
+	tt.Frame()
+	rtlDarkInactivePx := assertVibrantSurface("rtl-inactive-dark", true, true, false, rtlSideX, rtlBodyX)
+	assertActiveVsInactiveDiff("rtl-dark-active-vs-inactive", rtlDarkActivePx, rtlDarkInactivePx)
+	tt.SetWindowActive(true)
+	tt.Frame()
+	tt.SetDark(false)
+	tt.Frame()
+	focusSidebarSelected("rtl-vibrant-back-to-light", rtlBodyX)
+	assertVibrantSurface("rtl-vibrant-back-to-light", false, true, true, rtlSideX, rtlBodyX)
+
+	// Restore LTR for forced-appearance opacity checks.
+	a.settings.language = "简体中文"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+
+	// Switching away from Follow System must paint an opaque sidebar background.
+	a.settings.appearance = "浅色"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+	img := tt.Image()
+	if got := img.RGBAAt(sideX, sideY); got.A != 255 {
+		t.Fatalf("forced light sidebar pixel at (%d,%d) = %+v, want opaque alpha 255", sideX, sideY, got)
+	}
+
+	// Switching back to Follow System restores sidebar translucency live without remount.
+	a.settings.appearance = "跟随系统"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+	img = tt.Image()
+	if got := img.RGBAAt(sideX, sideY); got.A != 0 {
+		t.Fatalf("restored vibrant sidebar pixel at (%d,%d) = %+v, want alpha 0", sideX, sideY, got)
+	}
+
+	// Derived sidebar themes keep neutral translucent accent fill and full custom
+	// token provenance via theme.DeriveTheme (tested with non-stock brand tokens
+	// so an unregistered plain struct copy cannot pass via default fallback).
+	customL, customD := *theme.Light(), *theme.Dark()
+	customL.Primary, customD.Primary = s.RGB(210, 40, 90), s.RGB(40, 190, 220)
+	customL.BgLayout, customD.BgLayout = s.RGB(241, 242, 243), s.RGB(17, 21, 29)
+	customCfg := theme.NewConfig(customL, customD)
+	customPair := buildKankanSidebarThemePair(customCfg)
+	for _, dark := range []bool{false, true} {
+		tk := customCfg.Tokens(dark)
+		sbTh := customPair.theme(dark)
+		if sbTh.Accent != tk.Fill || sbTh.AccentText != tk.TextHeading || sbTh.SurfacePressed != tk.FillSecondary {
+			t.Fatalf("dark=%v sidebar theme = (Accent:%v AccentText:%v SurfacePressed:%v), want (%v %v %v)",
+				dark, sbTh.Accent, sbTh.AccentText, sbTh.SurfacePressed, tk.Fill, tk.TextHeading, tk.FillSecondary)
+		}
+		if gotTk := theme.TokensFor(sbTh); *gotTk != *tk {
+			t.Fatalf("dark=%v theme.TokensFor(sidebarTheme) lost custom token provenance: got Primary=%v BgLayout=%v, want Primary=%v BgLayout=%v",
+				dark, gotTk.Primary, gotTk.BgLayout, tk.Primary, tk.BgLayout)
+		}
 	}
 }
 
@@ -276,11 +658,11 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 	a.settings.language = "English"
 	a.settings.appearance = "浅色"
 	a.configs[0].Title = "Sample Config A"
-	a.activeTab = "favorites" // Channels idle: its ink must match the plain-text reference
+	a.activeTab = "favorites" // Home idle: its ink must match the plain-text reference
 	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	// Every main sidebar row, including a My Configs row, shares the 13px line.
-	for _, label := range []string{"Channels", "Favorites", "Configs", "Search", "Sample Config A"} {
+	for _, label := range []string{"Home", "Favorites", "Configs", "Search", "Sample Config A"} {
 		r, ok := tt.Find(label)
 		if !ok {
 			t.Fatalf("main sidebar label %q missing, texts=%q", label, tt.Texts())
@@ -289,14 +671,14 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 			t.Fatalf("main sidebar %q label height %v != shared 13px height %v", label, r.H, small.lineH)
 		}
 	}
-	channel, ok := tt.Find("Channels")
+	homeRow, ok := tt.Find("Home")
 	if !ok {
-		t.Fatalf("main sidebar Channels missing, texts=%q", tt.Texts())
+		t.Fatalf("main sidebar Home missing, texts=%q", tt.Texts())
 	}
-	channelRef := ref("Channels", sidebarNavFontSize, tk.BgLayout, tk.Text)
-	if w, h := labelInk(tt, channel); !sameInk(w, h, channelRef.inkW, channelRef.inkH) {
-		t.Fatalf("main sidebar Channels ink %vx%v != shared 13px ink %vx%v",
-			w, h, channelRef.inkW, channelRef.inkH)
+	homeRef := ref("Home", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	if w, h := labelInk(tt, homeRow); !sameInk(w, h, homeRef.inkW, homeRef.inkH) {
+		t.Fatalf("main sidebar Home ink %vx%v != shared 13px ink %vx%v",
+			w, h, homeRef.inkW, homeRef.inkH)
 	}
 
 	// The inline Settings launcher names its ButtonBase, so Find returns the whole
@@ -2918,11 +3300,11 @@ func TestLargeLocalPasteImportRunsSaveOffUIThread(t *testing.T) {
 	if a.addModalBusy || a.addModalOpen || a.formError != "" {
 		t.Fatalf("local paste import did not close cleanly: busy=%v open=%v err=%q", a.addModalBusy, a.addModalOpen, a.formError)
 	}
-	if len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 || a.configs[0].Selected {
-		t.Fatalf("unexpected imported config (should await user selection): count=%d selected=%v", len(a.configs), a.configs[0].Selected)
+	if len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 || !a.configs[0].Selected || a.activeConfigID != a.configs[0].ID {
+		t.Fatalf("unexpected imported first config (should auto-activate when no active config): count=%d selected=%v active=%q", len(a.configs), a.configs[0].Selected, a.activeConfigID)
 	}
 	persisted, err := st.GetConfig(a.configs[0].ID)
-	if err != nil || len(persisted.Channels) != 30000 || persisted.Selected {
+	if err != nil || len(persisted.Channels) != 30000 || !persisted.Selected {
 		t.Fatalf("persisted large local config mismatch: err=%v len=%d selected=%v", err, len(persisted.Channels), persisted.Selected)
 	}
 }
@@ -4290,5 +4672,874 @@ func BenchmarkChannelProbeCacheKeyCached_ColdNetSig(b *testing.B) {
 		for i := range n {
 			_ = a.channelProbeCacheKeyCached(cfg, channels[i], channels[i][model.KeyEntryID])
 		}
+	}
+}
+
+func TestDefaultTabHomeLabelBackwardsCompatibilityAndHiddenDefaultGuard(t *testing.T) {
+	st := openMemoryStore(t)
+	a1 := newAppWithStore(st)
+	a1.settings.defaultTab = "频道"
+	a1.settings.showChannelTab = true
+	a1.settings.showFavoriteTab = true
+	a1.saveUIState()
+	a1.shutdown()
+
+	// Reload from SQLite: persisted enum "频道" must still boot into "home" and stay "频道" in memory/DTO.
+	a2 := newAppWithStore(st)
+	defer a2.shutdown()
+	if a2.settings.defaultTab != "频道" || a2.toPersistedSettings().DefaultTab != "频道" {
+		t.Fatalf("persisted defaultTab enum changed: mem=%q dto=%q, want %q",
+			a2.settings.defaultTab, a2.toPersistedSettings().DefaultTab, "频道")
+	}
+	if a2.activeTab != "home" {
+		t.Fatalf("startup activeTab = %q, want %q", a2.activeTab, "home")
+	}
+
+	// Verify main sidebar renders "主页" in zh-Hans and "Home" in English.
+	a2.settings.language = "简体中文"
+	mainTT := newUITester(t, a2.view, fallbackWindowWidth, fallbackWindowHeight)
+	mainTT.Frame()
+	if !mainTT.HasText("主页") {
+		t.Fatalf("zh-Hans sidebar missing 主页, texts=%q", mainTT.Texts())
+	}
+	a2.settings.language = "English"
+	a2.publishUI(changeAppearance)
+	mainTT.Frame()
+	if !mainTT.HasText("Home") {
+		t.Fatalf("English sidebar missing Home, texts=%q", mainTT.Texts())
+	}
+
+	// Verify Settings -> 常规 -> 标签栏 summary, picker, and toggle show "主页" / "Home", while keeping Settings rail "频道" / "Channels".
+	a2.settings.language = "简体中文"
+	a2.settingsCategoryID = "general"
+	setTT := newUITester(t, a2.settingsWindowView, 860, 680)
+	setTT.Frame()
+	// Settings rail still has the "频道" category, AND General -> 标签栏 link row shows summary "主页".
+	if !setTT.HasText("频道") || !setTT.HasText("主页") {
+		t.Fatalf("Settings General expected both rail 频道 and tabbar summary 主页, texts=%q", setTT.Texts())
+	}
+	if err := setTT.Click("标签栏"); err != nil {
+		t.Fatalf("open 标签栏 sheet: %v", err)
+	}
+	setTT.Frame()
+	if !setTT.HasText("显示「主页」") {
+		t.Fatalf("标签栏 sheet missing 显示「主页」, texts=%q", setTT.Texts())
+	}
+	if _, ok := setTT.AccessByRole(ui.RoleSwitch, "切换「主页」标签页"); !ok {
+		t.Fatalf("missing accessible switch 切换「主页」标签页, access=%v", setTT.AccessAll())
+	}
+
+	// Bonus regression: a hidden stale default ("频道" while showChannelTab=false and only Favorite is visible)
+	// must display "主页" on the default-tab trigger WITHOUT inflating visibleTabs so the last visible tab stays locked!
+	a2.settings.showChannelTab = false
+	a2.settings.showFavoriteTab = true
+	a2.settings.showConfigTab = false
+	a2.settings.showSearchTab = false
+	a2.settings.defaultTab = "频道"
+	a2.publishUI(changeSettings)
+	setTT.Frame()
+	if !setTT.HasText("至少保留一个可见标签页") {
+		t.Fatalf("hidden stale default inflated visibleTabs; missing 至少保留一个可见标签页 in texts=%q", setTT.Texts())
+	}
+	favSw, ok := setTT.AccessByRole(ui.RoleSwitch, "切换「收藏」标签页")
+	if !ok || !favSw.Disabled {
+		t.Fatalf("expected last visible tab switch 切换「收藏」标签页 to be disabled despite hidden stale default, got ok=%v node=%+v", ok, favSw)
+	}
+}
+
+func TestRefreshBatchOffThreadHydrationAndEpochAbort(t *testing.T) {
+	t.Run("hydrates_uncached_primary_and_merge_members_off_thread", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/x-mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:-1 tvg-id=\"r1\" tvg-logo=\"http://img.example/fresh.png\",RemoteOrig\nhttp://stream.example/r1.m3u8\n")
+		}))
+		defer srv.Close()
+
+		st := openMemoryStore(t)
+		seed := newAppWithStore(st)
+		remCfg := &model.Config{
+			ID:        "rem-lazy",
+			Title:     "Lazy Remote",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: srv.URL + "/list.m3u",
+			Channels: []model.Channel{
+				{model.KeyName: "RemoteOrig", model.KeyURL: "http://stream.example/r1.m3u8", model.KeyTvgID: "r1"},
+			},
+		}
+		localMember := &model.Config{
+			ID:    "loc-member",
+			Title: "Lazy Local Member",
+			Type:  model.ConfigTypeLocal,
+			Channels: []model.Channel{
+				{model.KeyName: "LocalKept", model.KeyURL: "http://stream.example/local1.m3u8", model.KeyEntryID: "ent-loc-1"},
+			},
+		}
+		if err := seed.saveAndActivateConfig(remCfg, false); err != nil {
+			t.Fatalf("save remCfg: %v", err)
+		}
+		seedEntryID := seed.findConfigByID("rem-lazy").Channels[0][model.KeyEntryID]
+		if seedEntryID == "" {
+			t.Fatal("expected seeded rem-lazy channel to have a persisted EntryID")
+		}
+		if err := seed.saveAndActivateConfig(localMember, false); err != nil {
+			t.Fatalf("save localMember: %v", err)
+		}
+		mergeCfg := &model.Config{
+			ID:             "merge-lazy",
+			Title:          "Lazy Merge",
+			Type:           model.ConfigTypeMerge,
+			MergeSourceIDs: []string{"rem-lazy", "loc-member"},
+		}
+		if err := seed.saveAndActivateConfig(mergeCfg, false); err != nil {
+			t.Fatalf("save mergeCfg: %v", err)
+		}
+		// Keep a separate active config so rem-lazy, loc-member, and merge-lazy all start as unhydrated summaries.
+		if err := seed.saveAndActivateConfig(&model.Config{
+			ID:    "active-placeholder",
+			Title: "Active Placeholder",
+			Type:  model.ConfigTypeBlank,
+		}, true); err != nil {
+			t.Fatalf("save active placeholder: %v", err)
+		}
+		seed.shutdown()
+
+		// Fresh app from SQLite starts with summary-only configs (none hydrated in channelsLoaded).
+		a := newAppWithStore(st)
+		defer a.shutdown()
+		for _, id := range []string{"rem-lazy", "loc-member", "merge-lazy"} {
+			if a.channelsLoaded[id] {
+				t.Fatalf("expected %s to start unhydrated after summary load", id)
+			}
+		}
+
+		uiGoroutineDone := atomic.Bool{}
+		hydrateOnWorker := atomic.Int32{}
+		a.testBeforeRefreshHydrateRead = func(id string) {
+			if !uiGoroutineDone.Load() {
+				t.Errorf("hydration for %s ran synchronously before UI call returned", id)
+			}
+			hydrateOnWorker.Add(1)
+		}
+
+		jobs := make(chan func(), 16)
+		a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+		a.refreshConfigIDsWithContextAsync(context.Background(), []string{"rem-lazy", "merge-lazy"}, false)
+		uiGoroutineDone.Store(true)
+		if a.channelsLoaded["rem-lazy"] || a.channelsLoaded["loc-member"] || a.channelsLoaded["merge-lazy"] {
+			t.Fatalf("refreshConfigIDsWithContextAsync hydrated synchronously on UI thread: %+v", a.channelsLoaded)
+		}
+
+		deadline := time.After(5 * time.Second)
+		for a.busyMessage != "" {
+			select {
+			case fn := <-jobs:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for off-thread batch refresh completion; busy=%q", a.busyMessage)
+			}
+		}
+		if hydrateOnWorker.Load() < 3 {
+			t.Fatalf("expected all 3 uncached configs/members hydrated on worker goroutines, got %d", hydrateOnWorker.Load())
+		}
+		gotRem := a.findConfigByID("rem-lazy")
+		if gotRem == nil || len(gotRem.Channels) != 1 || gotRem.Channels[0].TvgLogo() != "http://img.example/fresh.png" || gotRem.Channels[0][model.KeyEntryID] != seedEntryID {
+			t.Fatalf("expected preserved EntryID %q and updated logo on rem-lazy, got %+v", seedEntryID, gotRem)
+		}
+		gotMerge := a.findConfigByID("merge-lazy")
+		if gotMerge == nil || len(gotMerge.Channels) != 2 {
+			t.Fatalf("expected merge-lazy rebuilt with both remote and local member channels (2), got %+v", gotMerge)
+		}
+	})
+
+	t.Run("aborts_cleanly_when_restore_epoch_changes_mid_hydration", func(t *testing.T) {
+		httpHits := atomic.Int32{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		st := openMemoryStore(t)
+		seed := newAppWithStore(st)
+		if err := seed.saveAndActivateConfig(&model.Config{
+			ID:        "rem-race",
+			Title:     "Pre-Restore Remote",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: srv.URL + "/race.m3u",
+			Channels:  []model.Channel{{model.KeyName: "OldCh", model.KeyURL: "http://stream.example/old.m3u8"}},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.saveAndActivateConfig(&model.Config{
+			ID:    "active-placeholder",
+			Title: "Active Placeholder",
+			Type:  model.ConfigTypeBlank,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		seed.shutdown()
+
+		a := newAppWithStore(st)
+		defer a.shutdown()
+		if a.channelsLoaded["rem-race"] {
+			t.Fatal("expected rem-race unhydrated initially")
+		}
+		jobs := make(chan func(), 8)
+		a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+		a.refreshConfigIDsWithContextAsync(context.Background(), []string{"rem-race"}, false)
+		var hydrateCallback func()
+		select {
+		case hydrateCallback = <-jobs:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for off-thread hydration dispatch")
+		}
+
+		// Simulate a backup restore advancing storeEpoch and replacing in-memory configs before hydration callback runs.
+		a.storeEpoch.Add(1)
+		restoredCfg := &model.Config{
+			ID:    "rem-race",
+			Title: "Restored Clean Config",
+			Type:  model.ConfigTypeBlank,
+		}
+		a.configs = []*model.Config{restoredCfg}
+		a.channelsLoaded = map[string]bool{}
+
+		hydrateCallback()
+
+		if a.busyMessage != "" {
+			t.Fatalf("expected refresh busy latch cleared on epoch change, got %q", a.busyMessage)
+		}
+		if httpHits.Load() != 0 {
+			t.Fatalf("expected zero HTTP refresh requests after mid-hydration epoch change, got %d", httpHits.Load())
+		}
+		if len(a.findConfigByID("rem-race").Channels) != 0 || a.channelsLoaded["rem-race"] {
+			t.Fatalf("stale pre-restore hydration leaked into post-restore config: %+v", a.findConfigByID("rem-race"))
+		}
+		if len(a.pendingToasts) != 0 || len(a.scopedNotices) != 0 {
+			t.Fatalf("expected silent abort on restore epoch change, got toasts=%+v scoped=%+v", a.pendingToasts, a.scopedNotices)
+		}
+	})
+}
+
+func TestChannelPreferenceMapsCappedAt2048(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+
+	for i := range 2100 {
+		key := fmt.Sprintf("ch-%04d", i)
+		a.setPersistedChannelASRModel(key, fmt.Sprintf("model-%04d", i))
+		a.setPersistedChannelAudioTrack(key, i%5)
+	}
+	if len(a.channelASRModelMap) != maxChannelPreferenceEntries {
+		t.Fatalf("len(channelASRModelMap) = %d, want %d", len(a.channelASRModelMap), maxChannelPreferenceEntries)
+	}
+	if len(a.channelAudioTrackMap) != maxChannelPreferenceEntries {
+		t.Fatalf("len(channelAudioTrackMap) = %d, want %d", len(a.channelAudioTrackMap), maxChannelPreferenceEntries)
+	}
+	// Oldest 52 entries (0000..0051) must be evicted; newest entry (2099) must be preserved.
+	if got := a.persistedChannelASRModel("ch-0000"); got != "" {
+		t.Fatalf("expected oldest ASR preference ch-0000 evicted, got %q", got)
+	}
+	if got := a.persistedChannelASRModel("ch-2099"); got != "model-2099" {
+		t.Fatalf("expected newest ASR preference ch-2099 preserved, got %q", got)
+	}
+	if _, ok := a.persistedChannelAudioTrack("ch-0000"); ok {
+		t.Fatal("expected oldest audio track preference ch-0000 evicted")
+	}
+	if trk, ok := a.persistedChannelAudioTrack("ch-2099"); !ok || trk != 2099%5 {
+		t.Fatalf("expected newest audio track preference ch-2099 preserved, ok=%v trk=%d", ok, trk)
+	}
+
+	// Updating an existing older remaining entry (ch-0052) moves it to newest so inserting ch-2100 evicts ch-0053 instead.
+	a.setPersistedChannelASRModel("ch-0052", "model-refreshed")
+	a.setPersistedChannelASRModel("ch-2100", "model-2100")
+	if len(a.channelASRModelMap) != maxChannelPreferenceEntries {
+		t.Fatalf("len(channelASRModelMap) after update+insert = %d, want %d", len(a.channelASRModelMap), maxChannelPreferenceEntries)
+	}
+	if got := a.persistedChannelASRModel("ch-0052"); got != "model-refreshed" {
+		t.Fatalf("expected refreshed ch-0052 preserved, got %q", got)
+	}
+	if got := a.persistedChannelASRModel("ch-0053"); got != "" {
+		t.Fatalf("expected oldest untouched ch-0053 evicted, got %q", got)
+	}
+	if got := a.persistedChannelASRModel("ch-2100"); got != "model-2100" {
+		t.Fatalf("expected newest ch-2100 preserved, got %q", got)
+	}
+
+	// Also verify loadChannelPreferenceMaps caps oversized JSON stored in SQLite deterministically.
+	oversizedASR := make(map[string]string, 2200)
+	oversizedTrk := make(map[string]int, 2200)
+	for i := range 2200 {
+		k := fmt.Sprintf("persisted-%04d", i)
+		oversizedASR[k] = "whisper-base"
+		oversizedTrk[k] = 2
+	}
+	asrRaw, _ := json.Marshal(oversizedASR)
+	trkRaw, _ := json.Marshal(oversizedTrk)
+	if err := st.SetSetting(kvKeyChannelASRModels, string(asrRaw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(kvKeyChannelAudioTrks, string(trkRaw)); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newAppWithStore(st)
+	defer reloaded.shutdown()
+	if len(reloaded.channelASRModelMap) != maxChannelPreferenceEntries || len(reloaded.channelAudioTrackMap) != maxChannelPreferenceEntries {
+		t.Fatalf("reloaded maps exceeded cap: asr=%d trk=%d", len(reloaded.channelASRModelMap), len(reloaded.channelAudioTrackMap))
+	}
+	if got := reloaded.persistedChannelASRModel("persisted-2199"); got != "whisper-base" {
+		t.Fatalf("expected deterministic load cap to keep persisted-2199, got %q", got)
+	}
+	if got := reloaded.persistedChannelASRModel("persisted-0000"); got != "" {
+		t.Fatalf("expected deterministic load cap to evict persisted-0000, got %q", got)
+	}
+}
+
+func TestToastForwardsActionAndTimeout(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	actionClicked := false
+	a.appendPendingToast(ui.Toast{
+		ID:       "undo-toast",
+		Title:    "已移除频道",
+		Type:     "info",
+		Timeout:  -1,
+		Action:   "撤销操作",
+		OnAction: func() { actionClicked = true },
+	})
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if !tt.HasText("撤销操作") {
+		t.Fatalf("expected toast Action button rendered, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("撤销操作"); err != nil {
+		t.Fatalf("click toast action button: %v", err)
+	}
+	if !actionClicked {
+		t.Fatal("expected toast OnAction callback invoked")
+	}
+}
+
+func TestToolbarSearchClickRootAndEscapeClearBubble(t *testing.T) {
+	w := lobeTestWindowSignals("浅色", "简体中文")
+	query := ui.NewSignal("")
+	changes := 0
+	modalDismissed := false
+	var searchRowRect ui.Rect
+	var rootEl ui.Element
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		rootEl = ui.Column().Style(s.Padding(12)).Children(func() {
+			in := lobeToolbarSearch(query, staticStr("搜索"), staticStr("工具栏搜索"), staticStr("清除"), staticStr("mod+k"), false, 220, 120)
+			in.OnChange(func() { changes++ })
+		})
+		rootEl.OnShortcut(0, ui.KeyEscape, func() { modalDismissed = true })
+	}, 320, 80)
+	tt.Frame()
+
+	// Clicking the leading search icon / left edge of root (outside the inner TextInput) focuses the input.
+	inRect, ok := tt.Find("工具栏搜索")
+	if !ok {
+		t.Fatalf("missing 工具栏搜索, texts=%q", tt.Texts())
+	}
+	searchRowRect = ui.Rect{X: 14, Y: inRect.Y + inRect.H/2, W: 4, H: 4}
+	tt.ClickAt(ui.Point{X: searchRowRect.X, Y: searchRowRect.Y})
+	tt.Frame()
+	if !tt.Focused("工具栏搜索") {
+		t.Fatal("clicking leading area of lobeToolbarSearch root did not focus input")
+	}
+
+	tt.Type("CCTV")
+	tt.Frame()
+	if query.Get() != "CCTV" {
+		t.Fatalf("query = %q, want CCTV", query.Get())
+	}
+	beforeClearChanges := changes
+
+	// First Escape with non-empty text clears query, fires OnChange, keeps focus, and does NOT bubble to parent Escape shortcut.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if query.Get() != "" || changes <= beforeClearChanges {
+		t.Fatalf("first Escape did not clear query & fire OnChange: query=%q changes=%d->%d", query.Get(), beforeClearChanges, changes)
+	}
+	if modalDismissed {
+		t.Fatal("Escape on non-empty search must not bubble to enclosing Escape handler")
+	}
+	if !tt.Focused("工具栏搜索") {
+		t.Fatal("first Escape should keep focus inside input")
+	}
+
+	// Second Escape on empty search returns false so enclosing modal/window Escape handler runs.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !modalDismissed {
+		t.Fatal("Escape on empty search did not bubble to enclosing Escape handler")
+	}
+}
+
+func TestCategoryPopoverVirtualizedListAndKeyboardNavigation(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	// Populate 120 categories on the active config and 120 favorite groups to exercise virtualization in both popovers.
+	a.favorites = nil
+	channels := make([]model.Channel, 120)
+	for i := range 120 {
+		grp := fmt.Sprintf("分组-%03d", i)
+		channels[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("频道-%03d", i),
+			model.KeyURL:        fmt.Sprintf("http://example.test/ch-%03d.m3u8", i),
+			model.KeyGroupTitle: grp,
+		}
+		a.favorites = append(a.favorites, model.Favorite{
+			Key:     fmt.Sprintf("fav-%03d", i),
+			Channel: channels[i],
+		})
+	}
+	cfg := a.activeConfig()
+	cfg.CategoryList = nil
+	cfg.Channels = channels
+	cfg.NormalizeDefaults()
+
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// 1. Home category popover: virtualized list mounts only visible rows, keeps search focused, supports Down/Up/Enter & Escape.
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open home category popover: %v", err)
+	}
+	tt.Frame()
+	if !tt.Focused("搜索分类") {
+		t.Fatal("home category search should stay focused on open")
+	}
+	if tt.HasText("分组-115") {
+		t.Fatal("expected virtualized home category list not to mount offscreen row 分组-115")
+	}
+	// Step Down 3 times: 0="全部频道", 1="分组-000", 2="分组-001", then Up once -> 1="分组-000", then Enter.
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if !tt.Focused("搜索分类") {
+		t.Fatal("arrow navigation in home category popover stole focus from search bar")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.selectedFilter != "分组-000" || tt.HasText("搜索分类") {
+		t.Fatalf("expected Down/Up/Enter to select 分组-000 and close popover, got %q", a.selectedFilter)
+	}
+
+	// Reopen Home popover and confirm Escape closes cleanly without any tooltip layer blocking it.
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("reopen home category popover: %v", err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tt.HasText("搜索分类") {
+		t.Fatal("Escape did not close home category popover")
+	}
+
+	// 2. Favorites group popover: virtualized list + Down/Down/Enter keyboard highlight navigation + Escape.
+	a.activeTab = "favorites"
+	a.publishUI(changeCatalog)
+	tt.Frame()
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("open favorites group popover: %v", err)
+	}
+	tt.Frame()
+	if !tt.Focused("搜索分组") {
+		t.Fatal("favorites group search should take focus on open")
+	}
+	if tt.HasText("分组-115") {
+		t.Fatal("expected virtualized favorites group list not to mount offscreen row 分组-115")
+	}
+	// Step Down twice: 0="全部分组", 1="分组-000", then Enter.
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if !tt.Focused("搜索分组") {
+		t.Fatal("arrow navigation in favorites group popover stole focus from search bar")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.favGroupFilter != "分组-000" || tt.HasText("搜索分组") {
+		t.Fatalf("expected Down/Down/Enter in favorites popover to select 分组-000, got %q", a.favGroupFilter)
+	}
+}
+
+func TestCategoryPopoverShortFavoritesKeyboardNavigation(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.activeTab = "favorites"
+	a.favorites = []model.Favorite{
+		{
+			Key: "fav-news",
+			Channel: model.Channel{
+				model.KeyName:       "新闻频道",
+				model.KeyURL:        "http://example.test/news.m3u8",
+				model.KeyGroupTitle: "新闻",
+			},
+		},
+		{
+			Key: "fav-sports",
+			Channel: model.Channel{
+				model.KeyName:       "体育频道",
+				model.KeyURL:        "http://example.test/sports.m3u8",
+				model.KeyGroupTitle: "体育",
+			},
+		},
+	}
+
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("open short favorites group popover: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("搜索分组") {
+		t.Fatal("expected short favorites group popover (<= 6 options) not to mount search field")
+	}
+
+	// Step Down twice: 0="全部分组", 1="新闻", then Enter to select "新闻".
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+
+	if a.favGroupFilter != "新闻" || tt.HasText("全部分组") {
+		t.Fatalf("expected Down/Down/Enter on short favorites list to select 新闻 and close popover, got filter=%q texts=%q",
+			a.favGroupFilter, tt.Texts())
+	}
+}
+
+func TestCategoryPopoverTruncatedLabelHoverDoesNotInterceptEscape(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	longGroup := "超长分类名称用于在窄弹层单行截断下验证首次Escape即可关闭弹层_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
+	ch := model.Channel{
+		model.KeyName:       "测试频道",
+		model.KeyURL:        "http://example.test/long-group.m3u8",
+		model.KeyGroupTitle: longGroup,
+	}
+	ungroupedCh := model.Channel{
+		model.KeyName: "未归类频道",
+		model.KeyURL:  "http://example.test/ungrouped.m3u8",
+	}
+	cfg := a.activeConfig()
+	cfg.CategoryList = nil
+	cfg.Channels = []model.Channel{ch}
+	cfg.NormalizeDefaults()
+	a.favorites = []model.Favorite{
+		{Key: "fav-long", Channel: ch},
+		{Key: "fav-ungrouped", Channel: ungroupedCh},
+	}
+
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// 1. Home category popover: hover truncated label past tooltip delay -> single Escape must close popover.
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open home category popover: %v", err)
+	}
+	tt.Frame()
+	homeRowRect, ok := tt.Find(longGroup)
+	if !ok {
+		t.Fatalf("failed to find truncated category row %q in home popover", longGroup)
+	}
+	tt.MoveTo(homeRowRect.Center())
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tt.HasText("搜索分类") {
+		t.Fatal("first Escape after hovering truncated Home category label did not close popover")
+	}
+
+	// 2. Favorites category popover: hover truncated label past tooltip delay -> single Escape must close popover.
+	a.activeTab = "favorites"
+	a.publishUI(changeCatalog)
+	tt.Frame()
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("open favorites category popover: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("未分组") {
+		t.Fatal("expected favorites category popover to mount group rows")
+	}
+	favRowRect, ok := tt.Find(longGroup)
+	if !ok {
+		t.Fatalf("failed to find truncated group row %q in favorites popover", longGroup)
+	}
+	tt.MoveTo(favRowRect.Center())
+	tt.Advance(2 * time.Second)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tt.HasText("未分组") {
+		t.Fatal("first Escape after hovering truncated Favorites group label did not close popover")
+	}
+}
+
+func TestChannelPreferenceDeduplicatesBefore2048CapDeterministically(t *testing.T) {
+	st := openMemoryStore(t)
+	seedASR := make(map[string]string, maxChannelPreferenceEntries+1)
+	seedTrk := make(map[string]int, maxChannelPreferenceEntries+1)
+	for i := range maxChannelPreferenceEntries - 1 {
+		k := fmt.Sprintf("ch-%04d", i)
+		seedASR[k] = fmt.Sprintf("model-%04d", i)
+		seedTrk[k] = i % 7
+	}
+	// 2,047 distinct keys + "z" and " z " => 2,048 distinct normalized keys total.
+	seedASR["z"] = "whisper-exact"
+	seedASR[" z "] = "whisper-padded"
+	seedTrk["z"] = 2
+	seedTrk[" z "] = 6
+
+	asrRaw, err := json.Marshal(seedASR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trkRaw, err := json.Marshal(seedTrk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(kvKeyChannelASRModels, string(asrRaw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(kvKeyChannelAudioTrks, string(trkRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	for iter := range 25 {
+		a.loadChannelPreferenceMaps()
+		if len(a.channelASRModelMap) != maxChannelPreferenceEntries {
+			t.Fatalf("iter %d: len(channelASRModelMap) = %d, want %d", iter, len(a.channelASRModelMap), maxChannelPreferenceEntries)
+		}
+		if len(a.channelAudioTrackMap) != maxChannelPreferenceEntries {
+			t.Fatalf("iter %d: len(channelAudioTrackMap) = %d, want %d", iter, len(a.channelAudioTrackMap), maxChannelPreferenceEntries)
+		}
+		if got := a.persistedChannelASRModel("ch-0000"); got != "model-0000" {
+			t.Fatalf("iter %d: expected ch-0000 retained when 2048 distinct normalized keys exist, got %q", iter, got)
+		}
+		if got := a.persistedChannelASRModel("z"); got != "whisper-exact" {
+			t.Fatalf("iter %d: expected deterministic exact-trimmed ASR value for z, got %q", iter, got)
+		}
+		if trk, ok := a.persistedChannelAudioTrack("z"); !ok || trk != 2 {
+			t.Fatalf("iter %d: expected deterministic exact-trimmed audio track 2 for z, got ok=%v trk=%d", iter, ok, trk)
+		}
+	}
+}
+
+func TestRefreshAutoMergeMemberHydrationFailureThrottledTenMinutes(t *testing.T) {
+	st := openMemoryStore(t)
+	seed := newAppWithStore(st)
+	member := &model.Config{
+		ID:    "member-missing-row",
+		Title: "Broken Lazy Member",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "http://stream.example/1.m3u8"},
+		},
+	}
+	if err := seed.saveAndActivateConfig(member, false); err != nil {
+		t.Fatalf("save member: %v", err)
+	}
+	mergeCfg := &model.Config{
+		ID:             "merge-due",
+		Title:          "Due Auto Merge",
+		Type:           model.ConfigTypeMerge,
+		AutoRefresh:    true,
+		MergeSourceIDs: []string{"member-missing-row"},
+	}
+	if err := seed.saveAndActivateConfig(mergeCfg, false); err != nil {
+		t.Fatalf("save mergeCfg: %v", err)
+	}
+	if err := seed.saveAndActivateConfig(&model.Config{
+		ID:    "active-blank",
+		Title: "Active Blank",
+		Type:  model.ConfigTypeBlank,
+	}, true); err != nil {
+		t.Fatalf("save active placeholder: %v", err)
+	}
+	seed.shutdown()
+
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	if a.channelsLoaded["member-missing-row"] {
+		t.Fatal("expected member-missing-row to start unhydrated")
+	}
+	// Remove the member row from SQLite while leaving its unhydrated summary in memory so
+	// off-thread merge-member hydration fails deterministically on every auto-refresh tick.
+	if err := st.DeleteConfig("member-missing-row"); err != nil {
+		t.Fatalf("delete member row from store: %v", err)
+	}
+
+	jobs := make(chan func(), 16)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	runAutoMergeRefresh := func() {
+		t.Helper()
+		a.refreshConfigIDsWithContextAsync(context.Background(), []string{"merge-due"}, true)
+		deadline := time.After(5 * time.Second)
+		for a.busyMessage != "" || len(jobs) > 0 {
+			select {
+			case fn := <-jobs:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for auto merge refresh completion; busy=%q", a.busyMessage)
+			}
+		}
+	}
+
+	// 1st auto-refresh emits the failure summary notice.
+	runAutoMergeRefresh()
+	if len(a.scopedNotices) != 1 || a.scopedNotices[0].toast.Type != "error" {
+		t.Fatalf("expected 1st auto-refresh failure to emit 1 error notice, got %+v", a.scopedNotices)
+	}
+
+	// Simulate Main consuming the toast queue, then trigger the next minute's auto-refresh.
+	a.scopedNotices = nil
+	runAutoMergeRefresh()
+	if len(a.scopedNotices) != 0 {
+		t.Fatalf("expected 2nd auto-refresh within 10m cooldown to be throttled after toast consumption, got %+v", a.scopedNotices)
+	}
+
+	// Once the 10-minute throttle window expires, the failure summary may emit again.
+	a.autoRefreshLastErrAt["merge-due"] = time.Now().Add(-11 * time.Minute)
+	runAutoMergeRefresh()
+	if len(a.scopedNotices) != 1 || a.scopedNotices[0].toast.Type != "error" {
+		t.Fatalf("expected auto-refresh failure after >10m to re-emit error notice, got %+v", a.scopedNotices)
+	}
+}
+
+func TestToolbarListStyleSwitchUpdatesChannelGridLive(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.settings.listStyle = "宫格"
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	firstItemHeight := func(stage string) float32 {
+		t.Helper()
+		info, ok := tt.AccessByRole(ui.RoleListItem, "示例项目 1")
+		if !ok {
+			t.Fatalf("%s: missing list item 示例项目 1", stage)
+		}
+		return info.Bounds.H
+	}
+
+	assertCycle := func(scope string) {
+		t.Helper()
+		gridH := firstItemHeight(scope + "-grid")
+		if gridH < 130 {
+			t.Fatalf("%s: 宫格 item height = %.1f, want >= 130", scope, gridH)
+		}
+
+		a.setListStyle("单列表")
+		tt.Frame()
+		listH := firstItemHeight(scope + "-list")
+		if listH < 60 || listH > 95 {
+			t.Fatalf("%s: 单列表 item height = %.1f, want [60, 95] (grid was %.1f)", scope, listH, gridH)
+		}
+
+		a.setListStyle("简洁")
+		tt.Frame()
+		simpleH := firstItemHeight(scope + "-simple")
+		if simpleH >= listH-8 {
+			t.Fatalf("%s: 简洁 item height = %.1f, want clearly shorter than 单列表 %.1f", scope, simpleH, listH)
+		}
+
+		a.setListStyle("宫格")
+		tt.Frame()
+		restoredH := firstItemHeight(scope + "-restored")
+		if restoredH < 130 {
+			t.Fatalf("%s: restored 宫格 item height = %.1f, want >= 130", scope, restoredH)
+		}
+	}
+
+	assertCycle("home")
+	if err := tt.Click("收藏"); err != nil {
+		t.Fatalf("switch to 收藏 tab: %v", err)
+	}
+	tt.Frame()
+	assertCycle("favorites")
+}
+
+func TestDefaultFileDialogPathsAvoidRelativeAndSystemDirs(t *testing.T) {
+	home := t.TempDir()
+	docs := filepath.Join(home, "Documents")
+	desk := filepath.Join(home, "Desktop")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(desk, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origGOOS := fileDialogGOOS
+	origHome := fileDialogUserHomeDir
+	origGetenv := fileDialogGetenv
+	t.Cleanup(func() {
+		fileDialogGOOS = origGOOS
+		fileDialogUserHomeDir = origHome
+		fileDialogGetenv = origGetenv
+	})
+	fileDialogUserHomeDir = func() (string, error) { return home, nil }
+	fileDialogGetenv = func(k string) string {
+		if k == "USERPROFILE" {
+			return home
+		}
+		return ""
+	}
+
+	// Windows: Save anchors bare filenames into Documents; Open returns Documents instead of System32.
+	fileDialogGOOS = "windows"
+	if got := defaultSaveDialogPath("backup.json"); got != filepath.Join(docs, "backup.json") {
+		t.Fatalf("windows defaultSaveDialogPath = %q, want %q", got, filepath.Join(docs, "backup.json"))
+	}
+	if got := defaultOpenDialogPath(); got != docs {
+		t.Fatalf("windows defaultOpenDialogPath = %q, want %q", got, docs)
+	}
+
+	// Explicit absolute paths are preserved untouched.
+	absTarget := filepath.Join(desk, "custom.m3u")
+	if got := defaultSaveDialogPath(absTarget); got != absTarget {
+		t.Fatalf("defaultSaveDialogPath(abs) = %q, want %q", got, absTarget)
+	}
+
+	// Missing Documents falls back cleanly to Desktop, then home.
+	if err := os.Remove(docs); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultFileDialogDir(); got != desk {
+		t.Fatalf("fallback defaultFileDialogDir = %q, want Desktop %q", got, desk)
+	}
+	if err := os.Remove(desk); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultFileDialogDir(); got != home {
+		t.Fatalf("home fallback defaultFileDialogDir = %q, want %q", got, home)
+	}
+
+	// macOS/Linux: Open stays empty (preserves OS last-folder memory), while Save still anchors bare names.
+	fileDialogGOOS = "darwin"
+	if got := defaultOpenDialogPath(); got != "" {
+		t.Fatalf("darwin defaultOpenDialogPath = %q, want empty", got)
+	}
+	if got := defaultSaveDialogPath("backup.json"); got != filepath.Join(home, "backup.json") {
+		t.Fatalf("darwin defaultSaveDialogPath = %q, want %q", got, filepath.Join(home, "backup.json"))
 	}
 }

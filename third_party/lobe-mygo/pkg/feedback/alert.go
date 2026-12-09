@@ -65,7 +65,7 @@ func Alert[L ui.StringValue](title L, p AlertProps) ui.Element {
 		glyph = 18
 	}
 
-	root := ui.Row()
+	root := ui.Row().Role(alertRole(p.Type))
 	root.Style(
 		s.Gap(10),
 		s.AlignSelf(s.Stretch),
@@ -151,6 +151,15 @@ func alertDescription(p AlertProps) string {
 	return p.Description
 }
 
+// alertRole returns the live region a type speaks through: errors and warnings interrupt, and the
+// rest wait their turn.
+func alertRole(t AlertType) ui.AccessRole {
+	if t == Error || t == Warning {
+		return ui.RoleAlert
+	}
+	return ui.RoleStatus
+}
+
 // alertTone returns the accent color of a type, its icon, and the share of the accent its soft
 // surface takes and the alpha of its ring.
 func alertTone(tk *theme.Tokens, t AlertType) (accent s.Color, icon func() *ui.SVG, share, ring float32) {
@@ -177,7 +186,8 @@ func closeButton() ui.Element {
 	b.Style(
 		s.Width(32),
 		s.Height(32),
-		s.Margin(-6, -4, -6, 0),
+		s.MarginY(-6),
+		s.MarginEnd(-4),
 		s.NoShrink(true),
 		s.Cursor(s.CursorPointer),
 		closeTransition,

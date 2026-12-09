@@ -64,6 +64,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 	// bounds are the rows' boxes as the drag started, in the window, and pressY where the pointer
 	// pressed its handle.
 	var bounds []ui.Rect
+	var dropRect ui.Rect
 	var pressY float32
 	var pressKey string
 	rows := map[string]sortRowRef{}
@@ -149,6 +150,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 		keyboard.Set(false)
 		dy.Set(0)
 		dropping.Set("")
+		dropRect = ui.Rect{}
 		pressKey = ""
 	}
 	ui.Watch(func() bool {
@@ -164,6 +166,11 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 		if from < 0 || from >= len(all) {
 			cancel()
 			return
+		}
+		if from < len(bounds) {
+			dropRect = bounds[from]
+		} else {
+			dropRect = ui.Rect{}
 		}
 		target := overlayTop.Peek()
 		if len(bounds) > max(from, to) {
@@ -324,10 +331,18 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 			ui.Overlay(func() {
 				ui.Dynamic(func() {
 					idx := overlayIndex()
-					if idx < 0 || idx >= len(bounds) || bounds[idx].W <= 0 {
+					if idx < 0 {
 						return
 					}
-					b := bounds[idx]
+					var b ui.Rect
+					if dropping.Get() != "" {
+						b = dropRect
+					} else if idx < len(bounds) {
+						b = bounds[idx]
+					}
+					if b.W <= 0 {
+						return
+					}
 					c := sortRow(p.Variant)
 					c.Style(
 						s.Position(s.Absolute),
@@ -335,6 +350,9 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 						s.Width(b.W),
 						s.Top(func() float32 { return overlayTop.Get() }),
 					).IgnoreInput(true)
+					if b.H > 0 {
+						c.Style(s.Height(b.H))
+					}
 					c.Children(func() {
 						if p.Overlay != nil {
 							p.Overlay(idx)

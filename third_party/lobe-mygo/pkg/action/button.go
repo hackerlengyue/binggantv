@@ -51,9 +51,13 @@ func StyleButton[L ui.StringValue](b ui.Element, label L, p ButtonProps) ui.Elem
 		s.Height(m.height),
 		s.PaddingX(m.paddingX),
 		s.Gap(6),
+		s.MinWidth(0),
+		s.MaxWidth(s.Percent(100)),
+		s.Overflow(s.Clip),
 		s.FontSize(m.fontSize),
 		s.FontWeight(s.Medium),
 		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 		buttonTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			attrs := []s.Attr{
@@ -70,7 +74,7 @@ func StyleButton[L ui.StringValue](b ui.Element, label L, p ButtonProps) ui.Elem
 		}),
 	)
 	if !staticEmpty(label) {
-		b.Children(func() { ui.Text(label).Style(s.SingleLine(true)) })
+		b.Children(func() { ui.Text(label).Style(s.SingleLine(true), s.MinWidth(0)).TooltipTruncated() })
 	}
 	return b
 }

@@ -60,7 +60,11 @@ func ActionGroup(p ActionGroupProps) ui.Element {
 		s.Padding(2),
 		s.Align(s.Center),
 		s.AlignSelf(s.Start),
-		s.NoShrink(true),
+		s.MinWidth(0),
+		s.MaxWidth(s.Percent(100)),
+		s.Shrink(1),
+		s.Overflow(s.Clip),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 		buttonTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			attrs := []s.Attr{s.Radius(tk.BorderRadius)}
@@ -87,7 +91,7 @@ func ActionGroup(p ActionGroupProps) ui.Element {
 		root.Style(s.Direction(s.Vertical))
 	}
 	if p.Disabled {
-		root.Style(s.Opacity(0.5), s.Cursor(s.CursorNotAllowed))
+		root.Disabled(true)
 	}
 
 	icon := ActionIconProps{Size: p.Size}
@@ -98,18 +102,18 @@ func ActionGroup(p ActionGroupProps) ui.Element {
 			ip.Danger, ip.Title = it.Danger, it.Label
 			ActionIcon(it.Icon, ip).
 				Key(it.Key).
-				Disabled(p.Disabled || it.Disabled).
+				Disabled(!p.Disabled && it.Disabled).
 				OnClick(func() { choose(p.OnChoose, it.Key) })
 		}
 		if len(p.Menu) > 0 {
 			mp := icon
-			mp.TitleText = func() string { return l10n.Text("more") }
+			mp.TitleText = l10n.Bind("more")
 			mp.ActiveWhen = open.Get
 			overlay.DropdownMenu(open, overlay.DropdownMenuProps{
 				Items:    p.Menu,
 				OnChoose: func(key string) { choose(p.OnChoose, key) },
 			}, func(t ui.Element) {
-				StyleActionIcon(t.Disabled(p.Disabled), lucide.Ellipsis(), mp)
+				StyleActionIcon(t, lucide.Ellipsis(), mp)
 			})
 		}
 	})

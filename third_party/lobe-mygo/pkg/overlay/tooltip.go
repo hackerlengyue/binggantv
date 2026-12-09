@@ -30,15 +30,15 @@ var tipContentTransition = s.Of(
 )
 
 // One tip shows at a time in a window, so both the active tip and the warm window in which the
-// next shows at once are kept per window, held weakly so keeping them here does not retain closed
-// windows.
+// next shows at once are kept per window, held weakly so keeping them here retains neither closed
+// windows nor the elements of tips that are gone.
 type tipHandle struct {
 	deactivate func()
 }
 
 type windowTips struct {
 	c      weak.Pointer[ui.Context]
-	active *tipHandle
+	active weak.Pointer[tipHandle]
 	lastAt time.Time
 }
 
@@ -74,10 +74,10 @@ func activateTip(c *ui.Context, h *tipHandle) {
 	tipRegistry.mu.Lock()
 	w := tipWindowLocked(c, true)
 	var prev *tipHandle
-	if w.active != h {
-		prev = w.active
-		w.active = h
+	if cur := w.active.Value(); cur != h {
+		prev = cur
 	}
+	w.active = weak.Make(h)
 	tipRegistry.mu.Unlock()
 	if prev != nil && prev.deactivate != nil {
 		prev.deactivate()
@@ -86,8 +86,8 @@ func activateTip(c *ui.Context, h *tipHandle) {
 
 func deactivateTip(c *ui.Context, h *tipHandle, at time.Time) {
 	tipRegistry.mu.Lock()
-	if w := tipWindowLocked(c, false); w != nil && w.active == h {
-		w.active = nil
+	if w := tipWindowLocked(c, false); w != nil && w.active.Value() == h {
+		w.active = weak.Pointer[tipHandle]{}
 		if !at.IsZero() {
 			w.lastAt = at
 		}
@@ -99,7 +99,8 @@ func tipWarmState(c *ui.Context, h *tipHandle) (otherActive bool, lastAt time.Ti
 	tipRegistry.mu.Lock()
 	defer tipRegistry.mu.Unlock()
 	if w := tipWindowLocked(c, false); w != nil {
-		return w.active != nil && w.active != h, w.lastAt
+		cur := w.active.Value()
+		return cur != nil && cur != h, w.lastAt
 	}
 	return false, time.Time{}
 }
@@ -121,22 +122,10 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	c := ui.Current()
 	read := stringValue(text)
 
-	// Capture the theme active at mount time (which includes any enclosing ui.Themed scope).
-	// On the first posted callback (outside any Themed build scope), compare with the window
-	// theme so window dark-mode switches do not clobber a scoped Themed subtree's TooltipDelay.
-	mountTheme := c.Theme()
-	activeTheme := mountTheme
-	isScoped := false
-	c.Post(func() {
-		if c.Theme() != mountTheme {
-			isScoped = true
-		}
-	})
-	ui.Watch(c.Theme, func(t, _ *ui.Theme) {
-		if !isScoped && t != nil && t != mountTheme {
-			activeTheme = t
-		}
-	})
+	// The theme around the tooltip, read live: a theme.Scope's theme as the scope changes it, or
+	// the window's as its appearance does, so a custom TooltipDelay survives scope switches and
+	// light-to-dark-to-light round trips alike.
+	themes := theme.ThemeReader()
 
 	armed := ui.NewSignal(false)
 	handedOff := ui.NewSignal(false)
@@ -145,6 +134,7 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	})
 
 	var cancel func()
+	var hoverSince time.Time
 	hovering, focused, dismissed := false, false, false
 
 	cancelTimer := func() {
@@ -165,10 +155,10 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 		},
 	}
 
-	delay := func() time.Duration {
+	delayFor := func(th *ui.Theme) time.Duration {
 		var d time.Duration
-		if activeTheme != nil {
-			d = activeTheme.TooltipDelay
+		if th != nil {
+			d = th.TooltipDelay
 		}
 		switch {
 		case d < 0:
@@ -177,6 +167,9 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 			return tipDelay
 		}
 		return d
+	}
+	delay := func() time.Duration {
+		return delayFor(themes.Peek())
 	}
 	hide := func() {
 		cancelTimer()
@@ -194,6 +187,19 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 		if !armed.Peek() {
 			armed.Set(true)
 		}
+	}
+	schedule := func(d time.Duration) {
+		cancelTimer()
+		if d <= 0 {
+			arm()
+			return
+		}
+		cancel = c.After(d, func() {
+			cancel = nil
+			if hovering && !dismissed {
+				arm()
+			}
+		})
 	}
 	warm := func() bool {
 		if visible.Peek() {
@@ -213,6 +219,23 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 			deactivateTip(c, handle, c.Now())
 		}
 	})
+	ui.Watch(func() time.Duration {
+		return delayFor(themes.Get())
+	}, func(d, _ time.Duration) {
+		if !hovering || dismissed || armed.Peek() || cancel == nil {
+			return
+		}
+		elapsed := c.Now().Sub(hoverSince)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		remaining := d - elapsed
+		if d <= 0 || remaining <= 0 {
+			arm()
+			return
+		}
+		schedule(remaining)
+	})
 
 	ui.OnCleanup(func() {
 		cancelTimer()
@@ -221,6 +244,7 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	anchor.OnHover(func(in bool) {
 		hovering = in
 		if !in {
+			hoverSince = time.Time{}
 			// Always clear dismissed when the pointer leaves so re-entering can show the tip
 			// again even if keyboard focus remained on the anchor after a click.
 			dismissed = false
@@ -232,17 +256,12 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 		if dismissed {
 			return
 		}
-		if warm() || delay() == 0 {
+		if warm() {
 			arm()
 			return
 		}
-		cancelTimer()
-		cancel = c.After(delay(), func() {
-			cancel = nil
-			if hovering && !dismissed {
-				arm()
-			}
-		})
+		hoverSince = c.Now()
+		schedule(delay())
 	})
 	anchor.OnFocus(func(on bool) {
 		focused = on && anchor.FocusVisible()

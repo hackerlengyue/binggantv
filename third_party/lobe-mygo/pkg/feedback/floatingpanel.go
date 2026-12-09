@@ -120,25 +120,17 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 	// panel's anchor.
 	dir := rtl.Track()
 
-	ui.Show(func() bool { return open.Get() || shown.Get() > 0 }, func() {
+	showCond := func() bool { return open.Get() || shown.Get() > 0 }
+	if p.Mask {
+		// Masked panels mount strictly while open.Get() is true so closing pops
+		// layerModal and restores focus on the first closed frame, while frame's
+		// Opacity Enter/Exit fades the entire mask and panel subtree smoothly
+		// without double-mask darkening on reopen.
+		showCond = open.Get
+	}
+
+	ui.Show(showCond, func() {
 		ui.Overlay(func() {
-			if p.Mask {
-				mask := ui.Box()
-				mask.Style(
-					s.Position(s.Absolute),
-					s.Left(0),
-					s.Right(0),
-					s.Top(0),
-					s.Bottom(0),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Background(tk.BgMask.Alpha(shown.Get()))
-					}),
-				)
-				mask.IgnoreInput(func() bool { return !open.Get() })
-				if !p.NoOutsideClose {
-					mask.OnClick(func() { open.Set(false) })
-				}
-			}
 			frame := ui.Column()
 			// Give the frame the direction the panel's anchor reads in, so that
 			// its logical sides — the corner's padding and align, the resize
@@ -149,7 +141,18 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 				frame.Direction(rtl.Of(rightToLeft))
 			})
 			frame.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0))
-			frame.PassThrough(true)
+			if p.Mask {
+				frame.Style(
+					ui.Animate(&ui.Transition{Animation: floatShown, Opacity: true}),
+					s.Enter(s.Opacity(0)),
+					s.Exit(s.Opacity(0)),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Background(tk.BgMask)
+					}),
+				)
+			} else {
+				frame.PassThrough(true)
+			}
 			if p.Placement.top() {
 				frame.Style(s.Padding(offset, 0, far, 0), s.Justify(s.Start))
 			} else {
@@ -163,14 +166,13 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 			frame.Children(func() {
 				floatBody(frame, open, shown, resizedW, resizedH, p, dir, content)
 			})
+			if p.Mask {
+				// A masking panel takes the window as a dialog does while open:
+				// the focus moves into it and Tab, window shortcuts, and
+				// assistive technology stay out of what it dims.
+				frame.Modal()
+			}
 		})
-		if !p.NoKeyboard {
-			ui.Shortcut(0, ui.KeyEscape, func() {
-				if open.Peek() {
-					open.Set(false)
-				}
-			})
-		}
 	})
 }
 
@@ -181,7 +183,10 @@ func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resi
 	if p.Placement.top() {
 		rise, origin = -12, 0
 	}
-	panel := ui.Column().Role(ui.RoleDialog).Label(p.Title)
+	panel := ui.Column().Role(ui.RoleDialog)
+	if p.Title != "" {
+		panel.Label(p.Title)
+	}
 	panel.Style(
 		s.Width(orDefault(p.Width, 640)),
 		s.MaxWidth(s.Percent(100)),
@@ -197,24 +202,54 @@ func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resi
 			}
 			return s.Attr{}
 		}),
-		s.Dynamic(func() s.Attr {
-			v := shown.Get()
-			scale := 0.98 + 0.02*v
-			// The panel grows from its own corner: the start one when it sits at the line's
-			// start, the other side right to left.
-			originX := float32(1)
-			if p.Placement.left() != dir.Get() {
-				originX = 0
-			}
-			return s.Of(
-				s.Origin(originX, origin),
-				s.Scale(scale),
-				s.Translate(0, rise*(1-v)),
-				s.Opacity(v),
-			)
-		}),
 	)
-	panel.IgnoreInput(func() bool { return !open.Get() })
+	if p.Mask {
+		panel.Style(
+			s.Dynamic(func() s.Attr {
+				v := shown.Get()
+				scale := 0.98 + 0.02*v
+				originX := float32(1)
+				if p.Placement.left() != dir.Get() {
+					originX = 0
+				}
+				return s.Of(
+					s.Origin(originX, origin),
+					s.Scale(scale),
+					s.Translate(0, rise*(1-v)),
+				)
+			}),
+		)
+	} else {
+		panel.Style(
+			s.Dynamic(func() s.Attr {
+				v := shown.Get()
+				scale := 0.98 + 0.02*v
+				// The panel grows from its own corner: the start one when it sits at the line's
+				// start, the other side right to left.
+				originX := float32(1)
+				if p.Placement.left() != dir.Get() {
+					originX = 0
+				}
+				return s.Of(
+					s.Origin(originX, origin),
+					s.Scale(scale),
+					s.Translate(0, rise*(1-v)),
+					s.Opacity(v),
+				)
+			}),
+		)
+		panel.IgnoreInput(func() bool { return !open.Get() })
+	}
+	if !p.NoKeyboard {
+		// An overlay's shortcut, not the window's: Escape goes to the topmost
+		// overlay first, so a menu or popover inside the panel closes before
+		// the panel does.
+		panel.OverlayShortcut(0, ui.KeyEscape, func() {
+			if open.Peek() {
+				open.Set(false)
+			}
+		})
+	}
 	if !p.NoOutsideClose {
 		panel.OnPressOutside(func() {
 			if open.Peek() {

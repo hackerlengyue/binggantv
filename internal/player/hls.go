@@ -3,6 +3,8 @@ package player
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"iter"
@@ -43,6 +45,7 @@ type Variant struct {
 	StreamInfLine string
 	Attributes    map[string]string
 	URI           string
+	PathwayID     string
 	Bandwidth     int64
 	Width         int
 	Height        int
@@ -61,6 +64,7 @@ type MasterPlaylist struct {
 	Renditions          []Rendition
 	VersionLine         string
 	IndependentSegments bool
+	ContentSteering     string
 	startLine           string
 	sessionKeys         []string
 	variables           source.HLSVariables
@@ -111,6 +115,8 @@ func ParseMasterPlaylist(raw string, baseURLs ...*url.URL) (*MasterPlaylist, err
 			mp.startLine = trimmed
 		case strings.HasPrefix(trimmed, "#EXT-X-SESSION-KEY:"):
 			mp.sessionKeys = append(mp.sessionKeys, trimmed)
+		case strings.HasPrefix(trimmed, "#EXT-X-CONTENT-STEERING:"):
+			mp.ContentSteering = trimmed
 		case strings.HasPrefix(trimmed, "#EXT-X-MEDIA:"):
 			attrs := source.ParseHLSAttrList(trimmed[len("#EXT-X-MEDIA:"):])
 			mp.Renditions = append(mp.Renditions, Rendition{
@@ -130,6 +136,7 @@ func ParseMasterPlaylist(raw string, baseURLs ...*url.URL) (*MasterPlaylist, err
 					StreamInfLine: pendingInf,
 					Attributes:    pendingAttrs,
 					URI:           trimmed,
+					PathwayID:     pendingAttrs["PATHWAY-ID"],
 				}
 				if bw, err := strconv.ParseInt(pendingAttrs["BANDWIDTH"], 10, 64); err == nil {
 					v.Bandwidth = bw
@@ -631,7 +638,11 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 		entry, entryErr := url.Parse(entryURL)
 		allowRestricted := entryErr == nil && entry.Hostname() != "" && source.IsRestrictedMediaHost(entry.Hostname())
 		var err error
-		if mp.startLine != "" || len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
+		if mp.ContentSteering != "" {
+			// Validate SERVER-URI up front, then skip single-variant reduction so
+			// steering-capable players retain EXT-X-CONTENT-STEERING and all pathways.
+			_, err = resolveHLSContentSteeringTag(mp.ContentSteering, baseURL, source.MaxExpandedHLSPlaylistBytes, allowRestricted)
+		} else if mp.startLine != "" || len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
 			miniBody, err = buildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes, allowRestricted)
 		} else {
 			resolvedVariant, err = resolveHLSPreselectURI(baseURL, chosen.URI, allowRestricted, false)
@@ -654,6 +665,15 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 			URL:          entryURL,
 			CookieOrigin: cookieOrigin,
 			Cookies:      parsedCookies,
+		}, nil
+	}
+	if mp.ContentSteering != "" {
+		return &HLSResolution{
+			URL:           entryURL,
+			CookieOrigin:  cookieOrigin,
+			VariantCount:  len(mp.Variants),
+			Cookies:       parsedCookies,
+			SkippedReason: "master 响应含 EXT-X-CONTENT-STEERING，保留完整主清单",
 		}, nil
 	}
 	if miniBody != "" {
@@ -826,6 +846,160 @@ func resolveHLSPreselectTag(line string, base *url.URL, maxBytes int, allowRestr
 	// from validation.
 	if err := forEachHLSPreselectURI(attrs, func(value string) error {
 		_, err := resolveHLSPreselectURI(base, value, allowRestricted, sessionKey)
+		return err
+	}); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func isHLSDataURI(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return len(raw) >= len("data:") && strings.EqualFold(raw[:len("data:")], "data:")
+}
+
+func isRFC2045Token(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=':
+			return false
+		}
+	}
+	return true
+}
+
+// validateHLSContentSteeringDataURI validates an inline RFC 2397 data: URI for
+// EXT-X-CONTENT-STEERING SERVER-URI per Apple's HLS Content Steering Spec.
+func validateHLSContentSteeringDataURI(raw string) error {
+	if len(raw) > source.MaxHLSResolvedURILen {
+		return source.ErrHLSPlaylistTooLarge
+	}
+	// RFC 2396 §2.4.3 / RFC 2397 §3 forbid unescaped whitespace or control bytes anywhere in the URI.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return source.ErrHLSDisallowedURI
+		}
+	}
+	if !isHLSDataURI(raw) {
+		return source.ErrHLSDisallowedURI
+	}
+	meta, payload, ok := strings.Cut(raw[len("data:"):], ",")
+	if !ok || payload == "" {
+		return source.ErrHLSDisallowedURI
+	}
+	isBase64 := false
+	mediaType := ""
+	if meta != "" {
+		typePart := meta
+		if idx := strings.LastIndexByte(meta, ';'); idx >= 0 && strings.EqualFold(meta[idx+1:], "base64") {
+			isBase64 = true
+			typePart = meta[:idx]
+		}
+		if typePart != "" {
+			rawSegs := strings.Split(typePart, ";")
+			rawType := rawSegs[0]
+			if rawType != "" {
+				rawMain, rawSub, hasSlash := strings.Cut(rawType, "/")
+				if !hasSlash || strings.ContainsRune(rawSub, '/') {
+					return source.ErrHLSDisallowedURI
+				}
+				decMain, err := url.PathUnescape(rawMain)
+				if err != nil || !isRFC2045Token(decMain) {
+					return source.ErrHLSDisallowedURI
+				}
+				decSub, err := url.PathUnescape(rawSub)
+				if err != nil || !isRFC2045Token(decSub) {
+					return source.ErrHLSDisallowedURI
+				}
+				mediaType = strings.ToLower(decMain + "/" + decSub)
+			}
+			seenParams := make(map[string]struct{}, len(rawSegs)-1)
+			for _, seg := range rawSegs[1:] {
+				k, v, hasEq := strings.Cut(seg, "=")
+				if !hasEq || k == "" || v == "" {
+					return source.ErrHLSDisallowedURI
+				}
+				decK, err := url.PathUnescape(k)
+				if err != nil || !isRFC2045Token(decK) {
+					return source.ErrHLSDisallowedURI
+				}
+				decV, err := url.PathUnescape(v)
+				if err != nil || decV == "" || hasControlByte(decV) {
+					return source.ErrHLSDisallowedURI
+				}
+				lowerK := strings.ToLower(decK)
+				if _, dup := seenParams[lowerK]; dup {
+					return source.ErrHLSDisallowedURI
+				}
+				seenParams[lowerK] = struct{}{}
+				if lowerK == "charset" {
+					cs := decV
+					if len(cs) >= 2 && cs[0] == '"' && cs[len(cs)-1] == '"' {
+						cs = cs[1 : len(cs)-1]
+					}
+					if !strings.EqualFold(cs, "utf-8") && !strings.EqualFold(cs, "utf8") && !strings.EqualFold(cs, "us-ascii") {
+						return source.ErrHLSDisallowedURI
+					}
+				}
+			}
+		}
+	}
+	if mediaType != "" && mediaType != "application/vnd.apple.steering-list" && mediaType != "application/json" {
+		return source.ErrHLSDisallowedURI
+	}
+	var decoded []byte
+	if isBase64 {
+		enc := payload
+		if strings.ContainsRune(enc, '%') {
+			var err error
+			enc, err = url.PathUnescape(enc)
+			if err != nil {
+				return source.ErrHLSDisallowedURI
+			}
+		}
+		var err error
+		decoded, err = base64.StdEncoding.DecodeString(enc)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(enc)
+			if err != nil {
+				return source.ErrHLSDisallowedURI
+			}
+		}
+	} else {
+		unescaped, err := url.PathUnescape(payload)
+		if err != nil {
+			return source.ErrHLSDisallowedURI
+		}
+		decoded = []byte(unescaped)
+	}
+	trimmed := bytes.TrimSpace(decoded)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return source.ErrHLSDisallowedURI
+	}
+	return nil
+}
+
+func resolveHLSContentSteeringTag(line string, base *url.URL, maxBytes int, allowRestricted bool) (string, error) {
+	resolved, err := source.ResolveHLSURIAttributesBounded(line, base, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	_, attrs, ok := strings.Cut(resolved, ":")
+	if !ok {
+		attrs = ""
+	}
+	if err := forEachHLSPreselectURI(attrs, func(value string) error {
+		if isHLSDataURI(value) {
+			return validateHLSContentSteeringDataURI(value)
+		}
+		_, err := resolveHLSPreselectURI(base, value, allowRestricted, false)
 		return err
 	}); err != nil {
 		return "", err

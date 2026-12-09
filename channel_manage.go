@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"weak"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -2731,8 +2732,9 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 		return
 	}
 	paths, err := pickLogoFile(mygo.OpenDialogOptions{
-		Parent: a.mainWindow(),
-		Title:  scope.pickerTitle,
+		Parent:      a.mainWindow(),
+		Title:       scope.pickerTitle,
+		DefaultPath: defaultOpenDialogPath(),
 		Filters: []mygo.FileFilter{
 			{Name: scope.pickerFilter, Extensions: []string{"png", "jpg", "jpeg", "webp"}},
 		},
@@ -2918,6 +2920,9 @@ func (a *app) armManualPreviewKeys(target manualPreviewTarget, keys []string) {
 	for _, key := range keys {
 		extra.manualPreviewKeys[key] = struct{}{}
 	}
+	if len(keys) > 0 {
+		extra.thumbRefreshRev++
+	}
 }
 
 func (a *app) hasManualPreviewKey(cfg *model.Config, key string) bool {
@@ -2943,22 +2948,54 @@ func (a *app) applyManualPreviewInvalidation(target manualPreviewTarget, mgr *pr
 	if a.storeRestorePending.Load() || a.previewMgr != mgr || !target.current(a) {
 		return false
 	}
+	extra := a.pagesExtra()
 	if invalidate != nil {
 		invalidate()
+		extra.thumbRefreshRev++
 	}
-	mgr.InvalidateLatencies(latencyKeys)
+	if len(latencyKeys) > 0 {
+		mgr.InvalidateLatencies(latencyKeys)
+		extra.latencyRefreshRev++
+	}
 	return true
 }
 
+// channelDisplayPolicy returns the effective NoPreview and HideDelay flags for
+// ch. Favorites pass cfg == nil, so when a favorite references a live owning
+// local/blank config (KeySourceConfigID), that config's display policy governs
+// Favorites cards, context-menu actions and background probes too.
+func (a *app) channelDisplayPolicy(cfg *model.Config, ch model.Channel) (noPreview, hideDelay bool) {
+	if cfg == nil && ch != nil {
+		if srcID := strings.TrimSpace(ch[model.KeySourceConfigID]); srcID != "" {
+			cfg = a.findConfigByID(srcID)
+		}
+	}
+	if cfg == nil {
+		return false, false
+	}
+	return cfg.NoPreview, cfg.HideDelay
+}
+
 func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key string, allowPreview, forcePreview, showToast, forceLatency bool, capabilityMask uint8) {
+	a.requestChannelProbeKeyedSettled(cfg, ch, key, allowPreview, true, forcePreview, showToast, forceLatency, capabilityMask, nil, nil)
+}
+
+// requestChannelProbeKeyedSettled is requestChannelProbeKeyed with independent
+// preview/latency gates and synchronous settlement callbacks. onThumbSettled
+// runs the moment the thumbnail request settles (memory hit, disk promotion,
+// capture success or capture failure), and onLatSettled runs when the latency
+// probe settles, never when a job is merely evicted from a bounded queue before
+// running.
+func (a *app) requestChannelProbeKeyedSettled(cfg *model.Config, ch model.Channel, key string, allowPreview, allowLatency, forcePreview, showToast, forceLatency bool, capabilityMask uint8, onThumbSettled, onLatSettled func()) {
 	if a.previewMgr == nil || ch.URL() == "" {
 		return
 	}
 	if key == "" {
 		key = a.channelProbeCacheKey(cfg, ch)
 	}
+	noPreview, hideDelay := a.channelDisplayPolicy(cfg, ch)
 	needThumb := (allowPreview && (a.settings.showPreview || forcePreview) || capabilityMask&homeFilterHD != 0) &&
-		(cfg == nil || !cfg.NoPreview)
+		!noPreview
 	needRefresh := false
 	manualRefresh := needThumb && a.hasManualPreviewKey(cfg, key)
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
@@ -2971,6 +3008,9 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	if needThumb && !forcePreview {
 		if _, ok := a.previewMgr.GetMemoryThumbnail(key); ok {
 			needThumb = false
+			if onThumbSettled != nil {
+				onThumbSettled()
+			}
 			// A refresh only makes sense once this key's previous capture has settled:
 			// a queued/running job, or the cooldown after a failure, already owns the
 			// answer, so asking again this frame cannot change it (BUG-083a).
@@ -2987,10 +3027,17 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 			// A capture is queued/running or the key is cooling down after a failure; asking
 			// again this frame cannot change the outcome.
 			needThumb = false
+		} else if a.previewMgr.IsThumbnailWarming(key) {
+			needThumb = false
 		}
 	}
-	needLatency := capabilityMask&homeFilterReachable != 0 || (capabilityMask == 0 && a.settings.showDelay && (cfg == nil || !cfg.HideDelay))
+	needLatency := capabilityMask&homeFilterReachable != 0 || (capabilityMask == 0 && allowLatency && a.settings.showDelay && !hideDelay)
 	if needLatency && !forceLatency && latBusy {
+		if onLatSettled != nil {
+			if _, cached := a.previewMgr.GetLatency(key); cached {
+				onLatSettled()
+			}
+		}
 		needLatency = false
 	}
 	if !needThumb && !needRefresh && !needLatency {
@@ -3009,6 +3056,9 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	if needThumb {
 		proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 		if proxyErr != nil {
+			if onThumbSettled != nil {
+				onThumbSettled()
+			}
 			if showToast {
 				a.setNotice(a.locText("刷新预览图失败：")+scrubChannelErrorCredentials(proxyErr.Error()), true)
 			}
@@ -3022,10 +3072,13 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 				ProxyURL:           proxyURL,
 				DisableSystemProxy: a.disableSystemProxyForChannel(cfg, ch),
 				RTSPOverTCP:        a.settings.rtspOverTCP,
-				NoPreview:          cfg != nil && cfg.NoPreview,
+				NoPreview:          noPreview,
 				Force:              forcePreview,
 				SkipWhenQueueFull:  capabilityMask != 0,
 			}, func(res preview.ThumbnailResult) {
+				if onThumbSettled != nil {
+					onThumbSettled()
+				}
 				a.dispatchUI(changeCatalogCards, func() {
 					if a.thumbBitmapGen != bmGen {
 						return
@@ -3070,13 +3123,20 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 		}
 	}
 	if needLatency {
-		a.requestChannelLatency(a.baseContext(), cfg, ch, key, ch.URL(), ua, ref, hdrs, forceLatency)
+		a.requestChannelLatencySettled(a.baseContext(), cfg, ch, key, ch.URL(), ua, ref, hdrs, forceLatency, onLatSettled)
 	}
 }
 
 func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool) bool {
+	return a.requestChannelLatencySettled(ctx, cfg, ch, key, streamURL, ua, referer, headers, force, nil)
+}
+
+func (a *app) requestChannelLatencySettled(ctx context.Context, cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool, onSettled func()) bool {
 	client, err := a.httpClientForChannel(cfg, ch)
 	if err != nil {
+		if onSettled != nil {
+			onSettled()
+		}
 		return false
 	}
 	if referer != "" {
@@ -3086,6 +3146,9 @@ func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch m
 		headers = probeHeaders
 	}
 	onDone := func(_ preview.LatencyEntry) {
+		if onSettled != nil {
+			onSettled()
+		}
 		a.dispatchUIQuiet(func() uiChange { return a.pagesProbeCompletionBits() })
 	}
 	if force {
@@ -3339,6 +3402,360 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 	return cp, true
 }
 
+const recentPlayCoalesceDelay = 25 * time.Millisecond
+
+type recentPlayWriteItem struct {
+	db               *store.Store
+	cfgID            string
+	ch               model.Channel
+	maxCount         int
+	epoch            uint64
+	updateConfigLast bool
+	// recKey is the key RecordRecentlyPlayed derives for ch. The history and
+	// delete generations snapshot when the item is queued, so the writer can
+	// tell whether a Clear/Delete history action landed before it writes and
+	// must not resurrect a row the user removed. See enqueueRecentlyPlayedWrite.
+	recKey       string
+	historyGen   uint64
+	keyDeleteGen uint64
+}
+
+type recentPlayLastPlay struct {
+	db    *store.Store
+	ch    model.Channel
+	epoch uint64
+}
+
+type recentPlayPersistWriter struct {
+	pending       *recentPlayWriteItem
+	lastPlayByCfg map[string]recentPlayLastPlay
+	// historyGen is bumped by Clear history; deletedKeyGen counts Deletes per
+	// channel key. Both are read and written under recentPlayPersistMu and are
+	// snapshotted into each queued item, so a writer that drained an item
+	// before a Clear/Delete landed refuses to write it back.
+	historyGen    uint64
+	deletedKeyGen map[string]uint64
+	// inflightKey names the key of the item the drain goroutine took out of
+	// pending and is writing, so deletedKeyGen pruning always keeps the
+	// generation that item's write still has to check.
+	inflightKey string
+	// sqliteMu serializes the guarded RecordRecentlyPlayed call against the
+	// ClearRecentlyPlayed/DeleteRecentlyPlayed calls of
+	// clearRecentlyPlayedGuarded/deleteRecentlyPlayedGuarded. It is taken
+	// before recentPlayPersistMu below, and the UI helpers take
+	// recentPlayPersistMu first and release it before this lock, so the two
+	// orders never cycle.
+	sqliteMu sync.Mutex
+	wakeCh   chan struct{}
+	flushCh  chan struct{}
+	doneCh   chan struct{}
+}
+
+var (
+	recentPlayPersistMu         sync.Mutex
+	recentPlayPersistWriters    = make(map[*app]*recentPlayPersistWriter)
+	recentPlayCleanupRegistered = make(map[weak.Pointer[app]]struct{})
+)
+
+func (a *app) applyRecentlyPlayedInMemory(cfgID string, ch model.Channel, maxCount int) {
+	cp := ch.Clone()
+	key := cp.RecomputeKey()
+	legacyKeys := cp.LegacyStalkerHistoryKeys()
+	now := time.Now()
+	seq := now.UnixNano()
+	if len(a.recentPlayed) > 0 && a.recentPlayed[0].Seq >= seq {
+		seq = a.recentPlayed[0].Seq + 1
+	}
+	a.recentPlayed = slices.DeleteFunc(a.recentPlayed, func(r model.RecentlyPlay) bool {
+		return r.Key == key || (r.ConfigID == cfgID && slices.Contains(legacyKeys, r.Key))
+	})
+	a.recentPlayed = append([]model.RecentlyPlay{{
+		Key:      key,
+		ConfigID: cfgID,
+		Channel:  cp,
+		Seq:      seq,
+		PlayedAt: time.Unix(now.Unix(), 0),
+	}}, a.recentPlayed...)
+	if len(a.recentPlayed) > maxCount {
+		a.recentPlayed = a.recentPlayed[:maxCount]
+	}
+	a.recentPlayedRev++
+	a.publishUI(changeCatalog)
+}
+
+func (a *app) enqueueRecentlyPlayedWrite(db *store.Store, item recentPlayWriteItem) {
+	if db == nil {
+		return
+	}
+	wp := weak.Make(a)
+	registerCleanup := false
+	recentPlayPersistMu.Lock()
+	if _, ok := recentPlayCleanupRegistered[wp]; !ok {
+		for k := range recentPlayCleanupRegistered {
+			if k.Value() == nil {
+				delete(recentPlayCleanupRegistered, k)
+			}
+		}
+		recentPlayCleanupRegistered[wp] = struct{}{}
+		registerCleanup = true
+	}
+	writer := recentPlayPersistWriters[a]
+	if writer == nil {
+		if !a.beginStoreWrite() {
+			recentPlayPersistMu.Unlock()
+			return
+		}
+		writer = &recentPlayPersistWriter{
+			lastPlayByCfg: make(map[string]recentPlayLastPlay, 2),
+			deletedKeyGen: make(map[string]uint64),
+			wakeCh:        make(chan struct{}, 1),
+			flushCh:       make(chan struct{}, 1),
+			doneCh:        make(chan struct{}),
+		}
+		recentPlayPersistWriters[a] = writer
+		go a.drainRecentlyPlayedWrites(writer)
+	}
+	cp := item
+	cp.db = db
+	recKeyCh := item.ch.Clone()
+	cp.recKey = recKeyCh.RecomputeKey()
+	cp.historyGen = writer.historyGen
+	cp.keyDeleteGen = writer.deletedKeyGen[cp.recKey]
+	writer.pending = &cp
+	if item.updateConfigLast && item.cfgID != "" {
+		writer.lastPlayByCfg[item.cfgID] = recentPlayLastPlay{db: db, ch: item.ch.Clone(), epoch: item.epoch}
+	}
+	select {
+	case writer.wakeCh <- struct{}{}:
+	default:
+	}
+	recentPlayPersistMu.Unlock()
+	if registerCleanup {
+		a.registerShutdownCleanup(func(context.Context) {
+			a.flushPendingRecentlyPlayed()
+		})
+	}
+}
+
+func (a *app) flushPendingRecentlyPlayed() {
+	if a == nil {
+		return
+	}
+	recentPlayPersistMu.Lock()
+	writer := recentPlayPersistWriters[a]
+	var doneCh chan struct{}
+	if writer != nil {
+		doneCh = writer.doneCh
+		select {
+		case writer.flushCh <- struct{}{}:
+		default:
+		}
+	}
+	recentPlayPersistMu.Unlock()
+	if doneCh != nil {
+		<-doneCh
+	}
+}
+
+func (a *app) drainRecentlyPlayedWrites(writer *recentPlayPersistWriter) {
+	defer a.endStoreWrite()
+	defer close(writer.doneCh)
+
+	timer := time.NewTimer(recentPlayCoalesceDelay)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timerArmed := false
+	flushing := false
+
+	stopTimer := func() {
+		if timerArmed {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerArmed = false
+		}
+	}
+	defer stopTimer()
+
+	for {
+		recentPlayPersistMu.Lock()
+		hasPending := writer.pending != nil || len(writer.lastPlayByCfg) > 0
+		if !hasPending {
+			delete(recentPlayPersistWriters, a)
+			recentPlayPersistMu.Unlock()
+			return
+		}
+		recentPlayPersistMu.Unlock()
+
+		if !flushing {
+			stopTimer()
+			timer.Reset(recentPlayCoalesceDelay)
+			timerArmed = true
+			for {
+				select {
+				case <-writer.flushCh:
+					flushing = true
+					stopTimer()
+				case <-writer.wakeCh:
+					if !flushing {
+						stopTimer()
+						timer.Reset(recentPlayCoalesceDelay)
+						timerArmed = true
+						continue
+					}
+				case <-timer.C:
+					timerArmed = false
+				}
+				break
+			}
+		}
+
+		recentPlayPersistMu.Lock()
+		item := writer.pending
+		writer.pending = nil
+		writer.inflightKey = ""
+		if item != nil {
+			writer.inflightKey = item.recKey
+		}
+		var lastPlays map[string]recentPlayLastPlay
+		if len(writer.lastPlayByCfg) > 0 {
+			lastPlays = writer.lastPlayByCfg
+			writer.lastPlayByCfg = make(map[string]recentPlayLastPlay, 2)
+		}
+		recentPlayPersistMu.Unlock()
+
+		if item == nil && len(lastPlays) == 0 {
+			continue
+		}
+		func() {
+			if !a.storeRestoreMu.TryRLock() {
+				return
+			}
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeRestorePending.Load() {
+				return
+			}
+			curEpoch := a.storeEpoch.Load()
+			for cID, lp := range lastPlays {
+				if lp.db != nil && lp.epoch == curEpoch && lp.db == a.store {
+					_ = lp.db.UpdateConfigLastPlay(cID, lp.ch)
+				}
+			}
+			if item != nil && item.db != nil && item.epoch == curEpoch && item.db == a.store {
+				a.persistRecentPlayWrite(writer, item)
+			}
+		}()
+		recentPlayPersistMu.Lock()
+		writer.inflightKey = ""
+		recentPlayPersistMu.Unlock()
+	}
+}
+
+// persistRecentPlayWrite commits one coalesced channel visit unless a Clear or
+// Delete history action landed after it was queued. writer.sqliteMu orders the
+// check and the SQLite write against clearRecentlyPlayedGuarded and
+// deleteRecentlyPlayedGuarded, which hold the same lock across their DELETE, so
+// a row removed from SQLite can never be re-inserted afterwards by a visit that
+// was already waiting to flush.
+func (a *app) persistRecentPlayWrite(writer *recentPlayPersistWriter, item *recentPlayWriteItem) {
+	writer.sqliteMu.Lock()
+	defer writer.sqliteMu.Unlock()
+	recentPlayPersistMu.Lock()
+	current := writer.historyGen == item.historyGen && writer.deletedKeyGen[item.recKey] == item.keyDeleteGen
+	recentPlayPersistMu.Unlock()
+	if !current {
+		return
+	}
+	_ = item.db.RecordRecentlyPlayed(item.cfgID, item.ch, item.maxCount)
+}
+
+// recentDeletedKeyGenCap bounds deletedKeyGen. Only the pending and in-flight
+// items can still reach a write, so forgetting any other key's generation is
+// safe; those two are always kept.
+const recentDeletedKeyGenCap = 256
+
+func pruneRecentDeletedKeyGenLocked(writer *recentPlayPersistWriter, keep string) {
+	if len(writer.deletedKeyGen) <= recentDeletedKeyGenCap {
+		return
+	}
+	for k := range writer.deletedKeyGen {
+		if len(writer.deletedKeyGen) <= recentDeletedKeyGenCap {
+			return
+		}
+		if k == keep || writer.inflightKey == k || (writer.pending != nil && writer.pending.recKey == k) {
+			continue
+		}
+		delete(writer.deletedKeyGen, k)
+	}
+}
+
+// clearRecentlyPlayedGuarded clears the recently played history without the
+// queued async writer resurrecting a cleared row. The generation bump and the
+// dropped pending item invalidate every visit queued before this call (the
+// drain re-checks them under sqliteMu right before writing), and the SQLite
+// DELETE itself runs under sqliteMu so an already-draining visit cannot land
+// after it.
+func (a *app) clearRecentlyPlayedGuarded(db *store.Store) error {
+	recentPlayPersistMu.Lock()
+	writer := recentPlayPersistWriters[a]
+	if writer != nil {
+		writer.historyGen++
+		writer.pending = nil
+		clear(writer.deletedKeyGen)
+	}
+	recentPlayPersistMu.Unlock()
+	if db == nil {
+		return nil
+	}
+	if writer == nil {
+		return db.ClearRecentlyPlayed()
+	}
+	writer.sqliteMu.Lock()
+	defer writer.sqliteMu.Unlock()
+	return db.ClearRecentlyPlayed()
+}
+
+// deleteRecentlyPlayedGuarded removes one recently played row without the
+// queued async writer re-inserting it. deletedKeyGen[key] is bumped and a
+// matching pending visit is dropped before the DELETE, and a visit already in
+// the drain fails the same generation check under sqliteMu. A later visit of
+// the same channel snapshots the new generation and persists normally.
+func (a *app) deleteRecentlyPlayedGuarded(db *store.Store, key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	recentPlayPersistMu.Lock()
+	writer := recentPlayPersistWriters[a]
+	if writer != nil {
+		if writer.deletedKeyGen == nil {
+			writer.deletedKeyGen = make(map[string]uint64)
+		}
+		writer.deletedKeyGen[key]++
+		if writer.pending != nil && writer.pending.recKey == key {
+			writer.pending = nil
+		}
+		pruneRecentDeletedKeyGenLocked(writer, key)
+	}
+	recentPlayPersistMu.Unlock()
+	if db == nil {
+		return nil
+	}
+	if writer == nil {
+		return db.DeleteRecentlyPlayed(key)
+	}
+	writer.sqliteMu.Lock()
+	defer writer.sqliteMu.Unlock()
+	return db.DeleteRecentlyPlayed(key)
+}
+
 // recordRecentlyPlayed persists a channel visit when showRecently or playback history is active.
 // Playback starts from the Player, Quick Play and Scan windows too, so the Channels page, which
 // lists 最近播放, is asked to repaint.
@@ -3348,6 +3765,40 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 	}
 	expectedEpoch := a.storeEpoch.Load()
 	db := a.store
+	if a.hasDispatcher() {
+		if db != nil {
+			if !a.storeRestoreMu.TryRLock() {
+				return
+			}
+			invalid := a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch
+			a.storeRestoreMu.RUnlock()
+			if invalid {
+				return
+			}
+		}
+		cfg := a.findConfigByID(cfgID)
+		ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
+		ch = source.SnapshotChannelWithSource(ch, cfg)
+		updateLast := cfg != nil && cfgID != ""
+		if updateLast {
+			cfg.LastPlay = ch.Clone()
+		}
+		maxCount := int(a.settings.recentlyMax)
+		if maxCount < 1 {
+			maxCount = 10
+		}
+		a.applyRecentlyPlayedInMemory(cfgID, ch, maxCount)
+		if db != nil {
+			a.enqueueRecentlyPlayedWrite(db, recentPlayWriteItem{
+				cfgID:            cfgID,
+				ch:               ch.Clone(),
+				maxCount:         maxCount,
+				epoch:            expectedEpoch,
+				updateConfigLast: updateLast,
+			})
+		}
+		return
+	}
 	if db != nil {
 		// History recording must never wait for a restore on the UI thread or overwrite
 		// freshly restored rows during the commit→reload gap (storeRestorePending).
@@ -3391,18 +3842,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 		}
 	}
 	// In-memory fallback.
-	cp := ch.Clone()
-	key := cp.RecomputeKey()
-	legacyKeys := cp.LegacyStalkerHistoryKeys()
-	a.recentPlayed = slices.DeleteFunc(a.recentPlayed, func(r model.RecentlyPlay) bool {
-		return r.Key == key || (r.ConfigID == cfgID && slices.Contains(legacyKeys, r.Key))
-	})
-	a.recentPlayed = append([]model.RecentlyPlay{{Key: key, ConfigID: cfgID, Channel: cp}}, a.recentPlayed...)
-	if len(a.recentPlayed) > maxCount {
-		a.recentPlayed = a.recentPlayed[:maxCount]
-	}
-	a.recentPlayedRev++
-	a.publishUI(changeCatalog)
+	a.applyRecentlyPlayedInMemory(cfgID, ch, maxCount)
 }
 
 // deleteChannelFromConfig atomically removes one channel entry from a writable config via SQLite CAS.
@@ -4961,12 +5401,30 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 	}
 	cfgSnap := shallowCloneConfig(cfg)
 	var favorites []model.Favorite
+	var favNoPreview, favHideDelay map[string]bool
 	var filter, query, favGroup string
 	var homeFilterMask uint8
 	if cfg == nil {
 		favorites = slices.Clone(a.favorites)
 		favGroup = a.favGroupFilter
 		query = normalizedChannelQuery(a.favSearchQuery)
+		for _, c := range a.configs {
+			if c == nil || c.ID == "" {
+				continue
+			}
+			if c.NoPreview {
+				if favNoPreview == nil {
+					favNoPreview = make(map[string]bool)
+				}
+				favNoPreview[c.ID] = true
+			}
+			if c.HideDelay {
+				if favHideDelay == nil {
+					favHideDelay = make(map[string]bool)
+				}
+				favHideDelay[c.ID] = true
+			}
+		}
 	} else {
 		filter = a.selectedFilter
 		query = normalizedChannelQuery(a.searchQuery)
@@ -4994,6 +5452,7 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			banned = groupSet(cfgSnap.BanCategoryList)
 		}
 		var keys []string
+		var latencyKeys []string
 		var missing []missingCandidate
 		eligible := 0
 		for i := 0; i < count; i++ {
@@ -5001,13 +5460,20 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 				return
 			}
 			var ch model.Channel
+			var chNoPreview, chHideDelay bool
 			if cfgSnap == nil {
 				ch = favorites[i].Channel
 				if favGroup != "" && favoriteGroupBucket(ch) != favGroup {
 					continue
 				}
+				if srcID := strings.TrimSpace(ch[model.KeySourceConfigID]); srcID != "" {
+					chNoPreview = favNoPreview[srcID]
+					chHideDelay = favHideDelay[srcID]
+				}
 			} else {
 				ch = cfgSnap.Channels[i]
+				chNoPreview = cfgSnap.NoPreview
+				chHideDelay = cfgSnap.HideDelay
 			}
 			if mode == previewRefreshSelected && !selected[itemSelectionID(ch, cfgSnap == nil)] {
 				continue
@@ -5021,6 +5487,9 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			if strings.TrimSpace(ch.URL()) == "" {
 				continue
 			}
+			if chNoPreview {
+				continue
+			}
 			key := probeApp.channelProbeCacheKey(cfgSnap, ch)
 			if key == "" {
 				continue
@@ -5028,6 +5497,9 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			eligible++
 			if mode != previewRefreshMissing {
 				keys = append(keys, key)
+				if probeApp.settings.showDelay && !chHideDelay {
+					latencyKeys = append(latencyKeys, key)
+				}
 				continue
 			}
 			if _, cached := mgr.GetThumbnail(key); !cached {
@@ -5041,10 +5513,6 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			return
 		}
 		invalidate := mgr.PrepareThumbnailInvalidation(keys)
-		var latencyKeys []string
-		if probeApp.settings.showDelay && (cfgSnap == nil || !cfgSnap.HideDelay) {
-			latencyKeys = keys
-		}
 		a.dispatchUI(changeCatalogCards, func() {
 			if ctx.Err() != nil || a.previewPaused || !a.settings.showPreview ||
 				(mode != previewRefreshMissing && a.settings.listStyle == "简洁") ||

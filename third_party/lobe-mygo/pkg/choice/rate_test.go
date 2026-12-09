@@ -224,3 +224,20 @@ func TestRateFollowsRootDirectionOverride(t *testing.T) {
 		t.Errorf("Left changed 2 to %v, want 2.5", got)
 	}
 }
+
+func TestRateDisabledCursorAndSingleDim(t *testing.T) {
+	v := ui.NewSignal(3.0)
+	disabled := ui.NewSignal(true)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Rate(v, RateProps{}).Label("rating").Disabled(disabled)
+	}), 300, 100)
+	info, ok := tt.AccessByRole(ui.RoleSlider, "rating")
+	if !ok {
+		t.Fatal("no rating")
+	}
+	tt.MoveTo(ui.Point{X: info.Bounds.X + 10, Y: info.Bounds.Y + 10})
+	tt.Frame()
+	if got := tt.Cursor(); got != s.CursorNotAllowed {
+		t.Errorf("disabled rate cursor = %v, want CursorNotAllowed", got)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -32,6 +33,10 @@ import (
 )
 
 const (
+	// KeyCatchupDays is the standard M3U/IPTV channel metadata key carrying the
+	// positive catch-up / TV archive retention window in days (e.g. Xtream
+	// tv_archive_duration).
+	KeyCatchupDays = "catchup-days"
 	// maxCatalogEntries caps the number of JSON catalog entries decoded from an
 	// Xtream or Stalker live channel response so huge feeds cannot exhaust memory.
 	maxCatalogEntries = 200_000
@@ -51,6 +56,17 @@ type XtreamClient struct {
 	// populated from the config's "outputFormat" metadata; empty falls back to
 	// APTV's default of .ts whenever the panel allows it.
 	OutputFormat string
+
+	guardedCache guardedClientCache
+}
+
+// CloseIdleConnections releases any idle connections held by the client's
+// cached dial-guarded HTTP transport.
+func (x *XtreamClient) CloseIdleConnections() {
+	if x == nil {
+		return
+	}
+	x.guardedCache.closeIdle()
 }
 
 // XtreamReason is the fine-grained cause carried by XtreamError, mirroring
@@ -418,7 +434,6 @@ func isPrintableXtreamTitle(raw []byte) bool {
 }
 
 func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) (*http.Response, error) {
-	client := x.Client
 	catalog := stage != "epg"
 	endpoint := fmt.Sprintf("%s/player_api.php?username=%s&password=%s",
 		base, url.QueryEscape(x.Username), url.QueryEscape(x.Password))
@@ -432,6 +447,7 @@ func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) 
 	ApplyHeaders(req, x.Headers, "")
 	requestCompleteResponse(req)
 
+	client := x.guardedCache.clientFor(x.Client, req.URL.Hostname())
 	resp, err := doSourceRequest(client, req, catalog)
 	if err != nil {
 		// Never surface the panel_api URL (username/password) through *url.Error.
@@ -605,6 +621,43 @@ func readCatalogTextField(dec *jsontext.Decoder) (string, error) {
 	}
 }
 
+func readCatalogPositiveIntField(dec *jsontext.Decoder) (int64, error) {
+	switch dec.PeekKind() {
+	case '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return 0, err
+		}
+		if n, err := tok.Int(); err == nil {
+			if n > 0 {
+				return n, nil
+			}
+			return 0, nil
+		}
+		if f, err := tok.Float(); err == nil {
+			if f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f <= float64(math.MaxInt64) {
+				return int64(f), nil
+			}
+		}
+		return 0, nil
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return 0, err
+		}
+		s := strings.TrimSpace(tok.String())
+		if s == "" {
+			return 0, nil
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n, nil
+		}
+		return 0, nil
+	default:
+		return 0, dec.SkipValue()
+	}
+}
+
 func readCatalogArchiveField(dec *jsontext.Decoder) (bool, error) {
 	switch dec.PeekKind() {
 	case 't':
@@ -771,6 +824,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		}
 		var streamID, direct, name, cid, epgID, streamIcon string
 		var archiveOn bool
+		var archiveDuration int64
 		for dec.PeekKind() != '}' {
 			keyTok, err := dec.ReadToken()
 			if err != nil {
@@ -791,6 +845,8 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 				streamIcon, err = readCatalogTextField(dec)
 			case "tv_archive":
 				archiveOn, err = readCatalogArchiveField(dec)
+			case "tv_archive_duration":
+				archiveDuration, err = readCatalogPositiveIntField(dec)
 			default:
 				err = dec.SkipValue()
 			}
@@ -856,6 +912,9 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		if hasCatchup {
 			ch[model.KeyCatchup] = "xtream"
 			ch[model.KeyCatchupSource] = catchupPrefix + url.QueryEscape(streamID) + catchupSuffix
+			if archiveDuration > 0 {
+				ch[KeyCatchupDays] = strconv.FormatInt(archiveDuration, 10)
+			}
 		}
 		ch.EnsureKey()
 		parsedBytes += approxChannelBytes(ch)

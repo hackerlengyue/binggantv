@@ -5,6 +5,7 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,10 +23,14 @@ import (
 )
 
 const (
-	// DefaultEndpoint is the hard-pinned GitHub Releases endpoint. It is a
-	// package constant so a deep link, setting or config can never redirect the
-	// update check to another repository.
+	// DefaultEndpoint is the hard-pinned GitHub Releases endpoint for stable
+	// releases. It is a package constant so a deep link, setting or config can
+	// never redirect the update check to another repository.
 	DefaultEndpoint = "https://api.github.com/repos/hackerlengyue/binggantv/releases/latest"
+	// DefaultReleasesEndpoint is the hard-pinned GitHub Releases list endpoint
+	// used when AllowPrerelease is enabled, because /releases/latest excludes
+	// prereleases server-side.
+	DefaultReleasesEndpoint = "https://api.github.com/repos/hackerlengyue/binggantv/releases?per_page=20"
 
 	releaseOwner = "hackerlengyue"
 	releaseRepo  = "binggantv"
@@ -118,6 +123,16 @@ func (c *Checker) SetLoopbackTestEndpoint(raw string) error {
 	return nil
 }
 
+func (c *Checker) resolveEndpoint() string {
+	if ep := strings.TrimSpace(c.testEndpointURL); ep != "" {
+		return ep
+	}
+	if c.AllowPrerelease {
+		return DefaultReleasesEndpoint
+	}
+	return DefaultEndpoint
+}
+
 // Check fetches and validates the latest release and compares it with the
 // running version. The request is bounded by ctx and by the client timeout.
 func (c *Checker) Check(ctx context.Context) (*Result, error) {
@@ -128,15 +143,12 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if _, err := parseSemver(current); err != nil {
 		return nil, fmt.Errorf("updater: current version: %w", err)
 	}
-	endpoint := strings.TrimSpace(c.testEndpointURL)
-	if endpoint == "" {
-		endpoint = DefaultEndpoint
-	}
+	endpoint := c.resolveEndpoint()
 	endpointURL, err := url.Parse(endpoint)
 	if err != nil || endpointURL.Host == "" {
 		return nil, errors.New("updater: invalid endpoint")
 	}
-	if endpoint != DefaultEndpoint {
+	if endpoint != DefaultEndpoint && endpoint != DefaultReleasesEndpoint {
 		if !isLoopbackHost(endpointURL.Hostname()) || (endpointURL.Scheme != "http" && endpointURL.Scheme != "https") {
 			return nil, errors.New("updater: invalid endpoint")
 		}
@@ -147,7 +159,9 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer client.CloseIdleConnections()
+	if c.Client == nil || (!source.IsRestrictedDialGuarded(c.Client) && source.IsRestrictedDialGuarded(client)) {
+		defer client.CloseIdleConnections()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("updater: build request: %w", err)
@@ -180,22 +194,65 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if len(raw) > maxResponseBytes {
 		return nil, ErrResponseTooLarge
 	}
-	var payload releasePayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("%w: decode release metadata: %w", ErrInvalidRelease, err)
-	}
-	if payload.Draft || (payload.Prerelease && !c.AllowPrerelease) {
-		return nil, ErrNoStableRelease
-	}
-	release, err := validateRelease(payload, c.AllowPrerelease)
-	if err != nil {
-		return nil, err
+	trimmedRaw := bytes.TrimSpace(raw)
+	var release Release
+	if len(trimmedRaw) > 0 && trimmedRaw[0] == '[' {
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(trimmedRaw, &rawItems); err != nil {
+			return nil, fmt.Errorf("%w: decode release metadata: %w", ErrInvalidRelease, err)
+		}
+		release, err = selectBestRelease(rawItems, c.AllowPrerelease)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var payload releasePayload
+		if err := json.Unmarshal(trimmedRaw, &payload); err != nil {
+			return nil, fmt.Errorf("%w: decode release metadata: %w", ErrInvalidRelease, err)
+		}
+		if payload.Draft || (payload.Prerelease && !c.AllowPrerelease) {
+			return nil, ErrNoStableRelease
+		}
+		release, err = validateRelease(payload, c.AllowPrerelease)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cmp, err := CompareSemver(current, release.Version)
 	if err != nil {
 		return nil, err
 	}
 	return &Result{Current: current, Release: release, HasUpdate: cmp < 0}, nil
+}
+
+func selectBestRelease(rawItems []json.RawMessage, allowPrerelease bool) (Release, error) {
+	var best Release
+	found := false
+	for _, raw := range rawItems {
+		var p releasePayload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			continue
+		}
+		if p.Draft || (p.Prerelease && !allowPrerelease) {
+			continue
+		}
+		candidate, err := validateRelease(p, allowPrerelease)
+		if err != nil {
+			continue
+		}
+		if !found {
+			best = candidate
+			found = true
+			continue
+		}
+		if cmp, err := CompareSemver(candidate.Version, best.Version); err == nil && cmp > 0 {
+			best = candidate
+		}
+	}
+	if !found {
+		return Release{}, ErrNoStableRelease
+	}
+	return best, nil
 }
 
 func (c *Checker) httpClient(endpoint *url.URL) (*http.Client, error) {

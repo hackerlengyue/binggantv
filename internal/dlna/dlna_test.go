@@ -1043,3 +1043,272 @@ func TestSeekVerifiesLiveTrackURIBetweenPolls(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerSeekAbsTimeFallbackOnFault710(t *testing.T) {
+	const (
+		streamA = "http://127.0.0.1:18080/live/streamA.ts"
+		streamB = "http://127.0.0.1:18080/live/streamB.ts"
+	)
+
+	tests := []struct {
+		name           string
+		relTimeFault   int    // SOAP fault code returned for REL_TIME Seek (0 = use HTTP 500 or timeout)
+		relTimeHTTP500 bool   // plain HTTP 500 without SOAP fault
+		relTimeTimeout bool   // delay REL_TIME Seek past context deadline
+		nrTracks       string // GetMediaInfo NrTracks
+		mediaURI       string // GetMediaInfo CurrentURI
+		mediaFault     bool   // GetMediaInfo returns SOAP fault
+		trackNum       string // GetPositionInfo Track
+		trackURI       string // GetPositionInfo TrackURI
+		posFault       bool   // GetPositionInfo returns SOAP fault
+		wantErr        bool
+		wantFaultCode  int
+		wantUnits      []string
+	}{
+		{
+			name:          "fault 710 retries once with ABS_TIME on verified single-track URI",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       false,
+			wantUnits:     []string{"REL_TIME", "ABS_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry when renderer TrackURI changed",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamB,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry when renderer CurrentURI changed",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamB,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry on multi-track media NrTracks > 1",
+			relTimeFault:  710,
+			nrTracks:      "2",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry on multi-track Track > 1",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "2",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry when GetMediaInfo verification fails",
+			relTimeFault:  710,
+			mediaFault:    true,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "fault 710 does not retry when GetPositionInfo verification fails",
+			relTimeFault:  710,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			posFault:      true,
+			wantErr:       true,
+			wantFaultCode: 710,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "non-710 fault 701 does not retry",
+			relTimeFault:  701,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 701,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:          "non-710 fault 711 does not retry",
+			relTimeFault:  711,
+			nrTracks:      "1",
+			mediaURI:      streamA,
+			trackNum:      "1",
+			trackURI:      streamA,
+			wantErr:       true,
+			wantFaultCode: 711,
+			wantUnits:     []string{"REL_TIME"},
+		},
+		{
+			name:           "plain HTTP 500 does not retry",
+			relTimeHTTP500: true,
+			nrTracks:       "1",
+			mediaURI:       streamA,
+			trackNum:       "1",
+			trackURI:       streamA,
+			wantErr:        true,
+			wantUnits:      []string{"REL_TIME"},
+		},
+		{
+			name:           "timeout does not retry",
+			relTimeTimeout: true,
+			nrTracks:       "1",
+			mediaURI:       streamA,
+			trackNum:       "1",
+			trackURI:       streamA,
+			wantErr:        true,
+			wantUnits:      []string{"REL_TIME"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu        sync.Mutex
+				seekUnits []string
+				absTarget string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := readXMLBody(r.Body)
+				msg, err := decodeSOAP(body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				args, _ := soapArgumentValues(msg.Element)
+				switch msg.XMLName.Local {
+				case "SetAVTransportURI", "Play", "Stop":
+					w.WriteHeader(http.StatusOK)
+				case "GetTransportInfo":
+					writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetTransportInfoResponse",
+						"<CurrentTransportState>PLAYING</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"))
+				case "GetMediaInfo":
+					if tc.mediaFault {
+						writeSOAPFault(w, 501, "Action Failed")
+						return
+					}
+					writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetMediaInfoResponse",
+						fmt.Sprintf("<NrTracks>%s</NrTracks><MediaDuration>00:10:00</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>",
+							tc.nrTracks, tc.mediaURI)))
+				case "GetPositionInfo":
+					if tc.posFault {
+						writeSOAPFault(w, 501, "Action Failed")
+						return
+					}
+					writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetPositionInfoResponse",
+						fmt.Sprintf("<Track>%s</Track><TrackDuration>00:10:00</TrackDuration><TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI><RelTime>00:00:10</RelTime>",
+							tc.trackNum, tc.trackURI)))
+				case "Seek":
+					unit := args["Unit"]
+					target := args["Target"]
+					mu.Lock()
+					seekUnits = append(seekUnits, unit)
+					if unit == "ABS_TIME" {
+						absTarget = target
+					}
+					mu.Unlock()
+					if unit == "REL_TIME" {
+						if tc.relTimeTimeout {
+							select {
+							case <-r.Context().Done():
+							case <-time.After(2 * time.Second):
+							}
+							return
+						}
+						if tc.relTimeHTTP500 {
+							http.Error(w, "internal error", http.StatusInternalServerError)
+							return
+						}
+						if tc.relTimeFault != 0 {
+							writeSOAPFault(w, tc.relTimeFault, "Seek fault")
+							return
+						}
+					}
+					writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, "SeekResponse", ""))
+				default:
+					w.WriteHeader(http.StatusOK)
+				}
+			}))
+			defer srv.Close()
+
+			c := NewController(NewClient(srv.Client()))
+			defer c.Close()
+
+			dev := Device{
+				ID:             "dev-abs-seek",
+				FriendlyName:   "ABS_TIME Renderer",
+				AVTransportURL: srv.URL,
+			}
+			if err := c.Cast(t.Context(), dev, "Stream A", streamA, nil, false, nil); err != nil {
+				t.Fatalf("Cast: %v", err)
+			}
+
+			seekCtx := t.Context()
+			var cancel context.CancelFunc
+			if tc.relTimeTimeout {
+				seekCtx, cancel = context.WithTimeout(seekCtx, 80*time.Millisecond)
+				defer cancel()
+			}
+			err := c.Seek(seekCtx, 90*time.Second)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Seek succeeded, want error")
+				}
+				if tc.wantFaultCode != 0 {
+					var fault *SOAPFault
+					if !errors.As(err, &fault) || fault.Code != tc.wantFaultCode {
+						t.Fatalf("Seek error = %v, want UPnP SOAPFault %d", err, tc.wantFaultCode)
+					}
+				}
+				if tc.relTimeTimeout && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Seek timeout error = %v, want DeadlineExceeded", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Seek error = %v, want nil", err)
+				}
+				mu.Lock()
+				gotTarget := absTarget
+				mu.Unlock()
+				if gotTarget != "00:01:30" {
+					t.Fatalf("ABS_TIME Target = %q, want 00:01:30", gotTarget)
+				}
+			}
+
+			mu.Lock()
+			gotUnits := append([]string(nil), seekUnits...)
+			mu.Unlock()
+			if len(gotUnits) != len(tc.wantUnits) {
+				t.Fatalf("Seek units = %v, want %v", gotUnits, tc.wantUnits)
+			}
+			for i := range tc.wantUnits {
+				if gotUnits[i] != tc.wantUnits[i] {
+					t.Fatalf("Seek units = %v, want %v", gotUnits, tc.wantUnits)
+				}
+			}
+		})
+	}
+}

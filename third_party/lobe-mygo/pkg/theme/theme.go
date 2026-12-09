@@ -68,6 +68,7 @@ func (t *Tokens) Theme() *ui.Theme {
 		SurfaceHover:    t.FillSecondary,
 		SurfacePressed:  t.Fill,
 		Border:          t.FillBorder(),
+		BorderStrong:    t.FillBorderStrong(),
 		Text:            t.Text,
 		TextMuted:       t.TextSecondary,
 		Accent:          t.Primary,

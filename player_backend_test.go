@@ -309,6 +309,8 @@ func TestPlayerBackendAppleOpenRequestConversion(t *testing.T) {
 		LoopFile:              true,
 		ABLoopA:               12.5,
 		ABLoopB:               45,
+		LiveStream:            true,
+		LowMemoryProfile:      true,
 	}
 	want := appleplayer.OpenRequest{
 		URL:                   "http://example.test/live/index.m3u8",
@@ -339,6 +341,8 @@ func TestPlayerBackendAppleOpenRequestConversion(t *testing.T) {
 		LoopFile:              true,
 		ABLoopA:               12.5,
 		ABLoopB:               45,
+		LiveStream:            true,
+		LowMemoryProfile:      true,
 	}
 	got := appleOpenRequestFromBackend(req)
 	if !reflect.DeepEqual(got, want) {
@@ -359,6 +363,34 @@ func TestPlayerBackendAppleOpenRequestConversionWithoutHeaders(t *testing.T) {
 	}
 	if got.URL != "http://example.test/a.ts" {
 		t.Fatalf("URL = %q, want the source URL", got.URL)
+	}
+}
+
+func TestAppleOpenRequestLiveAndLowMemoryPropagation(t *testing.T) {
+	tests := []struct {
+		name             string
+		liveStream       bool
+		lowMemoryProfile bool
+	}{
+		{name: "vod default", liveStream: false, lowMemoryProfile: false},
+		{name: "live hls", liveStream: true, lowMemoryProfile: false},
+		{name: "vod low memory", liveStream: false, lowMemoryProfile: true},
+		{name: "live split screen", liveStream: true, lowMemoryProfile: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := appleOpenRequestFromBackend(player.BackendOpenRequest{
+				URL:              "http://example.test/live.m3u8",
+				LiveStream:       tc.liveStream,
+				LowMemoryProfile: tc.lowMemoryProfile,
+			})
+			if got.LiveStream != tc.liveStream {
+				t.Fatalf("LiveStream = %v, want %v", got.LiveStream, tc.liveStream)
+			}
+			if got.LowMemoryProfile != tc.lowMemoryProfile {
+				t.Fatalf("LowMemoryProfile = %v, want %v", got.LowMemoryProfile, tc.lowMemoryProfile)
+			}
+		})
 	}
 }
 

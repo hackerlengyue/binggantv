@@ -128,6 +128,13 @@ func listRow(root ui.Element, it ListItem, p ListProps) {
 			ui.Animate(listTransition),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				isActive := active()
+				if p.Active != nil {
+					if isActive {
+						row.Current(ui.CurrentItem)
+					} else {
+						row.Current(ui.CurrentNone)
+					}
+				}
 				attrs := []s.Attr{}
 				switch {
 				case it.Disabled:
@@ -174,14 +181,14 @@ func listRow(root ui.Element, it ListItem, p ListProps) {
 						}
 						return s.Regular
 					}),
-				)
+				).TooltipTruncated()
 				if it.Description != "" {
 					ui.Text(it.Description).Style(
 						s.SingleLine(true),
 						s.FontSize(12),
 						s.LineHeight(1.4),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-					)
+					).TooltipTruncated()
 				}
 			})
 			if it.Extra != "" {
@@ -215,8 +222,10 @@ func listRow(root ui.Element, it ListItem, p ListProps) {
 					s.AlignSelf(s.Start),
 					s.Width(lerp(width, sq)),
 					s.Gap(lerp(12, 0)),
-					s.Margin(0, 0, 0, lerp(0, (rail-sq)/2)),
-					s.Padding(6, lerp(pad, 0), 6, lerp(pad, (sq-glyph)/2)),
+					s.MarginStart(lerp(0, (rail-sq)/2)),
+					s.PaddingY(6),
+					s.PaddingStart(lerp(pad, (sq-glyph)/2)),
+					s.PaddingEnd(lerp(pad, 0)),
 				)
 			}))
 		}
@@ -227,7 +236,7 @@ func listRow(root ui.Element, it ListItem, p ListProps) {
 			}, func() {
 				ui.Row().Style(
 					s.Position(s.Absolute),
-					s.Right(8),
+					s.InsetEnd(8),
 					s.Top(0),
 					s.Bottom(0),
 					s.Gap(4),

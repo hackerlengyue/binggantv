@@ -259,6 +259,26 @@ func (p LookBackProgram) CatchupURL(ch model.Channel, cfgCatchup, cfgCatchupSour
 	return p.catchupURLAt(ch, cfgCatchup, cfgCatchupSource, time.Now(), replacePLTVWithTVOD)
 }
 
+const maxCatchupRetentionDays = 36500
+
+// CatchupRetentionDays returns the positive catchup retention window in days
+// advertised by ch[source.KeyCatchupDays] (e.g. Xtream tv_archive_duration or
+// M3U catchup-days), or 0 when unset or invalid.
+func CatchupRetentionDays(ch model.Channel) int {
+	raw := strings.TrimSpace(ch[source.KeyCatchupDays])
+	if raw == "" {
+		return 0
+	}
+	days, err := strconv.Atoi(raw)
+	if err != nil || days <= 0 {
+		return 0
+	}
+	if days > maxCatchupRetentionDays {
+		return maxCatchupRetentionDays
+	}
+	return days
+}
+
 func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, now time.Time, replacePLTVWithTVOD bool) (string, bool) {
 	start, end := p.Start, p.End
 	baseURL := ch.URL()
@@ -266,6 +286,12 @@ func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSo
 	switch mode {
 	case "none", "disabled", "off":
 		return "", false
+	}
+	if days := CatchupRetentionDays(ch); days > 0 && !start.IsZero() && !now.IsZero() {
+		cutoff := now.Add(-time.Duration(days) * 24 * time.Hour)
+		if start.Before(cutoff) {
+			return "", false
+		}
 	}
 
 	hasEnd := !end.IsZero() && end.After(start)

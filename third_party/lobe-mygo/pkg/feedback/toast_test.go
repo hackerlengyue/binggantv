@@ -1,6 +1,7 @@
 package feedback
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -168,5 +169,69 @@ func TestToastPlacementLeft(t *testing.T) {
 	}
 	if root.X != 16 {
 		t.Errorf("left toast at x %v, want 16", root.X)
+	}
+}
+
+func TestToastLoadingTurns(t *testing.T) {
+	a := &toastApp{}
+	tt := toastTester(t, a)
+	a.show(t, tt, ToastProps{Title: "Loading", Type: ToastLoading, Timeout: -1})
+	tt.Advance(time.Second)
+	before := tt.Image()
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if string(before.Pix) == string(tt.Image().Pix) {
+		t.Error("the loading icon did not turn in 250 ms")
+	}
+}
+
+func TestToastLongTextKeepsCloseInBounds(t *testing.T) {
+	for name, o := range map[string]ToastProps{
+		"title":       {Title: "https://example.com/" + strings.Repeat("a", 120), Timeout: -1},
+		"description": {Description: "/Users/someone/" + strings.Repeat("a", 160), Timeout: -1},
+	} {
+		a := &toastApp{}
+		tt := toastTester(t, a)
+		a.show(t, tt, o)
+		tt.Advance(time.Second)
+		root, ok := tt.AccessByRole(ui.RoleStatus, "")
+		if !ok {
+			t.Fatalf("%s: no toast", name)
+		}
+		closeInfo, ok := tt.AccessByRole(ui.RoleButton, "Close")
+		if !ok {
+			t.Fatalf("%s: no Close button", name)
+		}
+		if end, edge := closeInfo.Bounds.X+closeInfo.Bounds.W, root.Bounds.X+root.Bounds.W; end > edge {
+			t.Errorf("%s: Close ends at %v, past the toast's end %v", name, end, edge)
+		}
+		tt.ClickAt(ui.Point{X: closeInfo.Bounds.X + closeInfo.Bounds.W/2, Y: closeInfo.Bounds.Y + closeInfo.Bounds.H/2})
+		tt.Advance(time.Second)
+		tt.Frame()
+		if _, ok := tt.AccessByRole(ui.RoleStatus, ""); ok {
+			t.Errorf("%s: Close did not close the toast", name)
+		}
+	}
+}
+
+func TestToastDescriptionOnlyNamesItsStatus(t *testing.T) {
+	a := &toastApp{}
+	tt := toastTester(t, a)
+	a.show(t, tt, ToastProps{Description: "Your draft is safe.", Timeout: -1})
+	tt.Advance(time.Second)
+	if _, ok := tt.AccessByRole(ui.RoleStatus, "Your draft is safe."); !ok {
+		t.Error("a description-only toast leaves its status unnamed")
+	}
+}
+
+func TestShowToastTypeOutOfRange(t *testing.T) {
+	for _, typ := range []ToastType{ToastType(99), ToastType(-1)} {
+		a := &toastApp{}
+		tt := toastTester(t, a)
+		a.show(t, tt, ToastProps{Title: "Fine", Type: typ, Timeout: -1})
+		tt.Advance(time.Second)
+		if !tt.HasText("Fine") {
+			t.Errorf("type %d: the toast did not show", typ)
+		}
 	}
 }

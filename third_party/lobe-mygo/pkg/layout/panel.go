@@ -249,6 +249,7 @@ func panelToggle(p DraggablePanelProps, expanded *ui.Signal[bool], rootHover, to
 		}
 		return l10n.TextOf(c, "panelExpand")
 	})
+	b.Expanded(expanded.Get)
 	b.OnHover(toggleHover.Set)
 	b.OnClick(func() { expanded.Set(!expanded.Peek()) })
 
@@ -258,11 +259,12 @@ func panelToggle(p DraggablePanelProps, expanded *ui.Signal[bool], rootHover, to
 		}
 		return 0
 	}, seamFade)
+	b.PassThrough(func() bool { return shown.Get() == 0 && !b.FocusVisible() })
 	b.Style(s.Opacity(shown.Get))
 
 	b.Children(func() {
 		ui.DynamicOn(func() bool { return expanded.Get() }, func(open bool) {
-			ui.Icon(collapseIcon(p.Placement, open)).Style(s.FontSize(12))
+			ui.Icon(collapseIcon(p.Placement, open)).IgnoreInput(true).Style(s.FontSize(12))
 		})
 	})
 }

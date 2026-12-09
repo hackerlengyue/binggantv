@@ -540,3 +540,150 @@ func TestSniffedStreamCookieContext(t *testing.T) {
 		t.Fatalf("same-site ancestor CookieContext = (%q, %q, %v), want same-site non-opaque", page, frame, opaque)
 	}
 }
+
+func TestPlaybackOrigin(t *testing.T) {
+	t.Run("cross-origin verified top frame emits normalized origin", func(t *testing.T) {
+		raw := `[{"url":"https://cdn.example.net/live/stream.m3u8","top":true}]`
+		streams := ParseSniffedJSON(raw, "https://user:pass@Player.Example.com:443/watch/1?foo=bar#frag", "", "")
+		if len(streams) != 1 {
+			t.Fatalf("parsed %d streams, want 1", len(streams))
+		}
+		if got := streams[0].PlaybackOrigin(); got != "https://player.example.com" {
+			t.Fatalf("PlaybackOrigin() = %q, want %q", got, "https://player.example.com")
+		}
+	})
+
+	t.Run("preserves non-default port", func(t *testing.T) {
+		raw := `[{"url":"https://cdn.example.net/live/stream.m3u8","top":true}]`
+		streams := ParseSniffedJSON(raw, "https://player.example.com:8443/watch", "", "")
+		if len(streams) != 1 {
+			t.Fatalf("parsed %d streams, want 1", len(streams))
+		}
+		if got := streams[0].PlaybackOrigin(); got != "https://player.example.com:8443" {
+			t.Fatalf("PlaybackOrigin() = %q, want %q", got, "https://player.example.com:8443")
+		}
+	})
+
+	t.Run("same-origin stream omits redundant origin", func(t *testing.T) {
+		raw := `[{"url":"https://player.example.com/hls/live.m3u8","top":true}]`
+		streams := ParseSniffedJSON(raw, "https://player.example.com/watch", "", "")
+		if len(streams) != 1 {
+			t.Fatalf("parsed %d streams, want 1", len(streams))
+		}
+		if got := streams[0].PlaybackOrigin(); got != "" {
+			t.Fatalf("PlaybackOrigin() = %q, want empty for same-origin stream", got)
+		}
+	})
+
+	t.Run("no-referrer omits Referer while preserving verified cross-origin Origin", func(t *testing.T) {
+		raw := `[{"url":"https://cdn.example.net/live.m3u8","top":true,"refPolicy":"no-referrer"}]`
+		streams := ParseSniffedJSON(raw, "https://player.example.com/watch", "", "")
+		if len(streams) != 1 {
+			t.Fatalf("parsed %d streams, want 1", len(streams))
+		}
+		ref, _ := streams[0].PlaybackContext()
+		if ref != "" {
+			t.Fatalf("PlaybackContext() referer = %q, want empty under no-referrer", ref)
+		}
+		if got := streams[0].PlaybackOrigin(); got != "https://player.example.com" {
+			t.Fatalf("PlaybackOrigin() = %q, want %q under no-referrer", got, "https://player.example.com")
+		}
+	})
+
+	t.Run("opaque or unverified iframe emits empty origin", func(t *testing.T) {
+		unverified := ParseSniffedJSON(
+			`[{"url":"https://cdn.example.net/live.m3u8","frame":"f1"}]`,
+			"https://player.example.com/watch", "", "",
+		)
+		if len(unverified) != 1 {
+			t.Fatalf("parsed %d unverified streams, want 1", len(unverified))
+		}
+		if got := unverified[0].PlaybackOrigin(); got != "" {
+			t.Fatalf("unverified iframe PlaybackOrigin() = %q, want empty", got)
+		}
+
+		opaqueAnc := ParseSniffedJSON(
+			`[{"url":"https://cdn.example.net/live.m3u8","frame":"f2","frameOrigin":"https://embed.example.com","frameAncestors":["null"]}]`,
+			"https://player.example.com/watch", "", "",
+		)
+		if len(opaqueAnc) != 1 {
+			t.Fatalf("parsed %d opaque-ancestor streams, want 1", len(opaqueAnc))
+		}
+		if got := opaqueAnc[0].PlaybackOrigin(); got != "" {
+			t.Fatalf("opaque-ancestor iframe PlaybackOrigin() = %q, want empty", got)
+		}
+	})
+
+	t.Run("verified nested iframe inside cross-site intermediary retains Origin while keeping SameSite isolation", func(t *testing.T) {
+		nested := ParseSniffedJSON(
+			`[{"url":"https://cdn.example.net/live/stream.m3u8","frame":"f-nested","frameOrigin":"https://player.example.com","frameAncestors":["https://intermediary.other.test"]}]`,
+			"https://watch.site-a.example/page", "", "",
+		)
+		if len(nested) != 1 {
+			t.Fatalf("parsed %d nested streams, want 1", len(nested))
+		}
+		if got := nested[0].PlaybackOrigin(); got != "https://player.example.com" {
+			t.Fatalf("nested verified iframe PlaybackOrigin() = %q, want %q", got, "https://player.example.com")
+		}
+		if _, _, opaque := nested[0].CookieContext(); !opaque {
+			t.Fatal("nested iframe inside cross-site intermediary CookieContext() opaque = false, want true")
+		}
+	})
+
+	t.Run("preserves trailing dot in serialized Origin", func(t *testing.T) {
+		raw := `[{"url":"https://cdn.example.net/live/stream.m3u8","top":true}]`
+		for _, tc := range []struct {
+			page string
+			want string
+		}{
+			{"https://player.example.com./watch", "https://player.example.com."},
+			{"https://Player.Example.com.:443/watch", "https://player.example.com."},
+			{"http://Player.Example.com.:80/watch", "http://player.example.com."},
+			{"https://player.example.com.:8443/watch", "https://player.example.com.:8443"},
+		} {
+			streams := ParseSniffedJSON(raw, tc.page, "", "")
+			if len(streams) != 1 {
+				t.Fatalf("parsed %d streams for %q, want 1", len(streams), tc.page)
+			}
+			if got := streams[0].PlaybackOrigin(); got != tc.want {
+				t.Fatalf("PlaybackOrigin() for %q = %q, want %q", tc.page, got, tc.want)
+			}
+		}
+
+		// Double trailing dot is an invalid DNS host and must be rejected.
+		bad := SniffedStream{
+			URL:     "https://cdn.example.net/live/stream.m3u8",
+			Referer: "https://player.example.com../watch",
+		}
+		if got := bad.PlaybackOrigin(); got != "" {
+			t.Fatalf("PlaybackOrigin() for invalid double trailing dot = %q, want empty", got)
+		}
+	})
+
+	t.Run("blocked SSRF loopback target emits neither Referer nor Origin", func(t *testing.T) {
+		s := SniffedStream{
+			URL:         "http://127.0.0.1:8080/live.m3u8",
+			Referer:     "https://player.example.com/watch",
+			pageOrigin:  "https://player.example.com",
+			frameOrigin: "https://player.example.com",
+		}
+		if ref, _ := s.PlaybackContext(); ref != "" {
+			t.Fatalf("PlaybackContext() referer = %q, want empty for blocked loopback target", ref)
+		}
+		if got := s.PlaybackOrigin(); got != "" {
+			t.Fatalf("PlaybackOrigin() = %q, want empty for blocked loopback target", got)
+		}
+	})
+
+	t.Run("rejects file scheme and control characters", func(t *testing.T) {
+		for _, bad := range []SniffedStream{
+			{URL: "https://cdn.example.net/live.m3u8", Referer: "file:///tmp/player.html"},
+			{URL: "https://cdn.example.net/live.m3u8", Referer: "null"},
+			{URL: "https://cdn.example.net/live.m3u8", Referer: "https://evil.example\r\nX-Injected: 1/watch"},
+		} {
+			if got := bad.PlaybackOrigin(); got != "" {
+				t.Fatalf("PlaybackOrigin() for %q = %q, want empty", bad.Referer, got)
+			}
+		}
+	})
+}

@@ -447,7 +447,7 @@ func (a *app) mountShareLinkDialog(w *windowSignals, sm *shareModalSignals) {
 						Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(10, 12)).
 						Children(func() {
 							layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-								ui.Text(func() string { return i18n.IsolateDisplayPath(sm.url.Get()) }).
+									ui.Text(func() string { return i18n.IsolateDisplayPathForLocale(string(lang), sm.url.Get()) }).
 									Style(s.FontSize(12), a9PrimaryTextStyle())
 							}).Style(s.Width(s.Fill), s.MaxHeight(108))
 						})
@@ -507,11 +507,11 @@ func (a *app) mountDeepLinkConfirmDialog(w *windowSignals, sm *shareModalSignals
 					Children(func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 							ui.Text(func() string {
-								return i18n.TForLang(lang, "目标地址：") + i18n.IsolateDisplayPath(sm.dlURL.Get())
+								return i18n.TForLang(lang, "目标地址：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlURL.Get())
 							}).Style(s.FontSize(12), a9PrimaryTextStyle())
 							ui.Show(func() bool { return sm.dlProxy.Get() != "" }, func() {
 								ui.Text(func() string {
-									line := i18n.TForLang(lang, "专用代理：") + i18n.IsolateDisplayPath(sm.dlProxy.Get())
+									line := i18n.TForLang(lang, "专用代理：") + i18n.IsolateDisplayPathForLocale(string(lang), sm.dlProxy.Get())
 									if model.ShareURLHasEmbeddedSecrets(a.deepLinkPendingProxy()) {
 										line += " " + i18n.TForLang(lang, "（包含代理认证凭据，已隐藏）")
 									}
@@ -552,6 +552,7 @@ func (a *app) deepLinkPendingProxy() string {
 func (a *app) renderShareLinkModal() {
 	a.mountWindowUI(windowMain, func(w *windowSignals) {
 		applyAPTVTheme(w, false)
+		ui.Current().Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) }))
 		a.mountShareLinkModal(w)
 	})()
 }

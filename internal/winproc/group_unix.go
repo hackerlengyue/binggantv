@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,7 +138,7 @@ func runSupervisedProcessGroupSupervisor() int {
 
 	ownerCh := make(chan ownerStartResult, 1)
 	go func() {
-		exe, err := os.Executable()
+		exe, err := supervisorExecutablePath()
 		if err != nil {
 			ownerCh <- ownerStartResult{err: err}
 			return
@@ -687,8 +688,25 @@ func validateSupervisedCleanupDirFile(dir string) (string, *os.File, error) {
 // directly so ownerPID stays kernel-pinned in the supervisor's child table
 // across parent SIGKILL, owner SIGKILL, and owner SIGSTOP until the supervisor
 // finishes SIGTERM -> grace -> SIGKILL and calls owner.Wait().
+const linuxProcSelfExe = "/proc/self/exe"
+
+func supervisorExecutablePath() (string, error) {
+	return supervisorExecutablePathWith(runtime.GOOS, unix.Access, os.Executable)
+}
+
+func supervisorExecutablePathWith(
+	goos string,
+	access func(string, uint32) error,
+	fallback func() (string, error),
+) (string, error) {
+	if goos == "linux" && access != nil && access(linuxProcSelfExe, unix.X_OK) == nil {
+		return linuxProcSelfExe, nil
+	}
+	return fallback()
+}
+
 func startProcessGroupSupervisor(cleanupDir string, dirFile *os.File, grace time.Duration) (*groupSupervisor, error) {
-	exe, err := os.Executable()
+	exe, err := supervisorExecutablePath()
 	if err != nil {
 		return nil, err
 	}

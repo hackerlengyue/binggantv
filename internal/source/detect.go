@@ -26,7 +26,6 @@ import (
 	"unsafe"
 
 	"github.com/MoeForge/moego/regexp"
-	"github.com/egoist/mygo/netproxy"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 
@@ -1447,9 +1446,10 @@ var noProxyEnvSpellings = [...]string{
 const httpProxyProbe = "http://proxy-probe.invalid/"
 const httpsProxyProbe = "https://proxy-probe.invalid/"
 
-// nativeSystemProxy resolves OS-level proxy settings via MyGo's native desktop proxy resolver
-// (macOS CFNetwork, Windows WinHTTP, Linux GIO/libproxy). Overridden only in unit tests.
-var nativeSystemProxy = netproxy.Proxy
+// nativeSystemProxy resolves OS-level proxy settings via the full-URL CFNetwork resolver on
+// macOS and MyGo's native desktop proxy resolver (Windows WinHTTP, Linux GIO/libproxy) elsewhere.
+// Overridden only in unit tests.
+var nativeSystemProxy = defaultNativeSystemProxy
 
 func hasAnyProxyEnv() bool {
 	if hasStandardProxyEnv() {

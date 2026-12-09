@@ -29,6 +29,10 @@ import (
 type MediaCatalogResult struct {
 	Items      []model.Channel
 	Categories []string
+	// Incomplete is true when pagination stopped at a safety cap before
+	// exhausting the items reported by the portal.
+	Incomplete bool
+	TotalCount int
 }
 
 // SeriesItem represents one TV show / series entry in an Xtream or Stalker catalog.
@@ -53,6 +57,10 @@ type SeriesItem struct {
 type SeriesCatalogResult struct {
 	Items      []SeriesItem
 	Categories []string
+	// Incomplete is true when pagination stopped at a safety cap before
+	// exhausting the items reported by the portal.
+	Incomplete bool
+	TotalCount int
 }
 
 // SeriesEpisode represents one playable episode inside a season.
@@ -73,12 +81,25 @@ type SeriesSeason struct {
 	Name         string
 	Cover        string
 	Episodes     []SeriesEpisode
+	// Incomplete is true when episode pagination for this season stopped at a
+	// safety cap before exhausting the items reported by the portal.
+	Incomplete bool
+	TotalCount int
 }
 
 // SeriesInfoResult holds the on-demand season and episode listing for a series.
 type SeriesInfoResult struct {
 	Series  SeriesItem
 	Seasons []SeriesSeason
+	// Incomplete is true when season or episode pagination stopped at a safety
+	// cap before exhausting the items reported by the portal.
+	Incomplete bool
+	// SeasonsIncomplete is true when the season list itself is incomplete (for
+	// example, season pagination stopped early, hit the season cap, or omitted a
+	// failed/empty incomplete season), as opposed to only individual seasons
+	// having truncated episode lists.
+	SeasonsIncomplete bool
+	TotalCount        int
 }
 
 // allowedXtreamContainerExts enumerates safe alphanumeric media extensions for
@@ -158,6 +179,7 @@ func FetchXtreamVOD(ctx context.Context, client *http.Client, cfg *model.Config)
 	if err != nil {
 		return nil, err
 	}
+	defer xc.CloseIdleConnections()
 	return xc.FetchVOD(ctx)
 }
 
@@ -167,6 +189,7 @@ func FetchXtreamSeries(ctx context.Context, client *http.Client, cfg *model.Conf
 	if err != nil {
 		return nil, err
 	}
+	defer xc.CloseIdleConnections()
 	return xc.FetchSeries(ctx)
 }
 
@@ -176,6 +199,7 @@ func FetchXtreamSeriesInfo(ctx context.Context, client *http.Client, cfg *model.
 	if err != nil {
 		return nil, err
 	}
+	defer xc.CloseIdleConnections()
 	return xc.FetchSeriesInfo(ctx, seriesID)
 }
 

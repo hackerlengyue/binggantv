@@ -50,6 +50,7 @@ func Switch(on *ui.Signal[bool], p SwitchProps) ui.Element {
 		s.Padding(2),
 		s.Radius(100),
 		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 		switchTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			if on.Get() {

@@ -133,3 +133,49 @@ func TestAlertTextIsNotSelectableByDefault(t *testing.T) {
 		t.Error("a plain alert offered to copy its text")
 	}
 }
+
+func TestAlertRoleByType(t *testing.T) {
+	for _, c := range []struct {
+		typ  AlertType
+		role ui.AccessRole
+	}{
+		{Info, ui.RoleStatus}, {Success, ui.RoleStatus}, {Secondary, ui.RoleStatus},
+		{Warning, ui.RoleAlert}, {Error, ui.RoleAlert},
+	} {
+		tt := alertTester(t, "Saved", AlertProps{Type: c.typ})
+		if _, ok := tt.AccessByRole(c.role, ""); !ok {
+			t.Errorf("type %v: no live region of role %v", c.typ, c.role)
+		}
+	}
+}
+
+func TestAlertCloseButtonMirrorsRightToLeft(t *testing.T) {
+	for _, c := range []struct {
+		dir  ui.Direction
+		name string
+	}{{ui.LeftToRight, "left to right"}, {ui.RightToLeft, "right to left"}} {
+		tt := alertTester(t, "Saved", AlertProps{Closed: ui.NewSignal(false)})
+		tt.SetDirection(c.dir)
+		tt.Frame()
+		root, ok := tt.AccessByRole(ui.RoleStatus, "")
+		if !ok {
+			t.Fatalf("%s: no alert", c.name)
+		}
+		closeInfo, ok := tt.AccessByRole(ui.RoleButton, "Close")
+		if !ok {
+			t.Fatalf("%s: no Close button", c.name)
+		}
+		// 12 DIPs of padding the 32 DIP button pulls 4 DIPs back into, at
+		// whichever side the line ends.
+		var inset float32
+		if c.dir == ui.LeftToRight {
+			inset = root.Bounds.X + root.Bounds.W - (closeInfo.Bounds.X + closeInfo.Bounds.W)
+		} else {
+			inset = closeInfo.Bounds.X - root.Bounds.X
+		}
+		if inset != 8 {
+			t.Errorf("%s: Close sits %v DIPs from the alert's end, want 8 (alert %+v, close %+v)",
+				c.name, inset, root.Bounds, closeInfo.Bounds)
+		}
+	}
+}

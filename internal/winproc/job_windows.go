@@ -92,7 +92,15 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		}
 		return optionalJobFallbackRelease(cmd), nil
 	}
-	release := sync.OnceFunc(func() { _ = windows.CloseHandle(job) })
+	var closeOnce sync.Once
+	var closeErr error
+	closeJob := func() error {
+		closeOnce.Do(func() {
+			closeErr = windows.CloseHandle(job)
+		})
+		return closeErr
+	}
+	release := func() { _ = closeJob() }
 
 	origAttrs := cmd.SysProcAttr
 	var attrs syscall.SysProcAttr
@@ -106,6 +114,7 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 	// not race assignment, thread resumption or reaping a failed start.
 	startDone := make(chan struct{})
 	runCancel := false
+	jobAssigned := false
 	origCancel := cmd.Cancel
 	if origCancel != nil {
 		cmd.Cancel = func() error {
@@ -113,7 +122,7 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 			if !runCancel {
 				return os.ErrProcessDone
 			}
-			return origCancel()
+			return cancelInJob(cmd.Process, jobAssigned, processHasExited, closeJob, origCancel)
 		}
 	}
 	if err := cmd.Start(); err != nil {
@@ -124,7 +133,6 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		return nil, err
 	}
 	var setupErr error
-	jobAssigned := false
 	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
 		process := windows.Handle(handle)
 		if err := windows.AssignProcessToJobObject(job, process); err != nil {
@@ -143,6 +151,7 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		release()
 		killErr := cmd.Process.Kill()
 		runCancel = killErr != nil && !errors.Is(killErr, os.ErrProcessDone)
+		jobAssigned = false
 		close(startDone)
 		_ = cmd.Wait()
 		return nil, err
@@ -153,6 +162,37 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		return optionalJobFallbackRelease(cmd), nil
 	}
 	return release, nil
+}
+
+func cancelInJob(
+	process *os.Process,
+	jobAssigned bool,
+	hasExited func(*os.Process) bool,
+	closeJob func() error,
+	origCancel func() error,
+) error {
+	if !jobAssigned {
+		return origCancel()
+	}
+	if hasExited(process) {
+		_ = closeJob()
+		return os.ErrProcessDone
+	}
+	return closeJob()
+}
+
+func processHasExited(process *os.Process) bool {
+	if process == nil {
+		return true
+	}
+	exited := false
+	if err := process.WithHandle(func(handle uintptr) {
+		status, waitErr := windows.WaitForSingleObject(windows.Handle(handle), 0)
+		exited = waitErr == nil && status == windows.WAIT_OBJECT_0
+	}); err != nil {
+		return errors.Is(err, os.ErrProcessDone)
+	}
+	return exited
 }
 
 // optionalJobFallbackRelease is the process-tree guard of last resort when the

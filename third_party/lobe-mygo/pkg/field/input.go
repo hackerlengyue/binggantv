@@ -76,6 +76,11 @@ func Input(value *ui.Signal[string], p InputProps) *ui.TextInputElement {
 		root.Style(fieldSurface(p.Size, p.Variant, invalid, in.Focused))
 		affix(p.Suffix)
 	})
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 && !in.FocusWithin() {
+			in.Focus()
+		}
+	})
 	return in
 }
 
@@ -107,6 +112,11 @@ func TextArea(value *ui.Signal[string], p TextAreaProps) *ui.TextAreaElement {
 		area.FocusRing(false)
 		area.Style(s.Width(s.Fill), s.Grow(1), s.MinWidth(0), placeholderColor())
 		root.Style(fieldSurface(theme.Middle, p.Variant, invalid, func() bool { return area != nil && area.Focused() }))
+	})
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 && !area.FocusWithin() {
+			area.Focus()
+		}
 	})
 	return area
 }

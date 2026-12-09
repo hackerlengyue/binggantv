@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode"
@@ -808,8 +809,31 @@ func T(setting, zhHans string) string {
 }
 
 // Tf translates a zh-Hans format string, then applies fmt.Sprintf with args.
+// When formatting into an RTL template that already uses explicit UAX #9 bidi
+// isolates, string arguments are sanitized so untrusted values cannot close,
+// override, or break out of the template's enclosing isolates while legitimate
+// balanced isolates (such as IsolateDisplayPath) pass through intact.
 func Tf(setting, zhHansFormat string, args ...any) string {
-	return fmt.Sprintf(T(setting, zhHansFormat), args...)
+	idx := resolveLanguageIndex(setting)
+	tmpl := tForIndex(idx, zhHansFormat)
+	if IsRTL(indexToLang[idx]) && len(args) > 0 && containsBidiIsolateOpener(tmpl) {
+		args = sanitizeIsolatedFormatArgs(args)
+	}
+	return fmt.Sprintf(tmpl, args...)
+}
+
+const sniffHTTPStatusDetailPrefix = "服务器返回异常状态码 HTTP "
+
+// TranslateSniffDetail translates a SniffOutcome.Detail string into the
+// requested language, handling dynamic HTTP status details emitted by the
+// sniffer as "服务器返回异常状态码 HTTP <status>" alongside static detail keys.
+func TranslateSniffDetail(setting, detail string) string {
+	if rest, ok := strings.CutPrefix(detail, sniffHTTPStatusDetailPrefix); ok {
+		if code, err := strconv.Atoi(rest); err == nil && code >= 100 && code <= 599 && strconv.Itoa(code) == rest {
+			return Tf(setting, "服务器返回异常状态码 HTTP %d", code)
+		}
+	}
+	return T(setting, detail)
 }
 
 func dictLookup(lang Lang, key string) (string, bool) {

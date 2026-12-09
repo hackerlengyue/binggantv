@@ -2,6 +2,7 @@ package display
 
 import (
 	"testing"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -121,5 +122,42 @@ func TestTagClosable(t *testing.T) {
 	}
 	if h.tt.HasText("Beta") {
 		t.Error("tag still shown after closing")
+	}
+}
+
+func TestTagTruncatedTooltipAndReactiveLocale(t *testing.T) {
+	longLabel := "Very Long Channel Group Name That Gets Truncated"
+	builds := 0
+	tt := testkit.NewTester(t, func() {
+		builds++
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Tag(longLabel, TagProps{Closable: true}).Style(s.MaxWidth(80))
+		})
+	}, 300, 120)
+	if builds != 1 {
+		t.Fatalf("initial builds = %d, want 1", builds)
+	}
+
+	// Hover clipped text and wait for tooltip delay to reveal full text.
+	r, ok := tt.Find(longLabel)
+	if !ok {
+		t.Fatalf("truncated tag text not found; texts %q", tt.Texts())
+	}
+	tt.MoveTo(r.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); !ok {
+		t.Errorf("expected TooltipTruncated tooltip with %q; access=%+v", longLabel, tt.AccessAll())
+	}
+
+	// Switching locale updates the close button label reactively without remounting the view.
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if builds != 1 {
+		t.Errorf("SetLocale caused %d view builds, want 1 (reactive l10n.Bind)", builds)
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, "关闭"); !ok {
+		t.Errorf("close button label did not update to Chinese; access=%+v", tt.AccessAll())
 	}
 }

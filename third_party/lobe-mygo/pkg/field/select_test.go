@@ -1,7 +1,9 @@
 package field
 
 import (
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +182,139 @@ func TestSelectPlaceholderTextAndDisabledWhen(t *testing.T) {
 	tt.Advance(time.Second)
 	if tt.HasText("Alpha") {
 		t.Error("a disabled select opened")
+	}
+}
+
+func TestSelectPopupMatchesTriggerWidthAfterResize(t *testing.T) {
+	v := ui.NewSignal("gpt")
+	boxWidth := ui.NewSignal(float32(200))
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Column().Style(s.Width(boxWidth)).Children(func() {
+				Select(v, SelectProps{
+					Options: []SelectOption{
+						{Value: "gpt", Label: "GPT-5"},
+						{Value: "claude", Label: "Claude"},
+					},
+				}).Style(s.Width(s.Fill))
+			})
+		})
+	}, 500, 300)
+
+	// Open popup at initial 200 DIP width, then resize while open (200 -> 360 -> 120)
+	// so the test exercises MatchWidth reactively on an open popup.
+	if err := tt.Click("GPT-5"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	assertPopupWidth := func(want float32) {
+		t.Helper()
+		popup, ok := tt.AccessByRole(ui.RoleList, "")
+		if !ok {
+			t.Fatalf("popup list not found at width %v", want)
+		}
+		if math.Abs(float64(popup.Bounds.W-want)) > 1 {
+			t.Errorf("open popup width = %v, want %v", popup.Bounds.W, want)
+		}
+	}
+	assertPopupWidth(200)
+
+	boxWidth.Set(360)
+	tt.Advance(time.Second)
+	tt.Frame()
+	assertPopupWidth(360)
+
+	boxWidth.Set(120)
+	tt.Advance(time.Second)
+	tt.Frame()
+	assertPopupWidth(120)
+}
+
+func TestSelectTooltipTruncated(t *testing.T) {
+	longLabel := "Extremely long model name that definitely overflows a narrow select"
+	shortLabel := "Short"
+	v := ui.NewSignal("long")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Select(v, SelectProps{
+				Options: []SelectOption{
+					{Value: "long", Label: longLabel},
+					{Value: "short", Label: shortLabel},
+				},
+			}).Style(s.Width(120))
+		})
+	}, 400, 300)
+
+	// Truncated trigger text shows tooltip on hover.
+	trRect, ok := tt.Find(longLabel)
+	if !ok {
+		t.Fatal("trigger text not found")
+	}
+	tt.MoveTo(trRect.Center())
+	tt.Advance(time.Second)
+	if n := strings.Count(strings.Join(tt.Texts(), "\n"), longLabel); n != 2 {
+		t.Fatalf("truncated trigger text shown %d times on hover, want 2 (with tooltip): %q", n, tt.Texts())
+	}
+	tt.MoveTo(ui.Point{X: 390, Y: 290})
+	tt.Advance(time.Second)
+
+	// Open popup: hovering clipped option does NOT spawn a tooltip and a single
+	// Escape immediately closes the Select popup.
+	if err := tt.Click(longLabel); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	// Find the option row for longLabel (below the trigger).
+	shortRect, ok := tt.Find(shortLabel)
+	if !ok {
+		t.Fatal("short option not found in popup")
+	}
+	// Long option is directly above short option in the popup.
+	tt.MoveTo(ui.Point{X: shortRect.X + 20, Y: shortRect.Y - 24})
+	tt.Advance(time.Second)
+	tt.Frame()
+	// Trigger (1) + popup option (1) = 2 occurrences (no tooltip).
+	if n := strings.Count(strings.Join(tt.Texts(), "\n"), longLabel); n != 2 {
+		t.Fatalf("truncated option text shown %d times on hover, want 2 (trigger + option, no tooltip): %q", n, tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); ok {
+		t.Fatalf("unexpected tooltip on clipped select option; access=%+v", tt.AccessAll())
+	}
+
+	// A single Escape immediately closes the open Select popup.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if tt.HasText(shortLabel) {
+		t.Fatalf("single Escape while hovering clipped option did not close Select popup: %q", tt.Texts())
+	}
+
+	// Re-open popup, choose short option, and verify trigger text does not show a tooltip when not truncated.
+	if err := tt.Click(longLabel); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	shortRect, ok = tt.Find(shortLabel)
+	if !ok {
+		t.Fatal("short option not found after re-opening popup")
+	}
+	tt.ClickAt(shortRect.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	shortTrigger, ok := tt.Find(shortLabel)
+	if !ok {
+		t.Fatal("short trigger text not found")
+	}
+	tt.MoveTo(shortTrigger.Center())
+	tt.Advance(time.Second)
+	if n := strings.Count(strings.Join(tt.Texts(), "\n"), shortLabel); n != 1 {
+		t.Fatalf("non-truncated trigger text shown %d times on hover, want 1 (no tooltip): %q", n, tt.Texts())
 	}
 }

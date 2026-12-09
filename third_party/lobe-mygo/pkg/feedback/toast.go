@@ -48,11 +48,16 @@ func ShowToast(o ToastProps) string {
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
+	// A Type outside the names, as one made from a number, is the default.
+	typ := ""
+	if o.Type >= 0 && int(o.Type) < len(toastTypeNames) {
+		typ = toastTypeNames[o.Type]
+	}
 	return ui.Current().AddToast(ui.Toast{
 		ID:          o.ID,
 		Title:       o.Title,
 		Description: o.Description,
-		Type:        toastTypeNames[o.Type],
+		Type:        typ,
 		Timeout:     timeout,
 		Action:      o.Action,
 		OnAction:    o.OnAction,
@@ -110,6 +115,11 @@ func ToastHost(p ToastHostProps) ui.Element {
 // toast builds one of ToastHost's toasts.
 func toast(t ui.ToastParts, top bool) {
 	root := t.Root
+	if t.Title == "" && t.Description != "" {
+		// MyGo names the status by its title, which a toast showing only a
+		// description lacks: name it by that.
+		root.Label(t.Description)
+	}
 	root.Style(
 		s.Width(toastWidth),
 		s.MaxWidth(s.Percent(100)),
@@ -129,18 +139,23 @@ func toast(t ui.ToastParts, top bool) {
 	root.Children(func() {
 		ui.Row().Style(s.Gap(12), s.Padding(12, 16), s.Align(s.Start), s.NoShrink(true)).Children(func() {
 			ui.Row().Style(s.Height(21), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-				ui.Icon(toastGlyph(t.Type)).Style(
+				glyph := ui.Icon(toastGlyph(t.Type)).Style(
 					s.FontSize(18),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(toastTone(tk, t.Type)) }),
 				)
+				if t.Type == "loading" {
+					// A loader that turns, resting as the desktop asks for less motion.
+					turn := ui.Loop(time.Second, ui.Linear)
+					glyph.Style(s.Rotate(func() float32 { return turn.Get() * 360 }))
+				}
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 				ui.Row().Style(s.Gap(8), s.Align(s.Start)).Children(func() {
 					switch {
 					case t.Title != "":
-						ui.Text(t.Title).Style(s.FontWeight(s.Medium), s.LineHeight(1.5), s.Grow(1))
+						ui.Text(t.Title).Style(s.FontWeight(s.Medium), s.LineHeight(1.5), s.Grow(1), s.Shrink(1), s.MinWidth(0))
 					default:
-						ui.Text(t.Description).Style(s.LineHeight(1.5), s.Grow(1))
+						ui.Text(t.Description).Style(s.LineHeight(1.5), s.Grow(1), s.Shrink(1), s.MinWidth(0))
 					}
 					close := t.CloseButton()
 					close.Label(l10n.Bind("close"))
@@ -166,6 +181,7 @@ func toast(t ui.ToastParts, top bool) {
 						s.FontSize(13),
 						s.LineHeight(1.5),
 						s.Margin(4, 0, 0, 0),
+						s.MinWidth(0),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
 					)
 				}

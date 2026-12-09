@@ -57,15 +57,15 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 			Client:       client,
 			OutputFormat: outputFormat,
 		}
+		defer xc.CloseIdleConnections()
 		res, err = xc.FetchLive(ctx)
 	case model.ConfigTypeStalker:
-		sc := &StalkerClient{
-			PortalURL: cfg.RemoteURL,
-			MAC:       cfg.Password, // Reused per APTV schema
-			Headers:   cfg.Headers,
-			Client:    client,
+		var sc *StalkerClient
+		sc, err = NewStalkerClientForConfig(client, cfg)
+		if err == nil {
+			defer sc.guardedCache.closeIdle()
+			res, err = sc.FetchLive(ctx)
 		}
-		res, err = sc.FetchLive(ctx)
 	default:
 		return &model.SourceError{Kind: model.ErrKindValidation, Detail: "暂不支持刷新该配置类型：" + string(cfg.Type)}
 	}

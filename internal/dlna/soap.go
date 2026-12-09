@@ -1241,9 +1241,28 @@ type PositionInfo struct {
 
 // MediaInfo is the active media summary reported by AVTransport GetMediaInfo.
 type MediaInfo struct {
-	MediaDuration time.Duration
-	CurrentURI    string
-	NextURI       string
+	NrTracks        int
+	MediaDuration   time.Duration
+	CurrentURI      string
+	NextURI         string
+	nrTracksInvalid bool
+}
+
+type positionTrackInfo struct {
+	PositionInfo
+	track        int
+	trackInvalid bool
+}
+
+const (
+	upnpErrorSeekModeNotSupported = 710
+	seekUnitRelTime               = "REL_TIME"
+	seekUnitAbsTime               = "ABS_TIME"
+)
+
+func isSOAPFaultCode(err error, code int) bool {
+	var fault *SOAPFault
+	return errors.As(err, &fault) && fault.Code == code
 }
 
 type soapHTTPError struct {
@@ -1343,10 +1362,14 @@ func (c *Client) Seek(ctx context.Context, controlURL string, target time.Durati
 // SeekWithService targets a device advertising a specific AVTransport service
 // version.
 func (c *Client) SeekWithService(ctx context.Context, controlURL, serviceType string, target time.Duration) error {
+	return c.seekWithServiceUnit(ctx, controlURL, serviceType, seekUnitRelTime, target)
+}
+
+func (c *Client) seekWithServiceUnit(ctx context.Context, controlURL, serviceType, unit string, target time.Duration) error {
 	if target < 0 {
 		return fmt.Errorf("seek position must be non-negative")
 	}
-	return c.transportService(ctx, controlURL, serviceType, "Seek", "<Unit>REL_TIME</Unit>"+soapArgument("Target", formatUPnPTime(target)))
+	return c.transportService(ctx, controlURL, serviceType, "Seek", soapArgument("Unit", unit)+soapArgument("Target", formatUPnPTime(target)))
 }
 
 func (c *Client) GetPositionInfo(ctx context.Context, controlURL string) (PositionInfo, error) {
@@ -1356,22 +1379,35 @@ func (c *Client) GetPositionInfo(ctx context.Context, controlURL string) (Positi
 // GetPositionInfoWithService targets a device advertising a specific
 // AVTransport service version.
 func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, serviceType string) (PositionInfo, error) {
-	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
+	info, err := c.getPositionTrackInfoWithService(ctx, controlURL, serviceType)
 	if err != nil {
 		return PositionInfo{}, err
 	}
+	return info.PositionInfo, nil
+}
+
+func (c *Client) getPositionTrackInfoWithService(ctx context.Context, controlURL, serviceType string) (positionTrackInfo, error) {
+	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
+	if err != nil {
+		return positionTrackInfo{}, err
+	}
 	if message.Inner == "" {
-		return PositionInfo{}, fmt.Errorf("GetPositionInfo response has no position information")
+		return positionTrackInfo{}, fmt.Errorf("GetPositionInfo response has no position information")
 	}
 	duration, err := parseOptionalUPnPTime(message.childText("TrackDuration"))
 	if err != nil {
-		return PositionInfo{}, fmt.Errorf("invalid TrackDuration: %w", err)
+		return positionTrackInfo{}, fmt.Errorf("invalid TrackDuration: %w", err)
 	}
 	position, err := parseOptionalUPnPTime(message.childText("RelTime"))
 	if err != nil {
-		return PositionInfo{}, fmt.Errorf("invalid RelTime: %w", err)
+		return positionTrackInfo{}, fmt.Errorf("invalid RelTime: %w", err)
 	}
-	return PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: message.childText("TrackURI")}, nil
+	track, trackInvalid := parseOptionalUPnPUInt(message.childText("Track"))
+	return positionTrackInfo{
+		PositionInfo: PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: message.childText("TrackURI")},
+		track:        track,
+		trackInvalid: trackInvalid,
+	}, nil
 }
 
 func (c *Client) GetMediaInfo(ctx context.Context, controlURL string) (MediaInfo, error) {
@@ -1392,10 +1428,13 @@ func (c *Client) GetMediaInfoWithService(ctx context.Context, controlURL, servic
 	if err != nil {
 		return MediaInfo{}, fmt.Errorf("invalid MediaDuration: %w", err)
 	}
+	nrTracks, nrTracksInvalid := parseOptionalUPnPUInt(message.childText("NrTracks"))
 	return MediaInfo{
-		MediaDuration: duration,
-		CurrentURI:    message.childText("CurrentURI"),
-		NextURI:       message.childText("NextURI"),
+		NrTracks:        nrTracks,
+		MediaDuration:   duration,
+		CurrentURI:      message.childText("CurrentURI"),
+		NextURI:         message.childText("NextURI"),
+		nrTracksInvalid: nrTracksInvalid,
 	}, nil
 }
 
@@ -1588,6 +1627,18 @@ func parseOptionalUPnPTime(value string) (time.Duration, error) {
 		return 0, nil
 	}
 	return parseUPnPTime(value)
+}
+
+func parseOptionalUPnPUInt(value string) (int, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "NOT_IMPLEMENTED" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(value, 10, 31)
+	if err != nil {
+		return 0, true
+	}
+	return int(n), false
 }
 
 func parseUPnPTime(value string) (time.Duration, error) {

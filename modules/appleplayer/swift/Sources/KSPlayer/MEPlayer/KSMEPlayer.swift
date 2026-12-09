@@ -347,6 +347,16 @@ extension KSMEPlayer: MEPlayerDelegate {
     }
 
     @MainActor
+    func setVideoOutputForTesting(_ output: (VideoOutput & UIView)?) {
+        videoOutput = output
+    }
+
+    @MainActor
+    func applyLoadingStateForTesting(_ loadingState: LoadingState) {
+        updateLoadingState(loadingState)
+    }
+
+    @MainActor
     private func updateLoadingState(_ loadingState: LoadingState) {
         if loadingState.isEndOfFile {
             playableTime = duration
@@ -392,11 +402,10 @@ extension KSMEPlayer: MEPlayerDelegate {
                 }
             }
         } else {
-            // For VOD/files, show a preview frame immediately while buffering.
-            // For live streams, wait until playback is ready and A/V PTS are
-            // aligned so the first frame does not appear early and jitter/freeze
-            // for ~1 s while waiting for audio or B-frame reordering.
-            if loadingState.isFirst, !options.isLiveStream, playbackState != .seeking, !hasPendingPreview {
+            // Render the very first decoded video frame immediately for both
+            // VOD and live streams so channel zapping shows the first IDR frame
+            // without holding a black screen while the forward buffer fills.
+            if loadingState.isFirst, playbackState != .seeking, !hasPendingPreview {
                 if videoOutput?.pixelBuffer == nil {
                     videoOutput?.readNextFrame()
                 }

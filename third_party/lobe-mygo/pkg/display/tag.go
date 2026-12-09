@@ -114,11 +114,12 @@ func Tag[L ui.StringValue](label L, p TagProps) ui.Element {
 		if p.Icon != nil {
 			ui.Icon(p.Icon)
 		}
-		ui.Text(label).Style(s.SingleLine(true))
+		ui.Text(label).Style(s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
 		if p.Closable {
-			closeButton := ui.ButtonBase().Label(l10n.Text("close"))
+			closeButton := ui.ButtonBase().Label(l10n.Bind("close"))
 			closeButton.Style(
 				s.Cursor(s.CursorPointer),
+				s.Disabled(s.Cursor(s.CursorNotAllowed)),
 				theme.Style(func(tk *theme.Tokens) s.Attr {
 					return s.Of(s.TextColor(tk.Icon), s.Hover(s.TextColor(tk.TextHeading)))
 				}),

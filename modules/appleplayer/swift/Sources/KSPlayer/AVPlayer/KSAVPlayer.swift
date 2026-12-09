@@ -154,8 +154,8 @@ public class KSAVPlayer {
     private var screenshotOutput: (item: AVPlayerItem, output: AVPlayerItemVideoOutput)?
     private var options: KSOptions {
         didSet {
-            player.currentItem?.preferredForwardBufferDuration = options.preferredForwardBufferDuration
-            cancellable = options.$preferredForwardBufferDuration.sink { [weak self] newValue in
+            player.currentItem?.preferredForwardBufferDuration = options.avPlayerForwardBufferDuration
+            cancellable = options.$avPlayerForwardBufferDuration.sink { [weak self] newValue in
                 self?.player.currentItem?.preferredForwardBufferDuration = newValue
             }
         }
@@ -177,6 +177,8 @@ public class KSAVPlayer {
     private var loopStatusObservation: NSKeyValueObservation?
     private var handoffSeekableObservation: NSKeyValueObservation?
     private var handoffSeekableFallbackTask: Task<Void, Never>?
+    private var readyItemLoadTask: Task<Void, Never>?
+    private var readyItemLoadGeneration: UInt64 = 0
     private struct PendingLooperHandoff {
         let token: UInt64
         weak var item: AVPlayerItem?
@@ -206,6 +208,7 @@ public class KSAVPlayer {
     /// Test hook to intercept main-actor execution of `timeControlStatus` /
     /// `reasonForWaitingToPlay` KVO handlers.
     private nonisolated let timeControlDispatchHook = OSAllocatedUnfairLock<((@escaping @MainActor () -> Void) -> Void)?>(initialState: nil)
+    private nonisolated let itemObserverDispatchHook = OSAllocatedUnfairLock<((@escaping @MainActor () -> Void) -> Void)?>(initialState: nil)
     private var mediaPlayerTracks = [AVMediaPlayerTrack]()
     private var alternateAudioTracks = [AVMediaSelectionTrack]()
     private var alternateSubtitleTracks = [AVMediaSelectionTrack]()
@@ -263,6 +266,7 @@ public class KSAVPlayer {
     private var volumeBoostLoad: Task<Void, Never>?
     public private(set) var supportsSoftwareGain = false
     public var onSoftwareGainReady: (() -> Void)?
+    public var onTracksReady: (() -> Void)?
     public var softwareGain: Float {
         get { volumeBoostGain?.value ?? 1 }
         set { volumeBoostGain?.value = newValue }
@@ -405,8 +409,16 @@ public class KSAVPlayer {
         itemObservation = player.observe(\.currentItem) { [weak self] player, _ in
             let item = player.currentItem
             runOnMainThread { [weak self] in
-                guard let self, self.player.currentItem === item else { return }
-                self.observer(playerItem: item)
+                guard let self else { return }
+                let work: @MainActor () -> Void = { [weak self] in
+                    guard let self, self.player.currentItem === item else { return }
+                    self.observer(playerItem: item)
+                }
+                if let hook = self.itemObserverDispatchHook.withLock({ $0 }) {
+                    hook(work)
+                } else {
+                    work()
+                }
             }
         }
         // The system PiP window (and Control Center) drive AVQueuePlayer
@@ -441,10 +453,15 @@ public class KSAVPlayer {
         timeControlDispatchHook.withLock { $0 = hook }
     }
 
+    func setItemObserverDispatchForTesting(_ hook: ((@escaping @MainActor () -> Void) -> Void)?) {
+        itemObserverDispatchHook.withLock { $0 = hook }
+    }
+
     deinit {
         // deinit is nonisolated: invalidate directly instead of calling the
         // main-actor helper. NSKeyValueObservation.invalidate is thread-safe.
         volumeBoostLoad?.cancel()
+        readyItemLoadTask?.cancel()
         itemObservation?.invalidate()
         timeControlObservation?.invalidate()
         reasonForWaitingObservation?.invalidate()
@@ -697,18 +714,35 @@ extension KSAVPlayer {
 
     private func updateStatus(item: AVPlayerItem) {
         if item.status == .readyToPlay {
-            Task { [weak self] in
-                let legibleGroup = try? await item.asset.loadMediaSelectionGroup(for: .legible)
-                guard let self, self.player.currentItem === item, item.status == .readyToPlay else { return }
-                self.updateReadyItem(item, legibleGroup: legibleGroup)
+            readyItemLoadTask?.cancel()
+            readyItemLoadGeneration &+= 1
+            let generation = readyItemLoadGeneration
+            readyItemLoadTask = Task { [weak self] in
+                async let audibleGroup = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+                async let legibleGroup = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+                let (audible, legible) = await (audibleGroup, legibleGroup)
+                guard !Task.isCancelled,
+                      let self,
+                      self.readyItemLoadGeneration == generation,
+                      self.player.currentItem === item,
+                      item.status == .readyToPlay else { return }
+                self.readyItemLoadTask = nil
+                self.updateReadyItem(item, audibleGroup: audible, legibleGroup: legible)
             }
         } else if item.status == .failed {
+            readyItemLoadTask?.cancel()
+            readyItemLoadTask = nil
+            readyItemLoadGeneration &+= 1
             clearPendingLooperHandoff(settleUserSeekWith: false)
             error = item.error ?? Self.fallbackPlaybackError
         }
     }
 
-    private func updateReadyItem(_ item: AVPlayerItem, legibleGroup: AVMediaSelectionGroup?) {
+    private func updateReadyItem(
+        _ item: AVPlayerItem,
+        audibleGroup: AVMediaSelectionGroup?,
+        legibleGroup: AVMediaSelectionGroup?
+    ) {
         options.findTime = CACurrentMediaTime()
         let itemTracks = item.tracks
         let hasLegibleSubtitles = !(legibleGroup?.options.filter(\.isPlayable).isEmpty ?? true)
@@ -735,7 +769,7 @@ extension KSAVPlayer {
                 }
             }
         }
-        configureAudioTracks(item: item)
+        configureAudioTracks(item: item, group: audibleGroup)
         configureSubtitleTracks(item: item, group: legibleGroup)
         configuredItem = item
         let playableVideo = mediaPlayerTracks.first {
@@ -762,6 +796,7 @@ extension KSAVPlayer {
         updateBufferState(item: item)
         updatePlayableDuration(item: item)
         isReadyToPlay = true
+        onTracksReady?()
         completeLooperHandoffIfNeeded(for: item)
     }
 
@@ -778,13 +813,13 @@ extension KSAVPlayer {
         return Double(bitRate) * duration / 8
     }
 
-    private func configureAudioTracks(item: AVPlayerItem) {
+    private func configureAudioTracks(item: AVPlayerItem, group: AVMediaSelectionGroup?) {
         let audioTracks = mediaPlayerTracks.filter { $0.mediaType == .audio }
         alternateAudioTracks.removeAll()
         // An HLS variant usually exposes only its current audio stream in
         // item.tracks. The audible group describes the renditions it can switch to.
         if audioTracks.count <= 1,
-           let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+           let group,
            let tracks = AVMediaSelectionTrack.audioRenditions(item: item, group: group) {
             alternateAudioTracks = tracks
         } else {
@@ -928,7 +963,7 @@ extension KSAVPlayer {
         if let peakBitRate = options.preferredPeakBitRate {
             playerItem.preferredPeakBitRate = peakBitRate
         }
-        playerItem.preferredForwardBufferDuration = options.preferredForwardBufferDuration
+        playerItem.preferredForwardBufferDuration = options.avPlayerForwardBufferDuration
         return playerItem
     }
 
@@ -1228,6 +1263,28 @@ extension KSAVPlayer {
         }
     }
 
+    static func bufferingProgressPercent(
+        loadedTime: TimeInterval,
+        itemPreferredForwardBufferDuration: TimeInterval,
+        optionsPreferredForwardBufferDuration: TimeInterval
+    ) -> Int {
+        guard loadedTime.isFinite, loadedTime > 0 else { return 0 }
+        let targetBuffer: TimeInterval
+        if itemPreferredForwardBufferDuration.isFinite, itemPreferredForwardBufferDuration > 0 {
+            targetBuffer = itemPreferredForwardBufferDuration
+        } else if optionsPreferredForwardBufferDuration.isFinite, optionsPreferredForwardBufferDuration > 0 {
+            targetBuffer = max(optionsPreferredForwardBufferDuration, 0.5)
+        } else {
+            targetBuffer = 0.5
+        }
+        guard targetBuffer.isFinite, targetBuffer > 0 else { return 0 }
+        let percent = loadedTime * 100 / targetBuffer
+        guard percent.isFinite else {
+            return percent > 0 ? 100 : 0
+        }
+        return Int(min(max(percent, 0), 100))
+    }
+
     func updatePlayableDuration(item: AVPlayerItem) {
         let duration = item.duration.seconds
         let currentTime = item.currentTime()
@@ -1242,14 +1299,19 @@ extension KSAVPlayer {
             playableTime = duration
             bufferingProgress = 100
         } else if let range = ranges.first(where: { CMTimeRangeContainsTime($0, time: currentTime) }) {
-            playableTime = range.end.seconds
-            guard playableTime > 0 else { return }
+            let rangeEnd = range.end.seconds
+            guard rangeEnd.isFinite, rangeEnd > 0 else { return }
+            playableTime = rangeEnd
             if duration.isFinite, duration > 0, playableTime >= duration {
                 bufferingProgress = 100
             } else {
                 let loadedTime = playableTime - currentPlaybackTime
-                guard loadedTime > 0 else { return }
-                bufferingProgress = Int(min(loadedTime * 100 / item.preferredForwardBufferDuration, 100))
+                guard loadedTime.isFinite, loadedTime > 0 else { return }
+                bufferingProgress = Self.bufferingProgressPercent(
+                    loadedTime: loadedTime,
+                    itemPreferredForwardBufferDuration: item.preferredForwardBufferDuration,
+                    optionsPreferredForwardBufferDuration: options.preferredForwardBufferDuration
+                )
             }
         } else {
             return
@@ -1418,6 +1480,9 @@ extension KSAVPlayer {
             detachScreenshotOutput()
         }
         removeItemObservers()
+        readyItemLoadTask?.cancel()
+        readyItemLoadTask = nil
+        readyItemLoadGeneration &+= 1
         if !isSwitchingFromLooper, pendingLooperHandoff?.item !== playerItem {
             clearPendingLooperHandoff(settleUserSeekWith: false)
         }
@@ -1425,6 +1490,7 @@ extension KSAVPlayer {
         waitingForBuffer = false
         observedUnderrun.withLock { $0 = false }
         configuredItem = nil
+        isReadyToPlay = false
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
         alternateSubtitleTracks.removeAll()
@@ -1866,6 +1932,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
 
     private func loadVolumeBoostTracks(for item: AVPlayerItem?) {
         volumeBoostLoad?.cancel()
+        readyItemLoadTask?.cancel()
         volumeBoostLoad = nil
         supportsSoftwareGain = false
         let ext = urlAsset.url.pathExtension.lowercased()
@@ -1984,6 +2051,9 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
         loadVolumeBoostTracks(for: nil)
+        readyItemLoadTask?.cancel()
+        readyItemLoadTask = nil
+        readyItemLoadGeneration &+= 1
         urlAsset.cancelLoading()
         // Detach synchronously: the currentItem KVO hop that would otherwise
         // remove these runs later on the main queue.
@@ -2078,11 +2148,18 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     }
 
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {
-        if mediaType == .audio, !alternateAudioTracks.isEmpty {
-            return alternateAudioTracks
+        guard let item = player.currentItem else { return [] }
+        if mediaType == .audio {
+            // Wait until configureAudioTracks finishes for this item before
+            // exposing tracks; otherwise a pre-observer item cutover would
+            // return the previous item's stale renditions/tracks.
+            guard configuredItem === item else { return [] }
+            if !alternateAudioTracks.isEmpty {
+                guard alternateAudioTracks.first?.item === item else { return [] }
+                return alternateAudioTracks
+            }
         }
         if mediaType == .subtitle {
-            guard let item = player.currentItem else { return [] }
             if alternateSubtitleTracks.first?.item === item {
                 return alternateSubtitleTracks
             }
@@ -2090,17 +2167,32 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             // exposing raw AVPlayerItemTracks, which use different IDs and flags.
             guard configuredItem === item else { return [] }
         }
-        if !mediaPlayerTracks.isEmpty {
+        if configuredItem === item, !mediaPlayerTracks.isEmpty {
             return mediaPlayerTracks.filter { $0.mediaType == mediaType }
         }
-        return player.currentItem?.tracks.filter { $0.assetTrack?.mediaType == mediaType }.map { AVMediaPlayerTrack(track: $0) } ?? []
+        if mediaType == .audio || mediaType == .subtitle {
+            return []
+        }
+        return item.tracks.filter { $0.assetTrack?.mediaType == mediaType }.map { AVMediaPlayerTrack(track: $0) }
     }
 
     public func select(track: some MediaPlayerTrack) {
-        guard let item = player.currentItem else { return }
+        _ = selectTrackIfCurrent(track, requireConfigured: false)
+    }
+
+    /// Applies `track` only if it belongs to `player.currentItem` (and, when
+    /// `requireConfigured` is true, that item has finished track configuration).
+    /// Returns `true` when the selection was actually applied, `false` if dropped.
+    @discardableResult
+    public func selectTrackIfCurrent(_ track: some MediaPlayerTrack, requireConfigured: Bool = true) -> Bool {
+        guard let item = player.currentItem else { return false }
+        if requireConfigured, configuredItem !== item {
+            return false
+        }
         if let rendition = track as? AVMediaSelectionTrack {
-            guard rendition.item === item else { return }
+            guard rendition.item === item else { return false }
             rendition.isEnabled = true
+            return true
         } else if let track = track as? AVMediaPlayerTrack, track.isPlayable,
                   item.tracks.contains(where: { $0 === track.itemTrack }) {
             for itemTrack in item.tracks where itemTrack.assetTrack?.mediaType == track.mediaType {
@@ -2109,7 +2201,9 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             if track.mediaType == .subtitle {
                 subtitleSelectionIntent = .itemTrack(track.trackID)
             }
+            return true
         }
+        return false
     }
 
     /// Source-scoped subtitle disable that always records the user's Off intent

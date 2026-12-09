@@ -70,6 +70,10 @@ type Backend struct {
 	nextSubID               uint64
 	lastReq                 player.BackendOpenRequest
 	rotation                rotationState // guarded by mu; property writes serialized by openMu
+	swTonemapUnsupported    bool             // sticky per Backend when libmpv lacks zscale/tonemap
+	swTonemapMon            swTonemapMonitor // continuous raw-HDR output persistence tracker while swTonemap is active
+	swTonemapResetGen       uint64           // incremented on every monitor reset to discard stale in-flight pollStats samples
+	nowFunc                 func() time.Time // optional clock override for deterministic tests; defaults to time.Now
 	videoTransformChanged   bool          // a control changed video transform since the last stats poll
 	lastError               string
 	pendingSiblingError     string
@@ -288,15 +292,23 @@ func (b *Backend) withHandle(fn func(handle uintptr)) {
 }
 
 func (b *Backend) setProp(name, value string) {
+	if rc, ran := b.trySetProp(name, value); ran && rc < 0 {
+		b.notePropFailure(name, rc)
+	}
+}
+
+func (b *Backend) trySetProp(name, value string) (int32, bool) {
 	n := cString(name)
 	v := cString(value)
+	var rc int32
+	var ran bool
 	b.withHandle(func(handle uintptr) {
-		if rc := b.lib.setPropertyString(handle, &n[0], &v[0]); rc < 0 {
-			b.notePropFailure(name, rc)
-		}
+		ran = true
+		rc = b.lib.setPropertyString(handle, &n[0], &v[0])
 	})
 	runtime.KeepAlive(n)
 	runtime.KeepAlive(v)
+	return rc, ran
 }
 
 // notePropFailure logs the first failure to set one property. mpv rejects some
@@ -357,6 +369,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	if err != nil {
 		return err
 	}
+	filename = canonicalizeRemoteScheme(filename)
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
 
@@ -392,6 +405,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.mu.Lock()
 	b.lastReq = req
 	b.rotation.reset()
+	b.resetSWTonemapMonitorLocked()
 	b.videoTransformChanged = false
 	b.lastError = ""
 	b.pendingSiblingError = ""
@@ -620,9 +634,17 @@ func (b *Backend) ownsOrReconcilePlaylistEntryLocked(entryID int64) bool {
 	return false
 }
 
+func (b *Backend) resetSWTonemapMonitorLocked() {
+	b.swTonemapMon.reset()
+	b.swTonemapResetGen++
+}
+
 func (b *Backend) Play() {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
+	b.mu.Lock()
+	b.resetSWTonemapMonitorLocked()
+	b.mu.Unlock()
 	b.setProp("pause", "no")
 	b.wakePoll()
 }
@@ -630,6 +652,9 @@ func (b *Backend) Play() {
 func (b *Backend) Pause() {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
+	b.mu.Lock()
+	b.resetSWTonemapMonitorLocked()
+	b.mu.Unlock()
 	b.setProp("pause", "yes")
 	b.wakePoll()
 }
@@ -647,6 +672,7 @@ func (b *Backend) Stop() {
 	b.mu.Lock()
 	b.stopped = true
 	b.rotation.reset()
+	b.resetSWTonemapMonitorLocked()
 	b.videoTransformChanged = false
 	b.loadSubmitted = false
 	b.sawBusy = false
@@ -694,6 +720,7 @@ func (b *Backend) Seek(posSec float64) {
 		b.endedPlaylistEntryID = 0
 	}
 	b.endedEOF = false
+	b.resetSWTonemapMonitorLocked()
 	b.mu.Unlock()
 	b.wakePoll()
 }
@@ -805,6 +832,7 @@ func (b *Backend) SetQualityEnhance(enabled bool) {
 	}
 	req.QualityEnhance = enabled
 	b.lastReq = req
+	b.resetSWTonemapMonitorLocked()
 	vf := b.rotation.applyFilterControl(req)
 	b.mu.Unlock()
 
@@ -824,6 +852,18 @@ func (b *Backend) applyVideoFilterPropsLocked(setRotateNo, setZoom bool, zoomVal
 		b.setProp("video-zoom", zoomValue)
 	}
 	b.setProp("vf", vf)
+}
+
+// applyVideoFilterPropsProbeTonemapLocked probes a vf chain containing the SW
+// HDR-to-SDR tone-map filters without logging on rejection. Returns false only
+// when libmpv actively rejected vf (rc < 0), signaling the caller to mark
+// swTonemapUnsupported and revert to the non-tonemapped chain.
+func (b *Backend) applyVideoFilterPropsProbeTonemapLocked(setRotateNo bool, vf string) bool {
+	if setRotateNo {
+		b.setProp("video-rotate", "no")
+	}
+	rc, ran := b.trySetProp("vf", vf)
+	return !ran || rc >= 0
 }
 
 func (b *Backend) SetFrameInterp(enabled bool) {
@@ -858,6 +898,7 @@ func (b *Backend) SetVideoTransform(t player.VideoTransform) {
 	req.VideoTransform = t
 	b.lastReq = req
 	b.videoTransformChanged = true
+	b.resetSWTonemapMonitorLocked()
 	needVideoRotateNo, vf := b.rotation.applyManualTransform(req)
 	b.mu.Unlock()
 
@@ -875,6 +916,7 @@ func (b *Backend) SetVideoColor(c player.VideoColor) {
 	req := b.lastReq
 	req.VideoColor = c
 	b.lastReq = req
+	b.resetSWTonemapMonitorLocked()
 	vf := b.rotation.applyFilterControl(req)
 	b.mu.Unlock()
 
@@ -1050,6 +1092,7 @@ func (b *Backend) Close() error {
 		b.closed = true
 		b.mu.Lock()
 		b.listeners = nil
+		b.resetSWTonemapMonitorLocked()
 		b.mu.Unlock()
 		b.apiMu.Unlock()
 		b.openMu.Unlock()
@@ -1414,15 +1457,27 @@ func (b *Backend) renderOneFrame(w, h int, loadSeq uint64, force bool) {
 	}
 }
 
-func (b *Backend) getFloat(names ...string) float64 {
+func (b *Backend) now() time.Time {
+	if b.nowFunc != nil {
+		return b.nowFunc()
+	}
+	return time.Now()
+}
+
+func (b *Backend) getOptionalFloat(names ...string) (float64, bool) {
 	for _, name := range names {
 		if raw, ok := b.getProp(name); ok {
 			if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && finiteFloat(v) {
-				return v
+				return v, true
 			}
 		}
 	}
-	return 0
+	return 0, false
+}
+
+func (b *Backend) getFloat(names ...string) float64 {
+	v, _ := b.getOptionalFloat(names...)
+	return v
 }
 
 func (b *Backend) getOptionalInt(name string) (int, bool) {
@@ -1530,6 +1585,8 @@ func (b *Backend) pollStats() {
 		awaitingBeforePoll := b.awaitingPlaylistSibling
 		req := b.lastReq
 		rotState := b.rotation
+		swTonemapUnsupported := b.swTonemapUnsupported
+		tonemapGen := b.swTonemapResetGen
 		mayReadEOF := b.playlistTrackingIncomplete() || !hasPlaylistSiblingEntries(b.activePlaylistEntries)
 		b.mu.Unlock()
 		b.openMu.Unlock()
@@ -1554,6 +1611,11 @@ func (b *Backend) pollStats() {
 		var siblingLoaded bool
 		var sampledRotation bool
 		var rotSample rotationSample
+		var outGamma string
+		var sampledOutGamma bool
+		var seeking bool
+		var rawPos float64
+		var hasPos bool
 		if sawBusy && !flags.IdleActive && lastErr == "" {
 			if awaitingBeforePoll {
 				playingID = b.playingPlaylistEntryID()
@@ -1564,13 +1626,14 @@ func (b *Backend) pollStats() {
 				// rather than the outgoing entry's cached values.
 				b.metadata.dirty |= staticMetadata
 			}
-			snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot {
+			snap = b.metadata.read(loadSeq, b.now(), func() player.BackendSnapshot {
 				s, sample := b.readStaticMetadataWithRotation(req, rotState.sourceRotate, rotState.filterOwnsSourceRotate)
 				sampledRotation = true
 				rotSample = sample
 				return s
 			}, func() (string, bool) { return b.getProp("track-list") })
-			snap.PositionSec = max(0.0, b.getFloat("time-pos", "playback-time"))
+			rawPos, hasPos = b.getOptionalFloat("time-pos", "playback-time")
+			snap.PositionSec = max(0.0, rawPos)
 			snap.DurationSec = max(0.0, b.getFloat("duration"))
 			snap.BufferingProgress = min(100.0, max(0.0, b.getFloat("cache-buffering-state")))
 			snap.FPS = max(0.0, b.getFloat("estimated-vf-fps", "container-fps"))
@@ -1587,6 +1650,10 @@ func (b *Backend) pollStats() {
 			flags.EOF = mayReadEOF && b.getBool("eof-reached")
 			flags.Width = snap.Width
 			flags.EverStarted = everStarted || loadedMedia
+			if rotState.swTonemap && !swTonemapUnsupported {
+				seeking = b.getBool("seeking")
+				outGamma, sampledOutGamma = b.getProp("video-out-params/gamma")
+			}
 		}
 		b.openMu.Lock()
 		confirmedSibling := false
@@ -1712,7 +1779,7 @@ func (b *Backend) pollStats() {
 		sawBusyBeforePoll := b.sawBusy
 		b.sawBusy = flags.SawBusy
 		b.everStarted = flags.EverStarted
-		now := time.Now()
+		now := b.now()
 		dtSec := 0.0
 		if !b.lastStatsAt.IsZero() {
 			dtSec = now.Sub(b.lastStatsAt).Seconds()
@@ -1728,6 +1795,7 @@ func (b *Backend) pollStats() {
 		snap.Error = b.lastError
 		var applyRotateNo bool
 		var applyVF bool
+		var probeTonemap bool
 		var staleRotationSample bool
 		var nextVF string
 		if sampledRotation {
@@ -1740,6 +1808,44 @@ func (b *Backend) pollStats() {
 				b.forceRender = true
 			}
 		}
+		if state != "failed" && !b.swTonemapUnsupported && !b.rotation.swTonemap && needsSWHDRTonemap(snap.DynamicRange, b.lastReq.LowMemoryProfile) {
+			b.rotation.swTonemap = true
+			b.resetSWTonemapMonitorLocked()
+			b.rotation.vfGen++
+			nextVF = b.rotation.effectiveFilterChain(b.lastReq)
+			applyVF = true
+			probeTonemap = true
+			b.metadata.dirty |= staticMetadata
+			b.forceRender = true
+		} else if b.rotation.swTonemap && snap.DynamicRange == string(player.DynamicRangeSDR) {
+			// Mid-stream HDR -> SDR transition: remove SW tone-mapping so SDR
+			// frames are not crushed through linear/PQ conversion.
+			b.rotation.swTonemap = false
+			b.resetSWTonemapMonitorLocked()
+			b.rotation.vfGen++
+			nextVF = b.rotation.effectiveFilterChain(b.lastReq)
+			applyVF = true
+			b.metadata.dirty |= staticMetadata
+			b.forceRender = true
+		} else if b.rotation.swTonemap && !b.swTonemapUnsupported {
+			activelyPresenting := state == "playing" && !flags.Pause && !flags.CoreIdle && !flags.PausedForCache && !flags.EOF && !seeking
+			if !activelyPresenting {
+				b.swTonemapMon.reset()
+			} else if sampledOutGamma && b.swTonemapResetGen == tonemapGen && b.swTonemapMon.observe(now, true, outGamma, rawPos, hasPos) {
+				// libmpv accepted vf synchronously (rc >= 0) but dropped or
+				// bypassed the lavfi graph asynchronously (e.g. FFmpeg lacks
+				// zscale), leaving raw PQ/HLG on the video output past the
+				// filter startup/flush grace window.
+				b.swTonemapUnsupported = true
+				b.resetSWTonemapMonitorLocked()
+				b.rotation.swTonemap = false
+				b.rotation.vfGen++
+				nextVF = b.rotation.effectiveFilterChain(b.lastReq)
+				applyVF = true
+				b.metadata.dirty |= staticMetadata
+				b.forceRender = true
+			}
+		}
 		renderReady := flags.SawBusy && snap.Width > 0 && snap.Height > 0 &&
 			(!sawBusyBeforePoll || b.snapshot.Width != snap.Width || b.snapshot.Height != snap.Height)
 		if renderReady {
@@ -1748,7 +1854,20 @@ func (b *Backend) pollStats() {
 		b.snapshot = snap
 		b.mu.Unlock()
 		if applyVF {
-			b.applyVideoFilterPropsLocked(applyRotateNo, false, "", nextVF)
+			if probeTonemap {
+				if !b.applyVideoFilterPropsProbeTonemapLocked(applyRotateNo, nextVF) {
+					b.mu.Lock()
+					b.swTonemapUnsupported = true
+					b.resetSWTonemapMonitorLocked()
+					b.rotation.swTonemap = false
+					b.rotation.vfGen++
+					fallbackVF := b.rotation.effectiveFilterChain(b.lastReq)
+					b.mu.Unlock()
+					b.setProp("vf", fallbackVF)
+				}
+			} else {
+				b.applyVideoFilterPropsLocked(applyRotateNo, false, "", nextVF)
+			}
 		}
 		b.openMu.Unlock()
 		// The initial frame callback may have arrived before its size was known.

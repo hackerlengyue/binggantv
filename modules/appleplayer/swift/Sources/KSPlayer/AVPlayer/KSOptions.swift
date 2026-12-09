@@ -18,6 +18,10 @@ open class KSOptions {
     /// 最低缓存视频时间
     @Published
     public var preferredForwardBufferDuration = KSOptions.preferredForwardBufferDuration
+    /// Forward buffer cap passed to AVPlayerItem.preferredForwardBufferDuration.
+    /// Zero lets AVFoundation manage ABR read-ahead automatically.
+    @Published
+    public var avPlayerForwardBufferDuration: TimeInterval = 0
     /// 最大缓存视频时间
     public var maxBufferDuration = KSOptions.maxBufferDuration
     /// 是否开启秒开
@@ -140,7 +144,8 @@ open class KSOptions {
     private var videoClockDelayCount = 0
 
     public internal(set) var formatName = ""
-    public internal(set) var isLiveStream = false
+    public var explicitLiveStream = false
+    public var isLiveStream = false
     public internal(set) var prepareTime = 0.0
     public internal(set) var dnsStartTime = 0.0
     public internal(set) var tcpStartTime = 0.0
@@ -362,11 +367,10 @@ open class KSOptions {
         let targetDuration: TimeInterval
         if isLiveStream {
             if isFirst {
-                // Hold ~0.65 s initial cushion on 1.0x real-time live streams so
-                // startup stays fast (~1.5-2 s) while holding enough decoded
-                // frames for B-frame sorting and live A/V PTS alignment.
+                // Fast initial live start under secondOpen (~150 ms / 3-4 frames);
+                // steady-state rebuffers (!isFirst) retain the 1.0-1.5 s cushion.
                 targetDuration = isSecondOpen
-                    ? min(preferredForwardBufferDuration, 0.65)
+                    ? min(preferredForwardBufferDuration, 0.15)
                     : preferredForwardBufferDuration
             } else if isSeek {
                 targetDuration = preferredForwardBufferDuration / 2
@@ -389,6 +393,13 @@ open class KSOptions {
             if capacity.isEndOfFile && capacity.packetCount == 0 {
                 return true
             }
+            // Do not let lagging IPTV audio packets hold back initial video
+            // playback; audio joins smoothly via clock sync once its first
+            // frame decodes. Audio-only streams (!hasVideoTrack) and mid-stream
+            // rebuffers (!isFirst) still gate on decoded audio frames.
+            if capacity.mediaType == .audio, isFirst, hasVideoTrack {
+                return true
+            }
             guard capacity.frameCount >= 2 else {
                 return false
             }
@@ -401,11 +412,7 @@ open class KSOptions {
             if isFirst || isSeek {
                 // 让纯音频能更快的打开
                 if capacity.mediaType == .audio {
-                    if isFirst {
-                        return true
-                    } else {
-                        return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
-                    }
+                    return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
                 }
                 if isSecondOpen {
                     if isFirst {

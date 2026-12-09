@@ -67,6 +67,7 @@ func StyleActionIcon(b ui.Element, svg *ui.SVG, p ActionIconProps) ui.Element {
 		s.Height(box),
 		s.Radius(radius),
 		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 		buttonTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			return actionIconAttrs(tk, p, actionIconActive(p))

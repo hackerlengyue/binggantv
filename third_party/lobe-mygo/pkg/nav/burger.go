@@ -34,6 +34,7 @@ type BurgerProps struct {
 // Burger is a mobile header's menu button: it opens a drawer of rows from the top while *opened
 // is true and turns into a close button.
 func Burger(opened *ui.Signal[bool], p BurgerProps) ui.Element {
+	c := ui.Current()
 	header := p.HeaderHeight
 	if header <= 0 {
 		header = 64
@@ -43,9 +44,9 @@ func Burger(opened *ui.Signal[bool], p BurgerProps) ui.Element {
 		Variant: p.Variant,
 		TitleText: func() string {
 			if opened.Get() {
-				return l10n.Text("menuClose")
+				return l10n.TextOf(c, "menuClose")
 			}
-			return l10n.Text("menuOpen")
+			return l10n.TextOf(c, "menuOpen")
 		},
 		IconSource: func() *ui.SVG {
 			if opened.Get() {
@@ -54,6 +55,7 @@ func Burger(opened *ui.Signal[bool], p BurgerProps) ui.Element {
 			return lucide.Menu()
 		},
 	})
+	toggle.Expanded(opened.Get)
 	toggle.OnClick(func() { opened.Set(!opened.Peek()) })
 	burgerPanel(opened, header, p)
 	return toggle
@@ -163,6 +165,14 @@ func burgerPanel(opened *ui.Signal[bool], header float32, p BurgerProps) {
 						return s.Of(s.Background(tk.BgContainer), s.TextColor(tk.Text))
 					}),
 				)
+				if p.Fullscreen {
+					panel.Modal().Role(ui.RoleDialog)
+				} else {
+					panel.Role(ui.RoleNavigation)
+				}
+				// Absorb pointer hit-testing on blank panel space so clicks inside
+				// the painted panel do not fall through to underlying page controls.
+				panel.OnHover(func(bool) {})
 				panel.OverlayShortcut(0, ui.KeyEscape, func() { opened.Set(false) })
 				if !p.Fullscreen {
 					panel.Style(s.Padding(8, 12))
@@ -184,7 +194,7 @@ func burgerContent(opened *ui.Signal[bool], header float32, p BurgerProps) {
 		).Children(func() {
 			closeButton := action.ActionIcon(lucide.X(), action.ActionIconProps{
 				Size:      p.Size,
-				TitleText: func() string { return l10n.Text("menuClose") },
+				TitleText: l10n.Bind("menuClose"),
 			})
 			closeButton.OnClick(func() { opened.Set(false) })
 		})

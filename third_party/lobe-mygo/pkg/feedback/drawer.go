@@ -43,16 +43,34 @@ func Drawer(open *ui.Signal[bool], p DrawerProps, content func()) {
 	d := motion.Drawer(p.Placement.side())
 	in := d.Animation
 	out := ui.Animation{Duration: d.ExitDuration, Ease: d.ExitEase}
-	present, shown := dialogShow(open, in, out)
+	// Where the panel waits off the edge: the way it comes in and goes out.
+	awayX, awayY := float32(100), float32(0)
+	switch p.Placement {
+	case Left:
+		awayX = -100
+	case Top:
+		awayX, awayY = 0, -100
+	case Bottom:
+		awayX, awayY = 0, 100
+	}
 
-	ui.DialogBase(present, func(backdrop, panel ui.Element) {
+	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		// The backdrop fades its own mask rather than the layer's opacity:
+		// the drawer keeps its own opacity while it slides out.
 		backdrop.Style(
 			s.Padding(0),
+			ui.Animate(&ui.Transition{Animation: in, ExitDuration: out.Duration, ExitEase: out.Ease, Colors: true}),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Background(tk.BgMask.Alpha(shown.Get()))
+				return s.Of(
+					s.Background(tk.BgMask),
+					// Opacity(1) takes away the fade DialogBase adds to the
+					// backdrop with the panel's Exit, which would fade the
+					// drawer with it.
+					s.Enter(s.Background(tk.BgMask.Alpha(0)), s.Opacity(1)),
+					s.Exit(s.Background(tk.BgMask.Alpha(0)), s.Opacity(1)),
+				)
 			}),
 		)
-		backdrop.IgnoreInput(func() bool { return !open.Get() })
 		switch p.Placement {
 		case Left:
 			backdrop.Style(s.Direction(s.Horizontal), s.Justify(s.Start), s.Align(s.Stretch))
@@ -68,18 +86,9 @@ func Drawer(open *ui.Signal[bool], p DrawerProps, content func()) {
 			panel.Style(s.Width(size), s.Height(s.Fill))
 		}
 		panel.Style(
-			s.Dynamic(func() s.Attr {
-				away := 100 * (1 - shown.Get())
-				switch p.Placement {
-				case Left:
-					return s.TranslatePercent(-away, 0)
-				case Top:
-					return s.TranslatePercent(0, -away)
-				case Bottom:
-					return s.TranslatePercent(0, away)
-				}
-				return s.TranslatePercent(away, 0)
-			}),
+			ui.Animate(&ui.Transition{Animation: in, ExitDuration: out.Duration, ExitEase: out.Ease, Pose: true}),
+			s.Enter(s.TranslatePercent(awayX, awayY)),
+			s.Exit(s.TranslatePercent(awayX, awayY)),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(
 					s.Background(tk.BgContainer),
@@ -88,6 +97,9 @@ func Drawer(open *ui.Signal[bool], p DrawerProps, content func()) {
 				)
 			}),
 		)
+		if p.Title != "" {
+			panel.Label(p.Title)
+		}
 		theme.Elevate(panel, theme.BoxShadowSecondary)
 
 		panel.Children(func() {

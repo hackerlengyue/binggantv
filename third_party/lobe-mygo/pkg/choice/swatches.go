@@ -46,6 +46,7 @@ func ColorSwatches(value *ui.Signal[s.Color], p ColorSwatchesProps) ui.Element {
 		return size / 2
 	}
 	swatches := p.Colors
+	active := ui.Current().WindowActive()
 	return ui.RadioGroup(func() {
 		for i, sw := range swatches {
 			sw := sw
@@ -69,7 +70,7 @@ func ColorSwatches(value *ui.Signal[s.Color], p ColorSwatchesProps) ui.Element {
 				theme.Style(func(tk *theme.Tokens) s.Attr {
 					radius := swatchRadius(tk)
 					attrs := []s.Attr{s.Radius(radius)}
-					if sw.Color.A == 0 {
+					if resolveSwatchColor(sw.Color, tk, active.Get()).A == 0 {
 						attrs = append(attrs, s.Background(tk.BgContainer), s.Overflow(s.Clip))
 					} else {
 						attrs = append(attrs, s.Background(sw.Color))
@@ -87,21 +88,26 @@ func ColorSwatches(value *ui.Signal[s.Color], p ColorSwatchesProps) ui.Element {
 				overlay.Tooltip(b, read, overlay.TooltipProps{})
 			}
 			b.Children(func() {
-				if sw.Color.A == 0 {
-					checkerboard(size / 2)
+				if sw.Color.A == 0 || sw.Color.Themed() {
+					checkerboard(size / 2).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						if resolveSwatchColor(sw.Color, tk, active.Get()).A == 0 {
+							return s.Opacity(1)
+						}
+						return s.Opacity(0)
+					}))
 				}
 				ui.Show(func() bool { return value.Get() == sw.Color }, func() {
 					ui.Icon(lucide.Check()).Style(
 						s.FontSize(14),
 						theme.Style(func(tk *theme.Tokens) s.Attr {
-							return s.TextColor(checkColor(sw.Color, tk))
+							return s.TextColor(checkColor(sw.Color, tk, active.Get()))
 						}),
 					)
 				})
 			})
 		}
 		if p.EnableColorPicker {
-			customPicker(value, p, size, swatchRadius)
+			customPicker(value, p, size, swatchRadius, active)
 		}
 	}).Style(
 		s.Direction(s.Horizontal),
@@ -110,7 +116,7 @@ func ColorSwatches(value *ui.Signal[s.Color], p ColorSwatchesProps) ui.Element {
 	)
 }
 
-func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32, radiusOf func(*theme.Tokens) float32) {
+func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32, radiusOf func(*theme.Tokens) float32, active ui.Reader[bool]) {
 	presets := make([]s.Color, len(p.Colors))
 	for i, sw := range p.Colors {
 		presets[i] = sw.Color
@@ -158,9 +164,12 @@ func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32,
 			}),
 		).Group()
 		chip.Children(func() {
-			ui.Show(func() bool { return value.Get().A < 255 }, func() {
-				checkerboard(4)
-			})
+			checkerboard(4).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				if resolveSwatchColor(value.Get(), tk, active.Get()).A < 255 {
+					return s.Opacity(1)
+				}
+				return s.Opacity(0)
+			}))
 			ui.Box().Style(
 				s.Position(s.Absolute),
 				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
@@ -175,7 +184,7 @@ func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32,
 				ui.Icon(lucide.Check()).Style(
 					s.FontSize(14),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.TextColor(checkColor(value.Get(), tk))
+						return s.TextColor(checkColor(value.Get(), tk, active.Get()))
 					}),
 					s.GroupHover(s.Opacity(0)),
 				)
@@ -190,7 +199,7 @@ func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32,
 					s.FontSize(12),
 					s.Opacity(0),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.TextColor(checkColor(value.Get(), tk))
+						return s.TextColor(checkColor(value.Get(), tk, active.Get()))
 					}),
 					s.GroupHover(s.Opacity(1)),
 				)
@@ -232,9 +241,36 @@ var hueTurn = []ui.GradientStop{
 	{Color: s.Hex("#f5222d"), At: 1},
 }
 
-func checkColor(bg s.Color, tk *theme.Tokens) s.Color {
+func resolveSwatchColor(bg s.Color, tk *theme.Tokens, active bool) s.Color {
+	if !bg.Themed() {
+		return bg
+	}
+	th := tk.Theme()
+	if !active && th.InactiveAccent.IsSet() {
+		a := th.Resolve(th.InactiveAccent)
+		sel := a
+		sel.A = th.Resolve(th.Selection).A
+		th.Accent, th.AccentHover, th.AccentPressed = a, a, a
+		th.Selection = sel
+	}
+	return th.Resolve(bg)
+}
+
+func checkColor(bg s.Color, tk *theme.Tokens, active bool) s.Color {
+	// Resolve symbolic colors (Palette, LightDark) first, including inactive
+	// accent dimming, so a LightDark(s.Transparent, ...) branch sees A == 0.
+	bg = resolveSwatchColor(bg, tk, active)
 	if bg.A == 0 {
 		return tk.Text.Alpha(0.33)
+	}
+	if bg.A < 255 {
+		a := float32(bg.A) / 255
+		inv := 1 - a
+		bg = s.RGB(
+			uint8(float32(bg.R)*a+float32(tk.BgLayout.R)*inv+0.5),
+			uint8(float32(bg.G)*a+float32(tk.BgLayout.G)*inv+0.5),
+			uint8(float32(bg.B)*a+float32(tk.BgLayout.B)*inv+0.5),
+		)
 	}
 	l := (0.2126*float32(bg.R) + 0.7152*float32(bg.G) + 0.0722*float32(bg.B)) / 255
 	if l > 0.6 {

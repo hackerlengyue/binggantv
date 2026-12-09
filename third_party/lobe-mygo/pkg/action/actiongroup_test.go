@@ -1,9 +1,11 @@
 package action
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -90,4 +92,72 @@ func TestActionGroupKeepsItsFormerName(t *testing.T) {
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Copy"); !ok {
 		t.Error("ActionIconGroup no longer shows its items")
 	}
+}
+
+func TestActionGroupTruncatesInNarrowRowAndKeepsIntrinsicWidth(t *testing.T) {
+	const longLabel = "Long action label that needs room"
+
+	t.Run("narrow_140_row", func(t *testing.T) {
+		var group ui.Element
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			ui.Row().Style(s.Width(140)).Children(func() {
+				group = ActionGroup(ActionGroupProps{
+					Items: []ActionGroupItem{{Key: "copy", Icon: lucide.Copy(), Label: "Copy"}},
+				}).Children(func() {
+					Button(longLabel, ButtonProps{}).Style(s.NoShrink(false), s.Shrink(1))
+				})
+			})
+		}, 400, 120)
+		tt.Frame()
+
+		gb := group.Bounds()
+		if gb.W > 140.5 {
+			t.Fatalf("ActionGroup width in 140-DIP row = %.2f, want <= 140", gb.W)
+		}
+		btn, ok := tt.AccessByRole(ui.RoleButton, longLabel)
+		if !ok {
+			t.Fatal("missing long-label button")
+		}
+		if btn.Bounds.X+btn.Bounds.W > 140.5 {
+			t.Fatalf("child button right edge = %.2f (bounds=%+v), want <= 140", btn.Bounds.X+btn.Bounds.W, btn.Bounds)
+		}
+		lblRect, ok := tt.Find(longLabel)
+		if !ok || lblRect.W <= 0 {
+			t.Fatalf("long label rect = %+v (ok=%v), want visible truncated width > 0", lblRect, ok)
+		}
+		tt.MoveTo(btn.Bounds.Center())
+		tt.Advance(time.Second)
+		tt.Frame()
+		if n := strings.Count(strings.Join(tt.Texts(), "\n"), longLabel); n != 2 {
+			t.Errorf("truncated ActionGroup button hover text count = %d, want 2 (label + tip): %q", n, tt.Texts())
+		}
+	})
+
+	t.Run("unconstrained_intrinsic_width_no_spurious_tooltip", func(t *testing.T) {
+		var group ui.Element
+		tt := testkit.NewTester(t, testkit.Centered(func() {
+			group = ActionGroup(ActionGroupProps{
+				Items: []ActionGroupItem{{Key: "copy", Icon: lucide.Copy(), Label: "Copy"}},
+			}).Children(func() {
+				Button(longLabel, ButtonProps{})
+			})
+		}), 500, 120)
+		tt.Frame()
+
+		gb := group.Bounds()
+		if gb.W < 200 {
+			t.Fatalf("unconstrained ActionGroup width = %.2f, want natural intrinsic width >= 200", gb.W)
+		}
+		btn, ok := tt.AccessByRole(ui.RoleButton, longLabel)
+		if !ok {
+			t.Fatal("missing long-label button")
+		}
+		tt.MoveTo(btn.Bounds.Center())
+		tt.Advance(time.Second)
+		tt.Frame()
+		if n := strings.Count(strings.Join(tt.Texts(), "\n"), longLabel); n != 1 {
+			t.Errorf("unconstrained ActionGroup button hover text count = %d, want 1 (no spurious tooltip): %q", n, tt.Texts())
+		}
+	})
 }

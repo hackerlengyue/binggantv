@@ -142,7 +142,7 @@ func TestEPGDayPillsFitNarrowViews(t *testing.T) {
 			view := newUITester(t, func() {
 				ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.Padding(0, 16, 0, 16)).Children(func() {
-						a.renderPlayerEPGDays(lobeTokens(), days, nil, todayKey, true)
+						a.renderPlayerEPGDays(days, nil, todayKey, true)
 					})
 				})
 			}, float32(width), 150)

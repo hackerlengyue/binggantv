@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/i18n"
@@ -434,9 +438,9 @@ func TestSplitPresetLoadResolvesLiveChannels(t *testing.T) {
 
 	s = a.splitState()
 	s.layoutMode = splitLayout2x1
-	loaded, missing := a.loadSplitPreset(s, preset)
-	if loaded != 2 || missing != 0 {
-		t.Fatalf("load = %d loaded / %d missing, want 2/0", loaded, missing)
+	loaded, missing, readFailed := a.loadSplitPreset(s, preset)
+	if loaded != 2 || missing != 0 || readFailed != 0 {
+		t.Fatalf("load = %d loaded / %d missing / %d readFailed, want 2/0/0", loaded, missing, readFailed)
 	}
 	if s.layoutMode != splitLayout3x2 {
 		t.Fatalf("layout = %q, want the preset's grid6", s.layoutMode)
@@ -453,9 +457,9 @@ func TestSplitPresetLoadResolvesLiveChannels(t *testing.T) {
 
 	// A deleted channel no longer resolves; the rest of the preset still loads.
 	cfg.Channels = nil
-	loaded, missing = a.loadSplitPreset(s, preset)
-	if loaded != 1 || missing != 1 {
-		t.Fatalf("partial load = %d loaded / %d missing, want 1/1", loaded, missing)
+	loaded, missing, readFailed = a.loadSplitPreset(s, preset)
+	if loaded != 1 || missing != 1 || readFailed != 0 {
+		t.Fatalf("partial load = %d loaded / %d missing / %d readFailed, want 1/1/0", loaded, missing, readFailed)
 	}
 	if s.slots[0].channel != nil {
 		t.Fatal("missing config channel must leave its slot empty")
@@ -830,8 +834,15 @@ func TestSplitDeletePresetReportsDeletedName(t *testing.T) {
 	s.presetMenuOpen = true
 	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
-	if view.Click("删除 首个预设") != nil || len(s.presets) != 1 || s.presets[0].Name != "下个预设" {
-		t.Fatalf("delete did not remove the first preset: %+v", s.presets)
+	if view.Click("删除 首个预设") != nil {
+		t.Fatalf("first delete click failed")
+	}
+	view.Frame()
+	if len(s.presets) != 2 {
+		t.Fatalf("first delete click must only arm confirmation, got %+v", s.presets)
+	}
+	if view.Click("再次点击确认删除 首个预设") != nil || len(s.presets) != 1 || s.presets[0].Name != "下个预设" {
+		t.Fatalf("second delete click did not remove the first preset: %+v", s.presets)
 	}
 	// The notice may still wait in the scoped queue or already show as a toast
 	// through the window's toast host, so accept either.
@@ -1030,10 +1041,10 @@ func TestSplitPresetReferencesBaseChannelAndFavoritedMedia(t *testing.T) {
 	slot.routes = append(slot.routes, route)
 	slot.activeRoute = 1
 	slot.streamURL = route.URL()
-	ref, ok := a.splitPresetRefForSlot(&slot, 0)
-	if !ok || ref.ConfigID != cfg.ID || ref.EntryID != base.EntryID() || ref.ChannelKey != base.Key() ||
+	ref, ok, err := a.splitPresetRefForSlot(&slot, 0)
+	if err != nil || !ok || ref.ConfigID != cfg.ID || ref.EntryID != base.EntryID() || ref.ChannelKey != base.Key() ||
 		ref.DisplayName != base.Name() || ref.Route != 1 {
-		t.Fatalf("alternate-route ref = %+v, ok=%t", ref, ok)
+		t.Fatalf("alternate-route ref = %+v, ok=%t, err=%v", ref, ok, err)
 	}
 	for _, media := range []string{"vod", "series"} {
 		t.Run(media, func(t *testing.T) {
@@ -1042,14 +1053,14 @@ func TestSplitPresetReferencesBaseChannelAndFavoritedMedia(t *testing.T) {
 			ch[model.KeyStalkerMediaType] = media
 			slot := splitPresetTestSlot(ch, cfg.ID, ch.Name(), false)
 			a.favorites = []model.Favorite{{Key: favorite.Key(), Channel: ch}}
-			ref, ok := a.splitPresetRefForSlot(&slot, 0)
-			got, configID, resolved := a.resolveSplitPresetSlot(ref)
-			if !ok || ref.ConfigID != "" || !resolved || configID != "" || got.Name() != ch.Name() {
-				t.Fatalf("favorite media ref = %+v, ok=%t, resolved=%t", ref, ok, resolved)
+			ref, ok, err := a.splitPresetRefForSlot(&slot, 0)
+			got, configID, resolved, resolveErr := a.resolveSplitPresetSlot(ref)
+			if err != nil || !ok || ref.ConfigID != "" || resolveErr != nil || !resolved || configID != "" || got.Name() != ch.Name() {
+				t.Fatalf("favorite media ref = %+v, ok=%t, err=%v, resolved=%t, resolveErr=%v", ref, ok, err, resolved, resolveErr)
 			}
 			a.favorites = nil
-			if _, ok := a.splitPresetRefForSlot(&slot, 0); ok {
-				t.Fatal("unfavorited media became a preset reference")
+			if _, ok, err := a.splitPresetRefForSlot(&slot, 0); err != nil || ok {
+				t.Fatalf("unfavorited media became a preset reference: ok=%t err=%v", ok, err)
 			}
 		})
 	}
@@ -1118,5 +1129,774 @@ func TestSplitPresetLoadDeduplicatesIDsNamesAndSlots(t *testing.T) {
 	}
 	if _, err := splitPresetValidateName("name\xff"); err != errSplitPresetNameInvalid {
 		t.Fatalf("invalid UTF-8 returned %v", err)
+	}
+}
+
+func TestSplitStalkerNativeTilesAndOriginCredentialScoping(t *testing.T) {
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"))
+	}))
+	t.Cleanup(cdnSrv.Close)
+
+	var portalSrv *httptest.Server
+	portalSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/same.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"))
+			return
+		}
+		action := r.URL.Query().Get("action")
+		w.Header().Set("Content-Type", "application/json")
+		switch action {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-split-1"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "create_link":
+			cmd := r.URL.Query().Get("cmd")
+			switch {
+			case strings.Contains(cmd, "cross"):
+				_, _ = fmt.Fprintf(w, `{"js":{"cmd":"ffrt %s/live/cross.m3u8"}}`, cdnSrv.URL)
+			case strings.Contains(cmd, "local"):
+				_, _ = w.Write([]byte(`{"js":{"cmd":"ffrt file:///etc/passwd"}}`))
+			default:
+				_, _ = fmt.Fprintf(w, `{"js":{"cmd":"ffrt %s/live/same.m3u8"}}`, portalSrv.URL)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(portalSrv.Close)
+
+	a := splitNativeTestApp(t)
+	a.relaySrv = player.NewRelayServer(false)
+	t.Cleanup(func() { _ = a.relaySrv.Close() })
+
+	disp := installSplitQueuedDispatcher(t, a)
+	fake := newFakeNativePlayerSurface("test-native")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) { return fake, nil })
+
+	cfg := &model.Config{
+		ID:        "cfg-stalker",
+		Title:     "Stalker Portal",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: portalSrv.URL + "/portal.php",
+		Password:  "00:1A:79:AA:BB:CC",
+		Headers: map[string]string{
+			"Authorization":   "Bearer secret-portal-token",
+			"Cookie":          "sid=portal-secret",
+			"Referer":         portalSrv.URL + "/portal.php",
+			"Connection":      "X-Portal-Secret",
+			"X-Portal-Secret": "do-not-leak",
+			"X-Safe-Header":   "allowed",
+		},
+	}
+	a.configs = []*model.Config{cfg}
+	a.configsByID = map[string]*model.Config{cfg.ID: cfg}
+
+	// 1. Cross-origin resolved Stalker target plays via native surface and strips portal credentials.
+	crossCh := model.Channel{
+		model.KeyName:       "Cross CDN Stalker",
+		model.KeyStalkerCmd: "ffrt /ch/cross",
+		model.KeyMediaMode:  "live",
+	}
+	crossCh.EnsureKey()
+	a.assignSplitSlotChannel(0, cfg.ID, crossCh)
+	disp.waitAndDrain(t, 2*time.Second)
+
+	s := a.splitState()
+	if s.slots[0].errMsg != "" || s.slots[0].nativeSurf != fake {
+		t.Fatalf("cross-origin Stalker slot did not open natively: err=%q surf=%v", s.slots[0].errMsg, s.slots[0].nativeSurf)
+	}
+	opts, err := a.splitSlotStreamOptionsForResolvedStalker(cfg, crossCh, cdnSrv.URL+"/live/cross.m3u8", cfg.RemoteURL, &s.slots[0])
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptionsForResolvedStalker: %v", err)
+	}
+	for _, forbidden := range []string{"Authorization", "Cookie", "X-Portal-Secret", "Connection"} {
+		for k := range opts.Headers {
+			if strings.EqualFold(k, forbidden) {
+				t.Fatalf("cross-origin Stalker options leaked header %q: %+v", k, opts.Headers)
+			}
+		}
+	}
+	if opts.Referer != "" {
+		t.Fatalf("cross-origin Stalker options leaked Referer %q", opts.Referer)
+	}
+
+	// 2. Same-origin resolved Stalker target keeps same-origin headers.
+	sameCh := model.Channel{
+		model.KeyName:       "Same Origin Stalker",
+		model.KeyStalkerCmd: "ffrt /ch/same",
+		model.KeyMediaMode:  "live",
+	}
+	sameCh.EnsureKey()
+	sameOpts, err := a.splitSlotStreamOptionsForResolvedStalker(cfg, sameCh, portalSrv.URL+"/live/same.m3u8", cfg.RemoteURL, &s.slots[0])
+	if err != nil {
+		t.Fatalf("same-origin splitSlotStreamOptionsForResolvedStalker: %v", err)
+	}
+	if sameOpts.Headers["Authorization"] != "Bearer secret-portal-token" {
+		t.Fatalf("same-origin Stalker options lost portal Authorization: %+v", sameOpts.Headers)
+	}
+
+	// 3. Malicious Stalker portal returning local file URL is refused cleanly
+	// (both at StalkerClient response validation and in finishSplitStalkerResolvedOnUI).
+	evilCh := model.Channel{
+		model.KeyName:       "Evil Local Stalker",
+		model.KeyStalkerCmd: "ffrt /ch/local",
+	}
+	evilCh.EnsureKey()
+	a.assignSplitSlotChannel(1, cfg.ID, evilCh)
+	disp.waitAndDrain(t, 2*time.Second)
+	if s.slots[1].nativeSurf != nil || s.slots[1].errMsg == "" {
+		t.Fatalf("malicious local Stalker URL was not refused: err=%q surf=%v", s.slots[1].errMsg, s.slots[1].nativeSurf)
+	}
+	s.slots[1].errMsg = ""
+	_ = a.finishSplitStalkerResolvedOnUI(s, 1, cfg, evilCh, cfg.RemoteURL, "file:///etc/passwd", nil, true)
+	if s.slots[1].nativeSurf != nil || !strings.Contains(s.slots[1].errMsg, i18n.T(a.settings.language, remoteLocalPlaybackError)) {
+		t.Fatalf("finishSplitStalkerResolvedOnUI accepted local file URL: err=%q surf=%v", s.slots[1].errMsg, s.slots[1].nativeSurf)
+	}
+}
+
+func TestSplitLoopbackRelayNoProxyClientAndProbe(t *testing.T) {
+	// Point environment HTTP_PROXY at a closed loopback port so any probe or
+	// client that accidentally honors ProxyFromEnvironment fails immediately.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	localRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"))
+	}))
+	t.Cleanup(localRelay.Close)
+
+	client := splitLoopbackNoProxyHTTPClient()
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.Proxy != nil {
+		t.Fatalf("splitLoopbackNoProxyHTTPClient transport = %#v, want non-nil *http.Transport with Proxy == nil", client.Transport)
+	}
+
+	probe := nativeHLSProbe{
+		client:     client,
+		url:        localRelay.URL + "/proxy/index.m3u8",
+		mediaURL:   "http://upstream.example/live/index.m3u8",
+		ownedRelay: true,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if got := probe.classify(ctx); got != nativeHLSProbeFinite {
+		t.Fatalf("loopback probe classify with dead HTTP_PROXY = %v, want %v", got, nativeHLSProbeFinite)
+	}
+
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	localURL := localRelay.URL + "/proxy/index.m3u8"
+	s.slots[0].relaySess = &player.Session{LocalURL: localURL}
+	if !a.splitOwnsLocalRelayURL(localURL) {
+		t.Fatalf("splitOwnsLocalRelayURL(%q) = false, want true", localURL)
+	}
+
+	// Even when the channel carries a custom SOCKS5 proxy, options for an owned
+	// local loopback relay URL must force direct no-proxy access.
+	ch := model.Channel{
+		model.KeyName:        "Guarded Loopback",
+		model.KeyURL:         localURL,
+		model.KeySOCKS5Proxy: "socks5://127.0.0.1:1",
+	}
+	opts, err := a.splitSlotStreamOptions(nil, ch, localURL)
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptions(owned loopback): %v", err)
+	}
+	if opts.ProxyURL != "" || !opts.DisableSystemProxy || opts.HTTPClient != client {
+		t.Fatalf("owned loopback StreamOptions routed via proxy: ProxyURL=%q DisableSystemProxy=%t client=%p wantClient=%p",
+			opts.ProxyURL, opts.DisableSystemProxy, opts.HTTPClient, client)
+	}
+}
+
+func TestSplitToolbarRTLShortcutIsolates(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.settings.language = "العربية"
+	s := a.splitState()
+	ch := splitNativeTestChannel("Arabic Tile", 1)
+	s.slots[0] = splitPresetTestSlot(ch, "", ch.Name(), false)
+
+	view := newUITester(t, a.splitWindowView, 1120, 640)
+	view.Frame()
+
+	for _, badge := range []string{"(L)", "(P)", "(1–9)", "(M)", "(1)"} {
+		want := i18n.IsolateDisplayLTR(i18n.LangAr, badge)
+		if !strings.HasPrefix(want, "\u2066") || !strings.HasSuffix(want, "\u2069") {
+			t.Fatalf("IsolateDisplayLTR(LangAr, %q) = %q, expected LRI..PDI", badge, want)
+		}
+	}
+	// Switching to English emits zero bidi isolates.
+	if got := i18n.IsolateDisplayLTR(i18n.LangEn, "(M)"); got != "(M)" {
+		t.Fatalf("IsolateDisplayLTR(LangEn, \"(M)\") = %q, want \"(M)\"", got)
+	}
+}
+
+func TestShareLinkLocalePathIsolation(t *testing.T) {
+	containsBidiIsolates := func(text string) bool {
+		return strings.ContainsAny(text, "\u2066\u2067\u2068\u2069")
+	}
+
+	a := newApp()
+	t.Cleanup(a.shutdown)
+	ch := model.Channel{
+		model.KeyName: "Locale Share",
+		model.KeyURL:  "https://stream.example.test/live/2026.m3u8",
+	}
+
+	// 1. LTR (English): share link & deep-link confirmation paths carry zero UAX #9 isolate runes.
+	a.settings.language = "English"
+	a.openShareChannelDeepLink(ch)
+	a.deepLinkPlayConfirmOpen = true
+	a.deepLinkPlayPending = &pendingDeepLinkPlay{
+		title: "Locale Share",
+		url:   "https://stream.example.test/live/2026.m3u8",
+		proxy: "socks5://127.0.0.1:1080",
+	}
+	a.publishUI(changeModal | changeAppearance)
+
+	ltrView := newUITester(t, a.renderShareLinkModal, 720, 620)
+	ltrView.Frame()
+	ltrJoined := strings.Join(ltrView.Texts(), "\n")
+	if containsBidiIsolates(ltrJoined) {
+		t.Fatalf("LTR share/deep-link UI injected invisible bidi isolate runes:\n%q", ltrJoined)
+	}
+
+	// 2. RTL (Arabic): share link & deep-link confirmation paths are isolated with LRI/FSI/PDI.
+	a.settings.language = "العربية"
+	a.publishUI(changeAppearance | changeSettings | changeModal)
+	rtlView := newUITester(t, a.renderShareLinkModal, 720, 620)
+	rtlView.Frame()
+	rtlJoined := strings.Join(rtlView.Texts(), "\n")
+	wantIsolatedURL := i18n.IsolateDisplayPathForLocale("ar", a.shareLinkURL)
+	if !containsBidiIsolates(wantIsolatedURL) || !strings.Contains(rtlJoined, wantIsolatedURL) {
+		t.Fatalf("RTL share dialog missing locale-isolated URL %q in:\n%q", wantIsolatedURL, rtlJoined)
+	}
+	wantIsolatedProxy := i18n.IsolateDisplayPathForLocale("ar", "socks5://127.0.0.1:1080")
+	if !strings.Contains(rtlJoined, wantIsolatedProxy) {
+		t.Fatalf("RTL deep-link confirmation missing locale-isolated proxy %q in:\n%q", wantIsolatedProxy, rtlJoined)
+	}
+}
+
+func TestSplit2DArrowKeyTileNavigationAndZoomMode(t *testing.T) {
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	populate := func(mode string, indices ...int) {
+		s.layoutMode = mode
+		a.settings.splitLayoutMode = mode
+		s.zoomedSlot = -1
+		for i := 0; i < maxSplitSlots; i++ {
+			s.slots[i] = splitSlot{}
+		}
+		for _, idx := range indices {
+			ch := splitNativeTestChannel(fmt.Sprintf("Nav-%d", idx+1), idx+1)
+			s.slots[idx] = splitSlot{
+				channel:    &ch,
+				title:      ch.Name(),
+				startID:    nextSplitStartID(),
+				nativeSurf: newFakeNativePlayerSurface("test-native"),
+				nativeSnap: player.BackendSnapshot{State: "playing"},
+			}
+		}
+		if len(indices) > 0 {
+			s.activeSlot = indices[0]
+		}
+		a.publishUI(changeSplitLayout | changeSplitTiles)
+	}
+
+	view := newUITester(t, a.splitWindowView, 1100, 700)
+
+	// 1. 2x1: Left/Right navigate; Up/Down clamp on single row.
+	populate(splitLayout2x1, 0, 1)
+	view.Frame()
+	view.Key(0, ui.KeyDown)
+	if s.activeSlot != 0 {
+		t.Fatalf("2x1 Down moved activeSlot to %d, want 0", s.activeSlot)
+	}
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 1 {
+		t.Fatalf("2x1 Right activeSlot = %d, want 1", s.activeSlot)
+	}
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 1 {
+		t.Fatalf("2x1 Right at edge wrapped to %d, want 1", s.activeSlot)
+	}
+	view.Key(0, ui.KeyLeft)
+	if s.activeSlot != 0 {
+		t.Fatalf("2x1 Left activeSlot = %d, want 0", s.activeSlot)
+	}
+
+	// 2. 2x2: true 2D movement + zoom mode switches zoomed tile alongside audio focus.
+	populate(splitLayoutGrid, 0, 1, 2, 3)
+	view.Frame()
+	view.Key(0, ui.KeyDown)
+	if s.activeSlot != 2 {
+		t.Fatalf("2x2 Down from 0 = %d, want 2", s.activeSlot)
+	}
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 3 {
+		t.Fatalf("2x2 Right from 2 = %d, want 3", s.activeSlot)
+	}
+	view.Key(0, ui.KeyUp)
+	if s.activeSlot != 1 {
+		t.Fatalf("2x2 Up from 3 = %d, want 1", s.activeSlot)
+	}
+	if !a.enterSplitZoom(s, 0) {
+		t.Fatal("enterSplitZoom(0) failed")
+	}
+	view.Frame()
+	view.Key(0, ui.KeyRight)
+	if s.zoomedSlot != 1 || s.activeSlot != 1 {
+		t.Fatalf("zoom Right -> zoomed=%d active=%d, want 1/1", s.zoomedSlot, s.activeSlot)
+	}
+	view.Key(0, ui.KeyDown)
+	if s.zoomedSlot != 3 || s.activeSlot != 3 {
+		t.Fatalf("zoom Down -> zoomed=%d active=%d, want 3/3", s.zoomedSlot, s.activeSlot)
+	}
+	a.exitSplitZoom(s)
+
+	// 3. 3x3: skips empty middle slots along ray (0 -> Right -> 2 when 1 is empty;
+	// 2 -> Down -> 8 when 5 is empty; 8 -> Left -> 7 -> Up -> 4).
+	populate(splitLayout3x3, 0, 2, 4, 6, 7, 8)
+	view.Frame()
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 2 {
+		t.Fatalf("3x3 Right across empty slot 1 = %d, want 2", s.activeSlot)
+	}
+	view.Key(0, ui.KeyDown)
+	if s.activeSlot != 8 {
+		t.Fatalf("3x3 Down from 2 across empty slot 5 = %d, want 8", s.activeSlot)
+	}
+	view.Key(0, ui.KeyLeft)
+	if s.activeSlot != 7 {
+		t.Fatalf("3x3 Left from 8 = %d, want 7", s.activeSlot)
+	}
+	view.Key(0, ui.KeyUp)
+	if s.activeSlot != 4 {
+		t.Fatalf("3x3 Up from 7 = %d, want 4", s.activeSlot)
+	}
+
+	// 4. 1+3 (mainSub): 0 <-> right sub-column [1, 2, 3], Up/Down inside right stack.
+	populate(splitLayoutMainSub, 0, 1, 2, 3)
+	view.Frame()
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 1 {
+		t.Fatalf("1+3 Right from main 0 = %d, want 1", s.activeSlot)
+	}
+	view.Key(0, ui.KeyDown)
+	if s.activeSlot != 2 {
+		t.Fatalf("1+3 Down in sub stack = %d, want 2", s.activeSlot)
+	}
+	view.Key(0, ui.KeyDown)
+	if s.activeSlot != 3 {
+		t.Fatalf("1+3 Down in sub stack = %d, want 3", s.activeSlot)
+	}
+	view.Key(0, ui.KeyLeft)
+	if s.activeSlot != 0 {
+		t.Fatalf("1+3 Left from sub 3 = %d, want main 0", s.activeSlot)
+	}
+
+	// 5. Open picker suppresses background tile arrow navigation.
+	a.openSplitPicker(0)
+	view.Frame()
+	view.Key(0, ui.KeyRight)
+	if s.activeSlot != 0 {
+		t.Fatalf("arrow key moved background tile while picker was open: activeSlot=%d", s.activeSlot)
+	}
+	a.closeSplitPicker()
+}
+
+func TestSplitWindowsLinuxLocalF11Fallback(t *testing.T) {
+	prevGOOS := splitWindowGOOS
+	prevToggle := splitWindowFullScreenToggle
+	t.Cleanup(func() {
+		splitWindowGOOS = prevGOOS
+		splitWindowFullScreenToggle = prevToggle
+	})
+
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			wm := &windowManager{app: a}
+			registerWindowManager(a, wm)
+			t.Cleanup(func() { unregisterWindowManager(a) })
+
+			splitWindowGOOS = func() string { return goos }
+			toggles := 0
+			splitWindowFullScreenToggle = func(_ *app) bool {
+				toggles++
+				return true
+			}
+
+			view := newUITester(t, a.splitWindowView, 960, 600)
+			view.Frame()
+
+			// While the global View menu owns F11, local Split shortcut stands down so F11 never double-toggles.
+			view.Key(0, ui.KeyF11)
+			if toggles != 0 {
+				t.Fatalf("%s local F11 fired while native menu owned F11 (toggles=%d)", goos, toggles)
+			}
+
+			// Rebinding F11 in Main drops F11 from the global menu; Split local F11 immediately takes over!
+			if !a.applyCapturedShortcut("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyF11}) {
+				t.Fatal("rebinding main.toggle_sidebar to F11 failed")
+			}
+			view.Frame()
+			view.Key(0, ui.KeyF11)
+			if toggles != 1 {
+				t.Fatalf("%s local F11 did not toggle Split fullscreen after menu yielded F11 (toggles=%d)", goos, toggles)
+			}
+
+			// Open picker suppresses F11 toggle.
+			a.openSplitPicker(0)
+			view.Frame()
+			view.Key(0, ui.KeyF11)
+			if toggles != 1 {
+				t.Fatalf("%s local F11 fired while picker modal was open (toggles=%d)", goos, toggles)
+			}
+			a.closeSplitPicker()
+		})
+	}
+
+	// macOS never uses F11 for fullscreen.
+	t.Run("darwin", func(t *testing.T) {
+		a := splitNativeTestApp(t)
+		splitWindowGOOS = func() string { return "darwin" }
+		toggles := 0
+		splitWindowFullScreenToggle = func(_ *app) bool {
+			toggles++
+			return true
+		}
+		view := newUITester(t, a.splitWindowView, 960, 600)
+		view.Frame()
+		view.Key(0, ui.KeyF11)
+		if toggles != 0 {
+			t.Fatalf("darwin unexpectedly handled F11 (toggles=%d)", toggles)
+		}
+	})
+}
+
+func TestWindowPlayerMenuIsolationNonDarwin(t *testing.T) {
+	prevWinMenu := windowMenuApplier
+	prevAppMenu := appMenuApplier
+	t.Cleanup(func() {
+		windowMenuApplier = prevWinMenu
+		appMenuApplier = prevAppMenu
+	})
+
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			a := newApp()
+			t.Cleanup(a.shutdown)
+			mainWin := new(mygo.Window)
+			playerWin := new(mygo.Window)
+			wm := &windowManager{
+				app:       a,
+				mainWin:   mainWin,
+				playerWin: playerWin,
+			}
+
+			var appMenuCalls int
+			var winMenus []*mygo.Window
+			appMenuApplier = func(_ *mygo.Menu) { appMenuCalls++ }
+			windowMenuApplier = func(w *mygo.Window, _ *mygo.Menu) { winMenus = append(winMenus, w) }
+
+			// Build main application menu first (as setupMenu does on startup).
+			mainMenu := wm.buildApplicationMenu("English", goos)
+			applyApplicationMenu(mainMenu)
+			mainSidebar := wm.sidebarItem
+			if mainSidebar == nil || appMenuCalls != 1 {
+				t.Fatalf("main menu did not initialize sidebarItem (%v) or appMenuCalls (%d)", mainSidebar, appMenuCalls)
+			}
+
+			// Applying the player window menu sets ONLY playerWin's per-window menu,
+			// never calls App.SetMenu, and keeps mainWin's sidebarItem pointer isolated!
+			wm.applyPlayerWindowMenu(playerWin, "English", goos)
+			if appMenuCalls != 1 {
+				t.Fatalf("applyPlayerWindowMenu clobbered App.SetMenu (appMenuCalls=%d, want 1)", appMenuCalls)
+			}
+			if len(winMenus) != 1 || winMenus[0] != playerWin {
+				t.Fatalf("applyPlayerWindowMenu targeted %v, want [playerWin]", winMenus)
+			}
+			if wm.sidebarItem != mainSidebar {
+				t.Fatal("applyPlayerWindowMenu overwrote main window's wm.sidebarItem")
+			}
+			if wm.playerSidebarItem == nil || wm.playerSidebarItem == mainSidebar {
+				t.Fatalf("playerSidebarItem = %v, want distinct non-nil MenuItem", wm.playerSidebarItem)
+			}
+
+			// Sidebar toggle syncs both menus while playerWin is open.
+			wm.syncSidebarMenu(true)
+			if mainSidebar.Checked || wm.playerSidebarItem.Checked {
+				t.Fatal("syncSidebarMenu(true) did not uncheck both main and player sidebar items")
+			}
+
+			// Closing playerWin clears playerSidebarItem without clobbering mainWin's menu or App.SetMenu.
+			wm.handlePlayerWindowClosed(playerWin)
+			if appMenuCalls != 1 {
+				t.Fatalf("closing playerWin clobbered App.SetMenu (appMenuCalls=%d, want 1)", appMenuCalls)
+			}
+			if wm.playerSidebarItem != nil {
+				t.Fatal("closing playerWin did not clear playerSidebarItem")
+			}
+			if wm.sidebarItem != mainSidebar {
+				t.Fatal("closing playerWin lost main window's sidebarItem")
+			}
+			wm.syncSidebarMenu(false)
+			if !mainSidebar.Checked {
+				t.Fatal("main window sidebarItem stopped receiving updates after playerWin closed")
+			}
+		})
+	}
+}
+
+func TestWindowSplitMenuIsolationAndF11FallbackWhenPlayerFullscreenUnbound(t *testing.T) {
+	prevWinMenu := windowMenuApplier
+	prevAppMenu := appMenuApplier
+	prevRebuild := rebuildOSMenuBar
+	prevGOOS := splitWindowGOOS
+	prevToggle := splitWindowFullScreenToggle
+	t.Cleanup(func() {
+		windowMenuApplier = prevWinMenu
+		appMenuApplier = prevAppMenu
+		rebuildOSMenuBar = prevRebuild
+		splitWindowGOOS = prevGOOS
+		splitWindowFullScreenToggle = prevToggle
+	})
+
+	findMenuItem := func(menu *mygo.Menu, id string) *mygo.MenuItem {
+		if menu == nil {
+			return nil
+		}
+		var found *mygo.MenuItem
+		walkMenuItems(menu.Items(), false, func(item *mygo.MenuItem) {
+			if found == nil && item.ID == id {
+				found = item
+			}
+		})
+		return found
+	}
+
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			mainWin := new(mygo.Window)
+			splitWin := new(mygo.Window)
+			wm := &windowManager{
+				app:      a,
+				mainWin:  mainWin,
+				splitWin: splitWin,
+			}
+			registerWindowManager(a, wm)
+			t.Cleanup(func() { unregisterWindowManager(a) })
+
+			var lastAppMenu *mygo.Menu
+			winMenus := make(map[*mygo.Window]*mygo.Menu)
+			appMenuApplier = func(menu *mygo.Menu) { lastAppMenu = menu }
+			windowMenuApplier = func(w *mygo.Window, menu *mygo.Menu) { winMenus[w] = menu }
+			rebuildOSMenuBar = func(m *windowManager) { m.setupMenuForOS(goos) }
+
+			splitWindowGOOS = func() string { return goos }
+			toggles := 0
+			splitWindowFullScreenToggle = func(_ *app) bool {
+				toggles++
+				return true
+			}
+
+			// Initial menu build before rebinding.
+			wm.setupMenuForOS(goos)
+			if winMenus[splitWin] == nil {
+				t.Fatalf("%s setupMenuForOS did not apply isolated per-window menu to splitWin", goos)
+			}
+
+			// Unbind Player fullscreen and bind Show Sidebar to F11.
+			if !a.applyCapturedShortcut("player.toggle_fullscreen", ShortcutBinding{}) {
+				t.Fatal("unbinding player.toggle_fullscreen failed")
+			}
+			if !a.applyCapturedShortcut("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyF11}) {
+				t.Fatal("binding main.toggle_sidebar to F11 failed")
+			}
+
+			// Main application menu keeps F11 on Show Sidebar, while Split's isolated
+			// per-window menu omits Show Sidebar's F11 accelerator and carries zero F11 items!
+			mainSidebar := findMenuItem(lastAppMenu, "toggle-sidebar")
+			if mainSidebar == nil || mainSidebar.Accelerator != "F11" {
+				t.Fatalf("%s main menu toggle-sidebar = %+v, want Accelerator=\"F11\"", goos, mainSidebar)
+			}
+			splitMenu := winMenus[splitWin]
+			if splitMenu == nil {
+				t.Fatalf("%s splitWin menu missing after shortcut update", goos)
+			}
+			splitSidebar := findMenuItem(splitMenu, "toggle-sidebar")
+			if splitSidebar == nil || splitSidebar == mainSidebar {
+				t.Fatalf("%s splitWin toggle-sidebar = %v, want distinct MenuItem from mainSidebar", goos, splitSidebar)
+			}
+			if splitSidebar.Accelerator != "" {
+				t.Fatalf("%s splitWin toggle-sidebar leaked accelerator %q, want empty", goos, splitSidebar.Accelerator)
+			}
+			walkMenuItems(splitMenu.Items(), false, func(item *mygo.MenuItem) {
+				if canonicalMenuAccelerator(item.Accelerator, goos) == "f11" {
+					t.Fatalf("%s splitWin menu item %q (%q) unexpectedly carries F11 accelerator %q",
+						goos, item.ID, item.Label, item.Accelerator)
+				}
+			})
+
+			// Language change refreshes splitWin's isolated menu too without re-introducing F11.
+			a.settings.language = "English"
+			wm.setupMenuForOS(goos)
+			splitSidebarEn := findMenuItem(winMenus[splitWin], "toggle-sidebar")
+			if splitSidebarEn == nil || splitSidebarEn.Label != "Show Sidebar" || splitSidebarEn.Accelerator != "" {
+				t.Fatalf("%s splitWin English toggle-sidebar = %+v, want Label=\"Show Sidebar\" Accel=\"\"", goos, splitSidebarEn)
+			}
+			wm.syncSidebarMenu(true)
+			if splitSidebarEn.Checked {
+				t.Fatalf("%s syncSidebarMenu(true) did not update splitSidebarItem", goos)
+			}
+
+			// Split's local F11 handler runs cleanly without native menu interception!
+			view := newUITester(t, a.splitWindowView, 960, 600)
+			view.Frame()
+			view.Key(0, ui.KeyF11)
+			if toggles != 1 {
+				t.Fatalf("%s Split local F11 handler did not run (toggles=%d, want 1)", goos, toggles)
+			}
+		})
+	}
+}
+
+func TestSplitArabicZoomedTileMenuIsolatesEscHint(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.settings.language = "العربية"
+	s := a.splitState()
+	ch := splitNativeTestChannel("Arabic Zoom Tile", 1)
+	s.slots[0] = splitSlot{
+		channel:    &ch,
+		title:      ch.Name(),
+		startID:    nextSplitStartID(),
+		nativeSurf: newFakeNativePlayerSurface("test-native"),
+		nativeSnap: player.BackendSnapshot{State: "playing"},
+	}
+	if !a.enterSplitZoom(s, 0) {
+		t.Fatal("enterSplitZoom(0) failed")
+	}
+	a.publishUI(changeAppearance | changeSplitLayout | changeSplitTiles)
+
+	view := newUITester(t, a.splitWindowView, 960, 600)
+	view.Frame()
+
+	if err := view.RightClick("Arabic Zoom Tile"); err != nil {
+		// Fallback to center of zoomed tile if title text isn't the right-click target.
+		view.RightClickAt(ui.Point{X: 480, Y: 300})
+	}
+	items := view.Menu()
+	wantEsc := "\u2066(Esc)\u2069"
+	wantLabel := "استعادة شبكة العرض المقسّم " + wantEsc
+	found := false
+	for _, item := range items {
+		if strings.Contains(item, "(Esc)") {
+			if item != wantLabel {
+				t.Fatalf("Arabic zoomed-tile context menu item = %q, want %q", item, wantLabel)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Arabic zoomed-tile context menu %q missing %q", items, wantLabel)
+	}
+
+	// LTR English emits zero invisible bidi isolate runes on the same menu item.
+	a.settings.language = "English"
+	a.publishUI(changeAppearance | changeSplitLayout)
+	view.Frame()
+	view.RightClickAt(ui.Point{X: 480, Y: 300})
+	enItems := view.Menu()
+	foundEn := false
+	for _, item := range enItems {
+		if item == "Restore split grid (Esc)" {
+			foundEn = true
+		}
+		if strings.ContainsAny(item, "\u2066\u2067\u2068\u2069") {
+			t.Fatalf("English zoomed-tile context menu injected bidi isolate in %q", item)
+		}
+	}
+	if !foundEn {
+		t.Fatalf("English zoomed-tile context menu %q missing \"Restore split grid (Esc)\"", enItems)
+	}
+}
+
+func TestSplitPickerRowRendersHorizontallyWithTrailingUsedTag(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.settings.language = "简体中文"
+	ch1 := model.Channel{
+		model.KeyName:       "测试直播 1",
+		model.KeyURL:        "http://127.0.0.1/live/1.ts",
+		model.KeyGroupTitle: "新闻频道",
+	}
+	ch1.EnsureKey()
+	ch2 := model.Channel{
+		model.KeyName:       "测试直播 2",
+		model.KeyURL:        "http://127.0.0.1/live/2.ts",
+		model.KeyGroupTitle: "体育频道",
+	}
+	ch2.EnsureKey()
+	cfg := &model.Config{
+		ID:       "split-picker-layout-cfg",
+		Title:    "TestCfg",
+		Type:     model.ConfigTypeBlank,
+		Channels: []model.Channel{ch1, ch2},
+	}
+	a.configs = []*model.Config{cfg}
+	a.activeConfigID = cfg.ID
+
+	s := a.splitState()
+	s.slots[0] = splitSlot{
+		configID:   cfg.ID,
+		channel:    &ch1,
+		title:      ch1.Name(),
+		startID:    nextSplitStartID(),
+		nativeSurf: newFakeNativePlayerSurface("test-native"),
+		nativeSnap: player.BackendSnapshot{State: "playing"},
+	}
+	s.pickerSlot = 1
+	a.publishUI(changeAppearance | changeSplitLayout | changeSplitTiles)
+
+	view := newUITester(t, a.splitWindowView, 960, 620)
+	view.Frame()
+
+	row1, ok := view.AccessByRole(ui.RoleListItem, "测试直播 1")
+	if !ok {
+		t.Fatal("missing split picker row 测试直播 1")
+	}
+	row2, ok := view.AccessByRole(ui.RoleListItem, "测试直播 2")
+	if !ok {
+		t.Fatal("missing split picker row 测试直播 2")
+	}
+	// Compact horizontal rows stay ~42-56px tall instead of stacking vertically (~76-107px).
+	if row1.Bounds.H > 62 || row2.Bounds.H > 62 {
+		t.Fatalf("split picker rows stacked vertically: row1H=%.1f row2H=%.1f, want <= 62", row1.Bounds.H, row2.Bounds.H)
+	}
+	usedTag, ok := view.AccessByRole(ui.RoleText, "使用中")
+	if !ok {
+		t.Fatal("missing 使用中 tag on active channel row")
+	}
+	groupText, ok := view.AccessByRole(ui.RoleText, "新闻频道")
+	if !ok {
+		t.Fatal("missing 新闻频道 subtitle in active channel row")
+	}
+	// The trailing 使用中 tag must sit to the right of the text column inside row 1, not below it.
+	if usedTag.Bounds.X <= groupText.Bounds.X+groupText.Bounds.W {
+		t.Fatalf("使用中 tag (X=%.1f) is not to the right of text column (right=%.1f)", usedTag.Bounds.X, groupText.Bounds.X+groupText.Bounds.W)
+	}
+	tagCenterY := usedTag.Bounds.Y + usedTag.Bounds.H/2
+	rowCenterY := row1.Bounds.Y + row1.Bounds.H/2
+	dy := tagCenterY - rowCenterY
+	if dy < -10 || dy > 10 {
+		t.Fatalf("使用中 tag centerY=%.1f not vertically centered in row (centerY=%.1f)", tagCenterY, rowCenterY)
 	}
 }

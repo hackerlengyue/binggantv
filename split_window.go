@@ -30,6 +30,7 @@ import (
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 // maxSplitSlots bounds the independent live views the split window may hold. It is the array
@@ -423,15 +424,20 @@ func waitSplitNativeTeardown(ctx context.Context) bool {
 
 // splitPickerEntry is one selectable channel in the picker modal.
 type splitPickerEntry struct {
-	configID string
-	channel  model.Channel
-	ordinal  int
-	listID   string
+	configID    string
+	configTitle string
+	showConfig  bool
+	channel     model.Channel
+	ordinal     int
+	listID      string
 }
 
 func (e *splitPickerEntry) listKey() string {
 	if e.listID == "" {
-		key := strings.TrimSpace(e.channel.Key())
+		key := strings.TrimSpace(e.channel.EntryID())
+		if key == "" {
+			key = strings.TrimSpace(e.channel.Key())
+		}
 		if key == "" {
 			key = e.channel.Name()
 		}
@@ -441,12 +447,12 @@ func (e *splitPickerEntry) listKey() string {
 }
 
 type splitPickerSourceKey struct {
-	source int
-	config *model.Config
-	rev    int64
-	memRev uint64
-	favRev uint64
-	count  int
+	source      int
+	activeID    string
+	configSig   string
+	configCount int
+	favRev      uint64
+	count       int
 }
 
 type splitPickerSearchText struct {
@@ -489,19 +495,28 @@ type splitWindowState struct {
 	pickerSlot       int // -1 while the picker is closed
 	pickerQuery      string
 	pickerSelected   int  // selected row in the picker list, -1 for none
-	pickerSource     int  // 0 = active config, 1 = favorites
+	pickerSource     int  // 0 = non-archived configs, 1 = favorites
 	clearConfirmOpen bool // two-step confirmation popover for 清空全部
 	seeded           bool
 
 	// Cached picker source & filter so a 10,000-channel config is not rescanned every frame.
 	// pickerFilterValid is cleared whenever pickerAll is refreshed: the filter key alone cannot
 	// detect a source change when the query is still "", so the filtered slice must rebuild.
-	pickerAll         []splitPickerEntry
-	pickerFiltered    []splitPickerEntry
-	pickerFilterValid bool
-	pickerSourceKey   splitPickerSourceKey
-	pickerSearchText  []splitPickerSearchText
-	pickerFilterKey   string
+	pickerAll           []splitPickerEntry
+	pickerFiltered      []splitPickerEntry
+	pickerFilterValid   bool
+	pickerSourceKey     splitPickerSourceKey
+	pickerSearchText    []splitPickerSearchText
+	pickerFilterKey     string
+	pickerGen           uint64
+	pickerSearchCancel  context.CancelFunc
+	pickerHydrateCancel context.CancelFunc
+	pickerHydrateActive bool
+	pickerHydrateGen    uint64
+	pickerHydrateEpoch  uint64
+	pickerHydrateSource int
+	pickerResultsRev    uint64
+	pickerAutoSwitchFav bool
 
 	// Saved split presets are device-local (kv_settings "split_presets_v1", never
 	// part of the v2 backup). presetsEpoch is the store epoch the cache was loaded
@@ -509,6 +524,12 @@ type splitWindowState struct {
 	presets       []splitPreset
 	presetsLoaded bool
 	presetsEpoch  uint64
+	// presetApplyGen and presetMutateGen cancel/discard stale off-thread preset
+	// hydrations when the user switches presets rapidly or closes the split window.
+	presetApplyGen     uint64
+	presetApplyCancel  context.CancelFunc
+	presetMutateGen    uint64
+	presetMutateCancel context.CancelFunc
 	// presetMenuOpen owns the toolbar presets popover; presetModalOpen owns the
 	// compact Save/Rename modal. presetModalMode, name and id describe its edit.
 	presetMenuOpen  bool
@@ -519,6 +540,52 @@ type splitWindowState struct {
 	presetModalErr  string
 	// lowMemoryNoticeShown keeps the automatic low-memory notice to once per window.
 	lowMemoryNoticeShown bool
+}
+
+func (s *splitWindowState) cancelPickerSearchJob() {
+	if s == nil {
+		return
+	}
+	s.pickerGen++
+	if s.pickerSearchCancel != nil {
+		s.pickerSearchCancel()
+		s.pickerSearchCancel = nil
+	}
+}
+
+func (s *splitWindowState) cancelPickerAllJobs() {
+	if s == nil {
+		return
+	}
+	s.cancelPickerSearchJob()
+	s.pickerHydrateGen++
+	s.pickerHydrateActive = false
+	if s.pickerHydrateCancel != nil {
+		s.pickerHydrateCancel()
+		s.pickerHydrateCancel = nil
+	}
+}
+
+func (s *splitWindowState) cancelPresetApplyJob() {
+	if s == nil {
+		return
+	}
+	s.presetApplyGen++
+	if s.presetApplyCancel != nil {
+		s.presetApplyCancel()
+		s.presetApplyCancel = nil
+	}
+}
+
+func (s *splitWindowState) cancelPresetMutateJob() {
+	if s == nil {
+		return
+	}
+	s.presetMutateGen++
+	if s.presetMutateCancel != nil {
+		s.presetMutateCancel()
+		s.presetMutateCancel = nil
+	}
 }
 
 // splitStates keys split-window runtime by app, avoiding an app struct field owned by main.go.
@@ -662,13 +729,16 @@ type splitWindowUI struct {
 
 	pickerOpen *ui.Signal[bool]
 
-	presetMenuOpen  *ui.Signal[bool]
-	presetModalOpen *ui.Signal[bool]
-	clearConfirm    *ui.Signal[bool]
-	presetName      *ui.Signal[string]
-	presetErr       *ui.Signal[string]
+	presetMenuOpen      *ui.Signal[bool]
+	presetModalOpen     *ui.Signal[bool]
+	clearConfirm        *ui.Signal[bool]
+	presetName          *ui.Signal[string]
+	presetErr           *ui.Signal[string]
+	presetConfirm       *ui.Signal[splitPresetConfirmState]
+	presetConfirmCancel func()
 
-	pickerList *ui.ListElement[splitPickerEntry, string]
+	pickerList       *ui.ListElement[splitPickerEntry, string]
+	pickerResultsRev uint64
 
 	populated     *ui.Signal[int]
 	relaySessions *ui.Signal[int]
@@ -696,6 +766,7 @@ func (a *app) newSplitWindowUI(w *windowSignals, st *splitWindowState) *splitWin
 		clearConfirm:    ui.NewSignal(st.clearConfirmOpen),
 		presetName:      ui.NewSignal(st.presetModalName),
 		presetErr:       ui.NewSignal(st.presetModalErr),
+		presetConfirm:   ui.NewSignal(splitPresetConfirmState{}),
 		populated:       ui.NewSignal(splitPopulatedCount(st)),
 		relaySessions:   ui.NewSignal(splitRelaySessionCount(st)),
 		liveAudio:       ui.NewSignal(false),
@@ -741,7 +812,16 @@ func (a *app) syncSplitLayoutUI(sw *splitWindowUI) {
 	sw.pickerOpen.Set(st.pickerSlot >= 0)
 	sw.presetMenuOpen.Set(st.presetMenuOpen)
 	sw.presetModalOpen.Set(st.presetModalOpen)
+	if st.presetModalOpen {
+		sw.presetErr.Set(st.presetModalErr)
+	}
 	sw.clearConfirm.Set(st.clearConfirmOpen)
+	if sw.pickerResultsRev != st.pickerResultsRev {
+		sw.pickerResultsRev = st.pickerResultsRev
+		if st.pickerSlot >= 0 {
+			a.publishSplitPickerEntriesUI(sw, st.pickerFiltered)
+		}
+	}
 	a.syncSplitPresetsUI(sw)
 }
 
@@ -824,11 +904,10 @@ func (a *app) syncSplitSettingsUI(sw *splitWindowUI) {
 	}
 }
 
-// refreshSplitPickerEntries rebuilds the cached, filtered picker list and
-// publishes it to the list element. It runs in watch applies only.
-func (a *app) refreshSplitPickerEntries(sw *splitWindowUI) {
+// publishSplitPickerEntriesUI pushes an already-filtered slice onto the picker
+// list signal and reconciles scroll position and row selection.
+func (a *app) publishSplitPickerEntriesUI(sw *splitWindowUI, entries []splitPickerEntry) {
 	st := sw.st
-	entries := a.filteredSplitPickerEntries(st)
 	sw.w.split.pickerEntries.Set(entries)
 	if sw.pickerList != nil && sw.pickerList.Valid() && len(entries) > 0 {
 		sw.pickerList.ScrollTo(0, s.Start)
@@ -848,6 +927,33 @@ func (a *app) refreshSplitPickerEntries(sw *splitWindowUI) {
 			st.pickerSelected = idx
 		}
 	}
+}
+
+// refreshSplitPickerEntries rebuilds the cached, filtered picker list and
+// publishes it to the list element when the picker is open. While closed it
+// performs zero SQLite hydration or catalog scanning; when a UI dispatcher is
+// active, SQLite hydration and search filtering run off the UI thread.
+func (a *app) refreshSplitPickerEntries(sw *splitWindowUI) {
+	st := sw.st
+	if st == nil || st.pickerSlot < 0 {
+		if st != nil {
+			st.pickerFilterValid = false
+		}
+		return
+	}
+	if !a.hasDispatcher() {
+		st.cancelPickerAllJobs()
+		entries := a.filteredSplitPickerEntries(st)
+		a.publishSplitPickerEntriesUI(sw, entries)
+		return
+	}
+	readyKey, hasUnhydrated := a.splitPickerReadySourceKey(st.pickerSource)
+	if !hasUnhydrated && st.pickerFilterValid && st.pickerAll != nil &&
+		st.pickerSourceKey == readyKey && st.pickerFilterKey == st.pickerQuery {
+		a.publishSplitPickerEntriesUI(sw, st.pickerFiltered)
+		return
+	}
+	a.startSplitPickerAsyncJob(st)
 }
 
 // splitPollNeeded reports whether a tile still needs the health timer: it is
@@ -994,7 +1100,6 @@ func (a *app) mountSplitPolling(w *windowSignals, sw *splitWindowUI) {
 // state that flows back into the canonical model.
 func (a *app) watchSplitWindowUI(w *windowSignals, sw *splitWindowUI) {
 	st := sw.st
-	a.watchWindowUI(w, changeAppearance, func() { applyAPTVTheme(w, true) })
 	a.watchWindowUI(w, changeSplitLayout, func() {
 		a.syncSplitLayoutUI(sw)
 		sw.ensurePoll()
@@ -1006,7 +1111,11 @@ func (a *app) watchSplitWindowUI(w *windowSignals, sw *splitWindowUI) {
 	a.watchWindowUI(w, changeCatalog, func() {
 		a.reloadSplitPresetsIfNeeded(st)
 		a.syncSplitPresetsUI(sw)
-		a.refreshSplitPickerEntries(sw)
+		if st.pickerSlot >= 0 {
+			a.refreshSplitPickerEntries(sw)
+		} else {
+			st.pickerFilterValid = false
+		}
 	})
 	a.watchWindowUI(w, changeSettings, func() {
 		// A backup restore or settings reset replaces the store snapshot; the
@@ -1023,35 +1132,56 @@ func (a *app) watchSplitWindowUI(w *windowSignals, sw *splitWindowUI) {
 	// move the choice into the canonical model.
 	ui.Watch(w.split.pickerSlot.Get, func(slot, prev int) {
 		if slot == prev {
+			if slot >= 0 {
+				a.refreshSplitPickerEntries(sw)
+			}
 			return
 		}
+		st.cancelPickerAllJobs()
 		st.pickerQuery = ""
 		st.pickerSelected = -1
 		st.pickerFilterValid = false
 		w.split.pickerQuery.Set("")
 		w.split.pickerSelectedKey.Set("")
+		if slot >= 0 {
+			a.refreshSplitPickerEntries(sw)
+		} else {
+			st.pickerAutoSwitchFav = false
+			w.split.pickerEntries.Set(nil)
+		}
 	})
 	ui.Watch(w.split.pickerQuery.Get, func(query, _ string) {
 		if st.pickerQuery != query {
 			st.pickerQuery = query
+			st.pickerAutoSwitchFav = false
 			st.pickerSelected = -1
 			w.split.pickerSelectedKey.Set("")
 		}
-		a.refreshSplitPickerEntries(sw)
+		if st.pickerSlot >= 0 {
+			a.refreshSplitPickerEntries(sw)
+		}
 	})
 	ui.Watch(w.split.pickerSource.Get, func(source, prev int) {
 		if st.pickerSource != source {
 			st.pickerSource = source
+			st.pickerAutoSwitchFav = false
 			st.pickerFilterValid = false
 			st.pickerSelected = -1
 			w.split.pickerSelectedKey.Set("")
 		}
-		if source != prev {
+		if source != prev && st.pickerSlot >= 0 {
 			a.refreshSplitPickerEntries(sw)
 		}
 	})
 	ui.Watch(w.split.pickerSelectedKey.Get, func(key, _ string) {
-		entries := a.filteredSplitPickerEntries(st)
+		if st.pickerSlot < 0 || key == "" {
+			st.pickerSelected = -1
+			return
+		}
+		entries := w.split.pickerEntries.Peek()
+		if len(entries) == 0 && !a.hasDispatcher() {
+			entries = a.filteredSplitPickerEntries(st)
+		}
 		idx := -1
 		for i := range entries {
 			if entries[i].listKey() == key {
@@ -1070,6 +1200,9 @@ func (a *app) watchSplitWindowUI(w *windowSignals, sw *splitWindowUI) {
 		}
 	})
 	ui.Watch(sw.presetMenuOpen.Get, func(open, _ bool) {
+		if !open {
+			sw.disarmPresetConfirm()
+		}
 		if !open && st.presetMenuOpen {
 			st.presetMenuOpen = false
 			a.publishUI(changeSplitLayout)
@@ -1112,7 +1245,7 @@ func (a *app) mountSplit(w *windowSignals) {
 	sw := a.newSplitWindowUI(w, st)
 	a.mountSplitPolling(w, sw)
 	a.watchSplitWindowUI(w, sw)
-	a.bindSplitWindowShortcuts(w, st)
+	a.bindSplitWindowShortcuts(w, sw, st)
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		a.mountSplitToolbar(w, sw, st)
 		a.mountSplitSurface(w, sw, st)
@@ -1120,6 +1253,7 @@ func (a *app) mountSplit(w *windowSignals) {
 	a.mountSplitPicker(w, sw, st)
 	a.mountSplitPresetModal(w, sw, st)
 	ui.OnCleanup(func() {
+		sw.disarmPresetConfirm()
 		// Release embedded platform native.View surfaces while e.nodes is still
 		// alive (before MyGo's engine.close clears it and fires win.OnClosed).
 		v, ok := splitStates.Load(a)
@@ -1145,7 +1279,7 @@ func (a *app) mountSplit(w *windowSignals) {
 // scope. Escape is a window shortcut rather than a focused-element poll so a focused tile button,
 // the picker's search field, or a just-closed overlay never swallows it. Every shortcut stands
 // down while a text field or the picker owns the keyboard.
-func (a *app) bindSplitWindowShortcuts(w *windowSignals, st *splitWindowState) {
+func (a *app) bindSplitWindowShortcuts(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	c := ui.Current()
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		if c.ShortcutRepeated() {
@@ -1154,6 +1288,9 @@ func (a *app) bindSplitWindowShortcuts(w *windowSignals, st *splitWindowState) {
 		// Exact precedence: picker -> preset modal/popover -> clear confirm ->
 		// zoom -> native fullscreen -> close window.
 		if st.pickerSlot >= 0 {
+			if a.clearSplitPickerQueryIfNonEmpty(w, sw, st) {
+				return
+			}
 			a.closeSplitPicker()
 			return
 		}
@@ -1162,6 +1299,10 @@ func (a *app) bindSplitWindowShortcuts(w *windowSignals, st *splitWindowState) {
 			return
 		}
 		if st.presetMenuOpen {
+			if sw.presetConfirmArmed() {
+				sw.disarmPresetConfirm()
+				return
+			}
 			st.presetMenuOpen = false
 			a.publishUI(changeSplitLayout)
 			return
@@ -1263,6 +1404,157 @@ func (a *app) bindSplitWindowShortcuts(w *windowSignals, st *splitWindowState) {
 		}
 		a.openSplitSlotInPlayer(st.activeSlot)
 	})
+	moveTileFocus2D := func(dRow, dCol int) {
+		if c.ShortcutRepeated() || !zoomActive() {
+			return
+		}
+		if dCol != 0 && i18n.IsRTL(w.appearance.resolvedLang.Peek()) {
+			dCol = -dCol
+		}
+		target := splitNavigate2DSlot(st, dRow, dCol)
+		if target < 0 {
+			return
+		}
+		if st.zoomedSlot >= 0 {
+			a.enterSplitZoom(st, target)
+		} else {
+			a.focusSplitSlot(target)
+		}
+	}
+	ui.Shortcut(0, ui.KeyUp, func() { moveTileFocus2D(-1, 0) })
+	ui.Shortcut(0, ui.KeyDown, func() { moveTileFocus2D(1, 0) })
+	ui.Shortcut(0, ui.KeyLeft, func() { moveTileFocus2D(0, -1) })
+	ui.Shortcut(0, ui.KeyRight, func() { moveTileFocus2D(0, 1) })
+	ui.Shortcut(0, ui.KeyF11, func() {
+		goos := splitWindowGOOS()
+		if goos == "darwin" || c.ShortcutRepeated() || !zoomActive() {
+			return
+		}
+		if splitWindowMenuOwnsF11(a, goos) {
+			return
+		}
+		splitWindowFullScreenToggle(a)
+	})
+}
+
+func splitGridDimensions(mode string) (cols, rows int) {
+	switch mode {
+	case splitLayout2x1:
+		return 2, 1
+	case splitLayout3x2:
+		return 3, 2
+	case splitLayout3x3:
+		return 3, 3
+	case splitLayoutGrid:
+		return 2, 2
+	default:
+		return 0, 0
+	}
+}
+
+// splitNavigate2DSlot computes the next populated visible slot in 2D direction
+// (dRow, dCol) across all five split layouts (2x1, 1+3 mainSub, 2x2, 3x2, 3x3).
+func splitNavigate2DSlot(s *splitWindowState, dRow, dCol int) int {
+	if s == nil || (dRow == 0 && dCol == 0) {
+		return -1
+	}
+	visible := splitLayoutSlotCount(s.layoutMode)
+	if visible <= 0 {
+		return -1
+	}
+	cur := s.activeSlot
+	if s.zoomedSlot >= 0 && s.zoomedSlot < visible && s.slots[s.zoomedSlot].channel != nil {
+		cur = s.zoomedSlot
+	}
+	if cur < 0 || cur >= visible || s.slots[cur].channel == nil {
+		for i := 0; i < visible; i++ {
+			if s.slots[i].channel != nil {
+				return i
+			}
+		}
+		return -1
+	}
+	if s.layoutMode == splitLayoutMainSub {
+		if cur == 0 {
+			if dCol > 0 {
+				for i := 1; i < visible; i++ {
+					if s.slots[i].channel != nil {
+						return i
+					}
+				}
+			}
+			return -1
+		}
+		if dCol < 0 {
+			if s.slots[0].channel != nil {
+				return 0
+			}
+			return -1
+		}
+		if dCol > 0 {
+			return -1
+		}
+		subRow := cur - 1
+		for r := subRow + dRow; r >= 0 && r < 3; r += dRow {
+			if s.slots[1+r].channel != nil {
+				return 1 + r
+			}
+		}
+		return -1
+	}
+	cols, rows := splitGridDimensions(s.layoutMode)
+	if cols <= 0 || rows <= 0 {
+		return -1
+	}
+	curRow, curCol := cur/cols, cur%cols
+	for r, c := curRow+dRow, curCol+dCol; r >= 0 && r < rows && c >= 0 && c < cols; r, c = r+dRow, c+dCol {
+		cand := r*cols + c
+		if cand < visible && s.slots[cand].channel != nil {
+			return cand
+		}
+	}
+	bestSlot, bestDist := -1, cols+rows+1
+	if dRow != 0 {
+		for r := curRow + dRow; r >= 0 && r < rows; r += dRow {
+			for c := 0; c < cols; c++ {
+				cand := r*cols + c
+				if cand >= visible || s.slots[cand].channel == nil {
+					continue
+				}
+				dist := c - curCol
+				if dist < 0 {
+					dist = -dist
+				}
+				if dist < bestDist {
+					bestSlot, bestDist = cand, dist
+				}
+			}
+			if bestSlot >= 0 {
+				return bestSlot
+			}
+		}
+	}
+	if dCol != 0 {
+		for c := curCol + dCol; c >= 0 && c < cols; c += dCol {
+			for r := 0; r < rows; r++ {
+				cand := r*cols + c
+				if cand >= visible || s.slots[cand].channel == nil {
+					continue
+				}
+				dist := r - curRow
+				if dist < 0 {
+					dist = -dist
+				}
+				if dist < bestDist {
+					bestSlot, bestDist = cand, dist
+				}
+			}
+			if bestSlot >= 0 {
+				return bestSlot
+			}
+		}
+	}
+	return -1
 }
 
 // toggleSplitLayoutMode cycles through the five layouts in toolbar order.
@@ -1275,21 +1567,45 @@ func (a *app) toggleSplitLayoutMode() {
 // splitDigitKeys maps slot 0..8 to the 1..9 keys.
 var splitDigitKeys = [maxSplitSlots]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
 
-// splitWindowFullScreenExit leaves the live split window's native fullscreen
-// and reports whether it did, so Escape can mirror the single player: the
-// first press leaves fullscreen, the next closes the window. Tests replace the
-// hook to observe the order without a native window backend.
-var splitWindowFullScreenExit = func(a *app) bool {
-	v, ok := windowManagers.Load(a)
-	if !ok {
-		return false
+// splitWindowGOOS, splitWindowMenuOwnsF11, splitWindowFullScreenToggle, and
+// splitWindowFullScreenExit coordinate Split window fullscreen shortcuts across
+// platforms and remain injectable for deterministic headless tests.
+var (
+	splitWindowGOOS       = func() string { return runtime.GOOS }
+	splitWindowMenuOwnsF11 = func(a *app, goos string) bool {
+		v, ok := windowManagers.Load(a)
+		if !ok {
+			return false
+		}
+		m, _ := v.(*windowManager)
+		if m == nil {
+			return false
+		}
+		return m.menuOwnsPlayerF11(goos)
 	}
-	m, _ := v.(*windowManager)
-	if m == nil {
-		return false
+	splitWindowFullScreenToggle = func(a *app) bool {
+		v, ok := windowManagers.Load(a)
+		if !ok {
+			return false
+		}
+		m, _ := v.(*windowManager)
+		if m == nil {
+			return false
+		}
+		return m.toggleSplitWindowFullScreen()
 	}
-	return m.exitSplitWindowFullScreen()
-}
+	splitWindowFullScreenExit = func(a *app) bool {
+		v, ok := windowManagers.Load(a)
+		if !ok {
+			return false
+		}
+		m, _ := v.(*windowManager)
+		if m == nil {
+			return false
+		}
+		return m.exitSplitWindowFullScreen()
+	}
+)
 
 // closeSplitWindow asks window.go to close the native window when its hook is wired, and always
 // tears down the slots so no relay or native player outlives the window.
@@ -1326,6 +1642,9 @@ func (a *app) closeSplitRuntime() {
 	}
 	s := v.(*splitWindowState)
 	s.windowGen = nextSplitWindowGen()
+	s.cancelPickerAllJobs()
+	s.cancelPresetApplyJob()
+	s.cancelPresetMutateJob()
 	var surfaces []nativePlayerSurface
 	for i := range s.slots {
 		slot := &s.slots[i]
@@ -1611,7 +1930,9 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 					).
 					KeepFocus().
 					Label(tr("分屏布局")).
-					Tooltip(func() string { return i18n.T(lang(), "分屏布局") + " (L)" })
+					Tooltip(func() string {
+						return i18n.T(lang(), "分屏布局") + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "(L)")
+					})
 				layoutBtn.Children(func() {
 					ui.Icon(lucide.LayoutGrid()).Style(
 						s.FontSize(13), s.NoShrink(true),
@@ -1649,7 +1970,9 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 					LabelAt: func(i int) string { return i18n.T(lang(), splitLayoutLabels[i]) },
 				})
 				seg.Style(s.NoShrink(true)).Label(tr("分屏布局"))
-				seg.Tooltip(func() string { return i18n.T(lang(), "分屏布局") + " (L)" })
+				seg.Tooltip(func() string {
+					return i18n.T(lang(), "分屏布局") + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "(L)")
+				})
 			})
 
 			ui.Box().Style(s.Grow(1), s.MinWidth(0))
@@ -1670,7 +1993,9 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 				).
 				KeepFocus().
 				Label(tr("分屏预设")).
-				Tooltip(func() string { return i18n.T(lang(), "分屏预设") + " (P)" })
+				Tooltip(func() string {
+					return i18n.T(lang(), "分屏预设") + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "(P)")
+				})
 			presetsBtn.Children(func() {
 				ui.Icon(lucide.BookmarkPlus()).Style(
 					s.FontSize(13), s.NoShrink(true),
@@ -1740,7 +2065,9 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 				KeepFocus().
 				Disabled(func() bool { return sw.populated.Get() == 0 }).
 				Label(splitAudioReadoutText(w, sw, st)).
-				Tooltip(func() string { return i18n.T(lang(), "发声") + " (1–9)" })
+				Tooltip(func() string {
+					return i18n.T(lang(), "发声") + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "(1–9)")
+				})
 			readout.Children(func() {
 				ui.Icon(func() *ui.SVG {
 					if sw.liveAudio.Get() {
@@ -1799,7 +2126,9 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 				).
 				KeepFocus().
 				Label(muteLabel).
-				Tooltip(func() string { return muteLabel() + " (M)" })
+				Tooltip(func() string {
+					return muteLabel() + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "(M)")
+				})
 			muteBtn.Children(func() {
 				ui.Icon(func() *ui.SVG {
 					if sw.w.split.globalMuted.Get() {
@@ -2315,7 +2644,7 @@ func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int
 	changeTitle := splitI18nFormat(w, "更换画面 %d 的频道", idx+1)
 	zoomTitle := func() string {
 		if zoomed() {
-			return i18n.T(lang(), "恢复分屏网格 (Esc)")
+			return isolateParenthesizedHint(w.appearance.resolvedLang.Get(), i18n.T(lang(), "恢复分屏网格 (Esc)"), "(Esc)")
 		}
 		return i18n.T(lang(), "放大此画面 (Space)")
 	}
@@ -2353,7 +2682,7 @@ func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int
 			return lucide.VolumeX()
 		}
 		splitGlassIcon(audioIcon, audioTitle, func() string {
-			return audioTitle() + " (" + strconv.Itoa(idx+1) + ")"
+			return audioTitle() + " " + i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Get(), "("+strconv.Itoa(idx+1)+")")
 		}, audible, false, func() { a.toggleSplitSlotAudio(idx) }).KeepFocus()
 
 		ui.Show(compact, func() {
@@ -2361,7 +2690,7 @@ func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int
 			more := splitGlassIcon(lucide.Ellipsis(), moreTitle, moreTitle, func() bool { return false }, false, nil).KeepFocus()
 			more.Menu(func(m *ui.Menu) {
 				if zoomed() {
-					m.Item(i18n.T(lang(), "恢复分屏网格 (Esc)")).OnClick(func() {
+					m.Item(isolateParenthesizedHint(w.appearance.resolvedLang.Get(), i18n.T(lang(), "恢复分屏网格 (Esc)"), "(Esc)")).OnClick(func() {
 						if cur, ok := a.lookupSplitState(); ok {
 							a.exitSplitZoom(cur)
 						}
@@ -2405,15 +2734,25 @@ func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int
 
 }
 
+// isolateParenthesizedHint wraps a trailing parenthesized shortcut badge such
+// as "(Esc)" in an RTL-safe LTR isolate without altering LTR locales.
+func isolateParenthesizedHint(lang i18n.Lang, label, hint string) string {
+	if hint == "" || !strings.HasSuffix(label, " "+hint) {
+		return label
+	}
+	return strings.TrimSuffix(label, " "+hint) + " " + i18n.IsolateDisplayLTR(lang, hint)
+}
+
 // buildSplitTileMenu fills a tile's right-click menu with its slot's actions. Items the slot
 // cannot take, as Retry without a failure, are left out rather than shown disabled.
 func (a *app) buildSplitTileMenu(m *ui.Menu, st *splitWindowState, idx int) {
+	resolvedLang := i18n.ResolveLanguage(a.settings.language)
 	tr := func(text string) string { return i18n.T(a.settings.language, text) }
 	slot := &st.slots[idx]
 	if slot.channel != nil {
 		m.Item(tr("聚焦音频")).OnClick(func() { a.focusSplitSlot(idx) })
 		if st.zoomedSlot == idx {
-			m.Item(tr("恢复分屏网格 (Esc)")).OnClick(func() { a.exitSplitZoom(st) })
+			m.Item(isolateParenthesizedHint(resolvedLang, tr("恢复分屏网格 (Esc)"), "(Esc)")).OnClick(func() { a.exitSplitZoom(st) })
 		} else {
 			m.Item(tr("放大此画面 (Space)")).OnClick(func() { a.toggleSplitZoom(idx) })
 		}
@@ -2432,6 +2771,21 @@ func (a *app) buildSplitTileMenu(m *ui.Menu, st *splitWindowState, idx int) {
 	}
 }
 
+// clearSplitPickerQueryIfNonEmpty clears a non-empty picker search query and refreshes the
+// filtered list, reporting whether a query was cleared.
+func (a *app) clearSplitPickerQueryIfNonEmpty(w *windowSignals, sw *splitWindowUI, st *splitWindowState) bool {
+	if st == nil || (w.split.pickerQuery.Peek() == "" && st.pickerQuery == "") {
+		return false
+	}
+	st.pickerQuery = ""
+	st.pickerSelected = -1
+	st.pickerFilterValid = false
+	w.split.pickerQuery.Set("")
+	w.split.pickerSelectedKey.Set("")
+	a.refreshSplitPickerEntries(sw)
+	return true
+}
+
 // mountSplitPicker mounts the channel picker modal for pickerSlot with a virtualized list.
 // The list chooses by stable channel key; a single click or Enter assigns the channel.
 func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
@@ -2440,7 +2794,13 @@ func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWin
 	lobeModalKeyed("sp-picker-modal", sw.pickerOpen, func() {
 		a.closeSplitPicker()
 	}, func() {
-		ui.Column().Style(s.Width(520), s.MaxWidth(560), s.Gap(10)).Children(func() {
+		ui.Column().Style(s.Width(520), s.MaxWidth(560), s.Gap(10)).
+			OverlayShortcut(0, ui.KeyEscape, func() {
+				if a.clearSplitPickerQueryIfNonEmpty(w, sw, st) {
+					return
+				}
+				a.closeSplitPicker()
+			}).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(tr("选择分屏频道")).Style(
 					s.FontSize(15), s.FontWeight(600), s.Grow(1), s.SingleLine(true),
@@ -2478,6 +2838,13 @@ func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWin
 						sw.pickerList.Focus()
 					}
 				})
+				pickerAllTabLabel := func() string {
+					_ = w.split.pickerEntries.Get()
+					if len(a.splitPickerConfigs()) > 1 {
+						return i18n.T(lang(), "全部频道")
+					}
+					return i18n.T(lang(), "当前配置")
+				}
 				action.Segmented(w.split.pickerSource, make([]string, 2), action.SegmentedProps{
 					Variant: action.SegmentedFilled,
 					Size:    theme.Small,
@@ -2485,9 +2852,9 @@ func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWin
 						if i == 1 {
 							return i18n.T(lang(), "收藏")
 						}
-						return i18n.T(lang(), "当前配置")
+						return pickerAllTabLabel()
 					},
-				}).Style(s.NoShrink(true)).Label(tr("当前配置"))
+				}).Style(s.NoShrink(true)).Label(pickerAllTabLabel)
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Height(240)).Children(func() {
@@ -2509,6 +2876,10 @@ func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWin
 				})
 				list.Select(w.split.pickerSelectedKey)
 				list.OnActivate(func(entry splitPickerEntry) {
+					if !a.splitPickerEntryLive(entry) {
+						a.refreshSplitPickerEntries(sw)
+						return
+					}
 					a.assignSplitSlotChannel(st.pickerSlot, entry.configID, entry.channel)
 				})
 				list.RowLabel(func(entry splitPickerEntry) string { return entry.channel.Name() })
@@ -2531,12 +2902,26 @@ func (a *app) commitSplitPickerSelection(s *splitWindowState) {
 	if s == nil || s.pickerSlot < 0 {
 		return
 	}
-	entries := a.filteredSplitPickerEntries(s)
+	entries := s.pickerFiltered
+	if !a.hasDispatcher() {
+		entries = a.filteredSplitPickerEntries(s)
+	}
 	if s.pickerSelected < 0 || s.pickerSelected >= len(entries) {
 		return
 	}
 	entry := entries[s.pickerSelected]
+	if !a.splitPickerEntryLive(entry) {
+		return
+	}
 	a.assignSplitSlotChannel(s.pickerSlot, entry.configID, entry.channel)
+}
+
+func (a *app) splitPickerEntryLive(entry splitPickerEntry) bool {
+	if entry.configID == "" {
+		return true
+	}
+	cfg := a.findConfigByID(entry.configID)
+	return cfg != nil && !cfg.Archive
 }
 
 // mountSplitPickerRow mounts one channel row with a calm opaque dark-cinema
@@ -2545,7 +2930,7 @@ func (a *app) commitSplitPickerSelection(s *splitWindowState) {
 func (a *app) mountSplitPickerRow(w *windowSignals, sw *splitWindowUI, st *splitWindowState, entry splitPickerEntry, row ui.ListRow) {
 	tr := trFunc(w)
 	used := a.splitChannelSlotIndex(entry.channel)
-	cell := ui.Box().
+	cell := ui.Row().
 		Style(
 			s.Width(s.Fill), s.Padding(7, 10), s.Gap(10),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -2569,6 +2954,10 @@ func (a *app) mountSplitPickerRow(w *windowSignals, sw *splitWindowUI, st *split
 		).
 		Label(entry.channel.Name())
 	cell.OnClick(func() {
+		if !a.splitPickerEntryLive(entry) {
+			a.refreshSplitPickerEntries(sw)
+			return
+		}
 		w.split.pickerSelectedKey.Set(entry.listKey())
 		a.assignSplitSlotChannel(st.pickerSlot, entry.configID, entry.channel)
 	})
@@ -2592,8 +2981,16 @@ func (a *app) mountSplitPickerRow(w *windowSignals, sw *splitWindowUI, st *split
 					return s.TextColor(tk.Text)
 				}),
 			)
-			if group := strings.TrimSpace(entry.channel.Group()); group != "" {
-				ui.Text(group).Style(
+			subtitle := strings.TrimSpace(entry.channel.Group())
+			if entry.showConfig && entry.configTitle != "" {
+				if subtitle != "" {
+					subtitle = entry.configTitle + " · " + subtitle
+				} else {
+					subtitle = entry.configTitle
+				}
+			}
+			if subtitle != "" {
+				ui.Text(subtitle).Style(
 					s.FontSize(10.5), s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
 						if row.Selected() {
@@ -2605,7 +3002,7 @@ func (a *app) mountSplitPickerRow(w *windowSignals, sw *splitWindowUI, st *split
 			}
 		})
 		if used >= 0 {
-			lobeTag(tr("使用中"), display.TagGray, display.TagOutlined)
+			lobeTag(tr("使用中"), display.TagGray, display.TagOutlined).Style(s.NoShrink(true))
 		}
 	})
 }
@@ -2631,19 +3028,48 @@ func (a *app) splitChannelSlotIndex(ch model.Channel) int {
 	return -1
 }
 
+func (a *app) splitPickerConfigSummaryAvailability() (hasAny, hasUnhydrated bool) {
+	for _, cfg := range a.splitPickerConfigs() {
+		if len(cfg.Channels) > 0 || a.store == nil || a.channelsLoaded[cfg.ID] {
+			banned := groupSet(cfg.BanCategoryList)
+			for _, ch := range cfg.Channels {
+				if !banned[ch.Group()] {
+					hasAny = true
+					break
+				}
+			}
+			continue
+		}
+		hasUnhydrated = true
+		if cfg.ChannelCount > 0 {
+			hasAny = true
+		}
+	}
+	return hasAny, hasUnhydrated
+}
+
 // openSplitPicker opens the picker modal for slot idx and queues search auto-focus.
 func (a *app) openSplitPicker(idx int) {
 	s := a.splitState()
 	if idx < 0 || idx >= splitLayoutSlotCount(s.layoutMode) {
 		return
 	}
+	s.cancelPickerAllJobs()
 	s.clearConfirmOpen = false
 	s.presetMenuOpen = false
 	s.pickerSlot = idx
 	s.pickerQuery = ""
 	s.pickerSelected = -1
 	s.pickerSource = 0
-	if len(a.favorites) > 0 && len(a.filteredSplitPickerEntries(s)) == 0 {
+	s.pickerAutoSwitchFav = false
+	if a.hasDispatcher() {
+		hasAny, hasUnhydrated := a.splitPickerConfigSummaryAvailability()
+		if len(a.favorites) > 0 && !hasAny && !hasUnhydrated {
+			s.pickerSource = 1
+		} else if len(a.favorites) > 0 && hasUnhydrated {
+			s.pickerAutoSwitchFav = true
+		}
+	} else if len(a.favorites) > 0 && len(a.filteredSplitPickerEntries(s)) == 0 {
 		s.pickerSource = 1
 	}
 	s.pickerFilterValid = false
@@ -2656,10 +3082,31 @@ func (a *app) closeSplitPicker() {
 	if !ok {
 		return
 	}
+	s.cancelPickerAllJobs()
+	s.pickerAutoSwitchFav = false
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
 	a.publishUI(changeSplitLayout)
+}
+
+// splitPickerConfigs returns all non-archived configs in display order: the active
+// non-archived config first, followed by all other non-archived configs in a.configs order.
+func (a *app) splitPickerConfigs() []*model.Config {
+	out := make([]*model.Config, 0, len(a.configs))
+	active := a.activeConfig()
+	activeID := ""
+	if active != nil && !active.Archive {
+		out = append(out, active)
+		activeID = active.ID
+	}
+	for _, cfg := range a.configs {
+		if cfg == nil || cfg.Archive || cfg.ID == activeID {
+			continue
+		}
+		out = append(out, cfg)
+	}
+	return out
 }
 
 // splitPickerSource identifies the selected tab and its current generation.
@@ -2667,30 +3114,533 @@ func (a *app) splitPickerSource(source int) splitPickerSourceKey {
 	if source == 1 {
 		return splitPickerSourceKey{source: source, favRev: a.favoritesRev, count: len(a.favorites)}
 	}
-	if cfg := a.activeConfig(); cfg != nil {
-		return splitPickerSourceKey{
-			source: source, config: cfg, rev: cfg.Rev, memRev: a.configRevs[cfg.ID],
-			count: len(cfg.Channels),
-		}
+	cfgs := a.splitPickerConfigs()
+	if len(cfgs) == 0 {
+		return splitPickerSourceKey{source: source}
 	}
-	return splitPickerSourceKey{source: source}
+	var b strings.Builder
+	activeID := ""
+	if active := a.activeConfig(); active != nil && !active.Archive {
+		activeID = active.ID
+	}
+	totalCount := 0
+	readableConfigs := 0
+	for _, cfg := range cfgs {
+		if a.hydrateSplitConfigChannels(cfg) != splitHydrateOK {
+			continue
+		}
+		readableConfigs++
+		totalCount += len(cfg.Channels)
+		b.WriteString(cfg.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(cfg.Title)
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.FormatInt(cfg.Rev, 10))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.FormatUint(a.configRevs[cfg.ID], 10))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.Itoa(len(cfg.Channels)))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.Itoa(len(cfg.BanCategoryList)))
+		for _, g := range cfg.BanCategoryList {
+			b.WriteByte('\x1f')
+			b.WriteString(g)
+		}
+		b.WriteByte('\x1e')
+	}
+	return splitPickerSourceKey{
+		source:      source,
+		activeID:    activeID,
+		configSig:   b.String(),
+		configCount: readableConfigs,
+		count:       totalCount,
+	}
 }
 
 func (a *app) collectSplitPickerEntries(key splitPickerSourceKey) []splitPickerEntry {
 	out := make([]splitPickerEntry, 0, key.count)
-	if cfg := key.config; cfg != nil {
-		banned := groupSet(cfg.BanCategoryList)
-		for i, ch := range cfg.Channels {
-			if !banned[ch.Group()] {
-				out = append(out, splitPickerEntry{configID: cfg.ID, channel: ch, ordinal: i})
-			}
-		}
-	} else if key.source == 1 {
+	if key.source == 1 {
 		for i, fav := range a.favorites {
 			out = append(out, splitPickerEntry{channel: fav.Channel, ordinal: i})
 		}
+		return out
+	}
+	cfgs := a.splitPickerConfigs()
+	multiConfig := len(cfgs) > 1
+	for _, cfg := range cfgs {
+		if a.hydrateSplitConfigChannels(cfg) != splitHydrateOK {
+			continue
+		}
+		banned := groupSet(cfg.BanCategoryList)
+		showConfig := multiConfig && cfg.ID != key.activeID
+		cfgTitle := strings.TrimSpace(cfg.Title)
+		for i, ch := range cfg.Channels {
+			if !banned[ch.Group()] {
+				out = append(out, splitPickerEntry{
+					configID:    cfg.ID,
+					configTitle: cfgTitle,
+					showConfig:  showConfig,
+					channel:     ch,
+					ordinal:     i,
+				})
+			}
+		}
 	}
 	return out
+}
+
+// splitPickerReadySourceKey builds the source cache key from already-hydrated
+// in-memory configs without performing any SQLite reads, and reports whether
+// any non-archived config still awaits SQLite hydration.
+func (a *app) splitPickerReadySourceKey(source int) (splitPickerSourceKey, bool) {
+	if source == 1 {
+		return splitPickerSourceKey{source: source, favRev: a.favoritesRev, count: len(a.favorites)}, false
+	}
+	cfgs := a.splitPickerConfigs()
+	if len(cfgs) == 0 {
+		return splitPickerSourceKey{source: source}, false
+	}
+	var b strings.Builder
+	activeID := ""
+	if active := a.activeConfig(); active != nil && !active.Archive {
+		activeID = active.ID
+	}
+	totalCount := 0
+	readableConfigs := 0
+	hasUnhydrated := false
+	for _, cfg := range cfgs {
+		if len(cfg.Channels) == 0 && a.store != nil && !a.channelsLoaded[cfg.ID] {
+			hasUnhydrated = true
+			continue
+		}
+		readableConfigs++
+		totalCount += len(cfg.Channels)
+		b.WriteString(cfg.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(cfg.Title)
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.FormatInt(cfg.Rev, 10))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.FormatUint(a.configRevs[cfg.ID], 10))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.Itoa(len(cfg.Channels)))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.Itoa(len(cfg.BanCategoryList)))
+		for _, g := range cfg.BanCategoryList {
+			b.WriteByte('\x1f')
+			b.WriteString(g)
+		}
+		b.WriteByte('\x1e')
+	}
+	return splitPickerSourceKey{
+		source:      source,
+		activeID:    activeID,
+		configSig:   b.String(),
+		configCount: readableConfigs,
+		count:       totalCount,
+	}, hasUnhydrated
+}
+
+// splitPickerCatalogKey snapshots the live non-archived config catalog structure
+// (active config ID, config order, IDs, titles, revisions, and banned groups)
+// independent of lazy channel-slice hydration so async picker hydration can detect
+// any config archive, deletion, addition, reorder, or metadata edit on completion.
+func (a *app) splitPickerCatalogKey() string {
+	cfgs := a.splitPickerConfigs()
+	if len(cfgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if active := a.activeConfig(); active != nil && !active.Archive {
+		b.WriteString(active.ID)
+	}
+	b.WriteByte('\x1d')
+	for _, cfg := range cfgs {
+		b.WriteString(cfg.ID)
+		b.WriteByte('\x1f')
+		b.WriteString(strings.TrimSpace(cfg.Title))
+		b.WriteByte('\x1f')
+		b.WriteString(strconv.FormatInt(cfg.Rev, 10))
+		for _, g := range cfg.BanCategoryList {
+			b.WriteByte('\x1f')
+			b.WriteString(g)
+		}
+		b.WriteByte('\x1e')
+	}
+	return b.String()
+}
+
+func buildSplitPickerSearchIndex(entries []splitPickerEntry) []splitPickerSearchText {
+	searchText := make([]splitPickerSearchText, len(entries))
+	for i := range entries {
+		_ = entries[i].listKey()
+		searchText[i] = splitPickerSearchText{
+			pagesLoweredChannel: newPagesLoweredChannel(entries[i].channel),
+			tvg:                 strings.ToLower(entries[i].channel.TvgName()),
+		}
+	}
+	return searchText
+}
+
+func filterSplitPickerEntriesSlice(all []splitPickerEntry, searchText []splitPickerSearchText, rawQuery string) []splitPickerEntry {
+	query := normalizedChannelQuery(rawQuery)
+	if query == "" {
+		return all
+	}
+	filtered := make([]splitPickerEntry, 0, min(len(all), 128))
+	for i, text := range searchText {
+		if text.matches(query) || strings.Contains(text.tvg, query) {
+			filtered = append(filtered, all[i])
+		}
+	}
+	return filtered
+}
+
+type splitPickerAsyncConfigSnapshot struct {
+	target     configChannelLoad
+	title      string
+	showConfig bool
+	banList    []string
+	channels   []model.Channel
+	needsRead  bool
+	fresh      *model.Config
+	err        error
+}
+
+// startSplitPickerAsyncJob hydrates uncached SQLite configs and filters large
+// channel catalogs off the UI thread when a dispatcher is installed. Rapid
+// typing cancels stale search passes via pickerGen while letting an already
+// running SQLite hydration finish once and re-filter the newest query.
+func (a *app) startSplitPickerAsyncJob(st *splitWindowState) {
+	if st == nil || st.pickerSlot < 0 || a.isShuttingDown() {
+		return
+	}
+	winGen := st.windowGen
+	sourceTab := st.pickerSource
+	rawQuery := st.pickerQuery
+	expectedEpoch := a.storeEpoch.Load()
+
+	readyKey, hasUnhydrated := a.splitPickerReadySourceKey(sourceTab)
+	if sourceTab == 0 && hasUnhydrated && st.pickerHydrateActive &&
+		st.pickerHydrateSource == sourceTab && st.pickerHydrateEpoch == expectedEpoch {
+		return
+	}
+	st.cancelPickerSearchJob()
+	pickerGen := st.pickerGen
+	if !hasUnhydrated && st.pickerAll != nil && st.pickerSourceKey == readyKey && st.pickerSearchText != nil {
+		baseAll := st.pickerAll
+		baseSearch := st.pickerSearchText
+		ctx, cancel := context.WithCancel(a.baseContext())
+		st.pickerSearchCancel = cancel
+		go func() {
+			defer cancel()
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			filtered := filterSplitPickerEntriesSlice(baseAll, baseSearch, rawQuery)
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			a.dispatchUI(changeSplitLayout, func() {
+				cur, ok := a.lookupSplitState()
+				if !ok || cur != st || cur.windowGen != winGen || cur.pickerGen != pickerGen || cur.pickerSlot < 0 || a.isShuttingDown() {
+					return
+				}
+				cur.pickerSearchCancel = nil
+				cur.pickerFiltered = filtered
+				cur.pickerFilterKey = rawQuery
+				cur.pickerFilterValid = true
+				cur.pickerResultsRev++
+				a.publishUI(changeSplitLayout)
+			})
+		}()
+		return
+	}
+
+	if sourceTab == 1 {
+		favs := make([]model.Channel, len(a.favorites))
+		for i := range a.favorites {
+			favs[i] = a.favorites[i].Channel
+		}
+		ctx, cancel := context.WithCancel(a.baseContext())
+		st.pickerSearchCancel = cancel
+		go func() {
+			defer cancel()
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			builtAll := make([]splitPickerEntry, len(favs))
+			for i, ch := range favs {
+				builtAll[i] = splitPickerEntry{channel: ch, ordinal: i}
+			}
+			builtSearch := buildSplitPickerSearchIndex(builtAll)
+			filtered := filterSplitPickerEntriesSlice(builtAll, builtSearch, rawQuery)
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			a.dispatchUI(changeSplitLayout, func() {
+				cur, ok := a.lookupSplitState()
+				if !ok || cur != st || cur.windowGen != winGen || cur.pickerSlot < 0 || cur.pickerSource != 1 || a.isShuttingDown() {
+					return
+				}
+				nowKey, _ := a.splitPickerReadySourceKey(1)
+				if nowKey != readyKey {
+					a.startSplitPickerAsyncJob(cur)
+					return
+				}
+				cur.pickerAll = builtAll
+				cur.pickerSourceKey = readyKey
+				cur.pickerSearchText = builtSearch
+				if cur.pickerQuery != rawQuery {
+					a.startSplitPickerAsyncJob(cur)
+					return
+				}
+				cur.pickerSearchCancel = nil
+				cur.pickerFiltered = filtered
+				cur.pickerFilterKey = rawQuery
+				cur.pickerFilterValid = true
+				cur.pickerResultsRev++
+				a.publishUI(changeSplitLayout)
+			})
+		}()
+		return
+	}
+
+	// If a SQLite hydration job for this same epoch and tab is already running,
+	// let it finish and re-filter the latest pickerQuery upon completion.
+	if st.pickerHydrateCancel != nil {
+		st.pickerHydrateGen++
+		st.pickerHydrateCancel()
+		st.pickerHydrateCancel = nil
+		st.pickerHydrateActive = false
+	}
+
+	startCatalogKey := a.splitPickerCatalogKey()
+	cfgs := a.splitPickerConfigs()
+	activeID := ""
+	if active := a.activeConfig(); active != nil && !active.Archive {
+		activeID = active.ID
+	}
+	multiConfig := len(cfgs) > 1
+	snaps := make([]splitPickerAsyncConfigSnapshot, 0, len(cfgs))
+	needsStore := false
+	estCount := 0
+	for _, cfg := range cfgs {
+		needsRead := len(cfg.Channels) == 0 && a.store != nil && !a.channelsLoaded[cfg.ID]
+		needsStore = needsStore || needsRead
+		if needsRead {
+			estCount += max(0, cfg.ChannelCount)
+		} else {
+			estCount += len(cfg.Channels)
+		}
+		snaps = append(snaps, splitPickerAsyncConfigSnapshot{
+			target:     a.captureConfigChannelLoad(cfg),
+			title:      strings.TrimSpace(cfg.Title),
+			showConfig: multiConfig && cfg.ID != activeID,
+			banList:    slices.Clone(cfg.BanCategoryList),
+			channels:   cfg.Channels,
+			needsRead:  needsRead,
+		})
+	}
+
+	storePtr := a.store
+	if needsStore {
+		if a.storeRestorePending.Load() || a.isShuttingDown() || !a.beginStoreWrite() {
+			return
+		}
+		if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+			a.endStoreWrite()
+			return
+		}
+	}
+
+	ctx, cancel := context.WithCancel(a.baseContext())
+	var hydrateGen uint64
+	if needsStore {
+		st.pickerHydrateGen++
+		hydrateGen = st.pickerHydrateGen
+		st.pickerHydrateCancel = cancel
+		st.pickerHydrateActive = true
+		st.pickerHydrateEpoch = expectedEpoch
+		st.pickerHydrateSource = sourceTab
+	} else {
+		st.pickerSearchCancel = cancel
+	}
+
+	go func() {
+		if needsStore {
+			defer a.endStoreWrite()
+		}
+		defer cancel()
+		for i := range snaps {
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			if !snaps[i].needsRead {
+				continue
+			}
+			fresh, err := a.readSplitConfigOffThread(storePtr, expectedEpoch, snaps[i].target.id)
+			if err == nil {
+				if fresh == nil || fresh.ID != snaps[i].target.id || fresh.Archive || fresh.Rev < snaps[i].target.rev {
+					err = store.ErrConfigConflict
+				} else {
+					fresh.NormalizeDefaults()
+					snaps[i].channels = fresh.Channels
+					snaps[i].title = strings.TrimSpace(fresh.Title)
+					snaps[i].banList = fresh.BanCategoryList
+				}
+			}
+			snaps[i].fresh = fresh
+			snaps[i].err = err
+		}
+		if ctx.Err() != nil || a.isShuttingDown() {
+			return
+		}
+		builtAll := make([]splitPickerEntry, 0, estCount)
+		for i := range snaps {
+			snap := &snaps[i]
+			if snap.needsRead && snap.err != nil {
+				continue
+			}
+			banned := groupSet(snap.banList)
+			for ord, ch := range snap.channels {
+				if !banned[ch.Group()] {
+					builtAll = append(builtAll, splitPickerEntry{
+						configID:    snap.target.id,
+						configTitle: snap.title,
+						showConfig:  snap.showConfig,
+						channel:     ch,
+						ordinal:     ord,
+					})
+				}
+			}
+		}
+		builtSearch := buildSplitPickerSearchIndex(builtAll)
+		filtered := filterSplitPickerEntriesSlice(builtAll, builtSearch, rawQuery)
+		if ctx.Err() != nil || a.isShuttingDown() {
+			return
+		}
+		a.dispatchUI(changeSplitLayout, func() {
+			cur, ok := a.lookupSplitState()
+			if !ok || cur != st || cur.windowGen != winGen || a.isShuttingDown() {
+				return
+			}
+			if needsStore {
+				if cur.pickerHydrateGen != hydrateGen {
+					return
+				}
+				cur.pickerHydrateActive = false
+				cur.pickerHydrateCancel = nil
+			} else if cur.pickerGen != pickerGen {
+				return
+			}
+			hydratedMismatch := false
+			if needsStore {
+				if a.store != storePtr || a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+					return
+				}
+				for i := range snaps {
+					snap := &snaps[i]
+					cfg := a.findConfigByID(snap.target.id)
+					if cfg == nil || cfg.Archive {
+						hydratedMismatch = true
+						continue
+					}
+					if !snap.needsRead {
+						if !a.configChannelLoadCurrent(snap.target) {
+							hydratedMismatch = true
+						}
+						continue
+					}
+					if a.channelsLoaded[snap.target.id] {
+						hydratedMismatch = true
+						continue
+					}
+					if snap.err != nil {
+						if !a.configChannelLoadCurrent(snap.target) {
+							hydratedMismatch = true
+						}
+						continue
+					}
+					if !a.configChannelLoadCurrent(snap.target) {
+						hydratedMismatch = true
+						continue
+					}
+					a.installConfigChannels(snap.target.id, snap.target.rev, snap.fresh)
+				}
+			}
+			if cur.pickerSlot < 0 || cur.pickerSource != sourceTab {
+				return
+			}
+			// Verify all snapshot configs still match the live non-archived catalog; if any
+			// config was archived, deleted, added, reordered, or edited while the worker ran,
+			// discard the stale snapshot and rebuild once from the current live state.
+			currentCatalogKey := a.splitPickerCatalogKey()
+			catalogChanged := hydratedMismatch || currentCatalogKey != startCatalogKey
+			if !catalogChanged {
+				for i := range snaps {
+					cfg := a.findConfigByID(snaps[i].target.id)
+					if cfg == nil || cfg.Archive {
+						catalogChanged = true
+						break
+					}
+					if !snaps[i].needsRead && !a.configChannelLoadCurrent(snaps[i].target) {
+						catalogChanged = true
+						break
+					}
+				}
+			}
+			if catalogChanged {
+				cur.pickerAll = nil
+				cur.pickerSearchText = nil
+				if len(cur.pickerFiltered) > 0 {
+					pruned := cur.pickerFiltered[:0]
+					removed := false
+					for _, entry := range cur.pickerFiltered {
+						if a.splitPickerEntryLive(entry) {
+							pruned = append(pruned, entry)
+						} else {
+							removed = true
+						}
+					}
+					if removed {
+						cur.pickerFiltered = pruned
+						cur.pickerResultsRev++
+						a.publishUI(changeSplitLayout)
+					}
+				}
+				cur.pickerFilterKey = ""
+				cur.pickerFilterValid = false
+				a.startSplitPickerAsyncJob(cur)
+				return
+			}
+			nowKey, stillUnhydrated := a.splitPickerReadySourceKey(sourceTab)
+			if !stillUnhydrated || needsStore {
+				cur.pickerAll = builtAll
+				cur.pickerSourceKey = nowKey
+				cur.pickerSearchText = builtSearch
+			}
+			if cur.pickerAutoSwitchFav && len(builtAll) == 0 && len(a.favorites) > 0 && cur.pickerQuery == "" {
+				cur.pickerAutoSwitchFav = false
+				cur.pickerSource = 1
+				cur.pickerFilterValid = false
+				a.publishUI(changeSplitLayout)
+				a.startSplitPickerAsyncJob(cur)
+				return
+			}
+			cur.pickerAutoSwitchFav = false
+			if cur.pickerQuery != rawQuery {
+				a.startSplitPickerAsyncJob(cur)
+				return
+			}
+			cur.pickerSearchCancel = nil
+			cur.pickerFiltered = filtered
+			cur.pickerFilterKey = rawQuery
+			cur.pickerFilterValid = true
+			cur.pickerResultsRev++
+			a.publishUI(changeSplitLayout)
+		})
+	}()
 }
 
 // filteredSplitPickerEntries caches the source and lowercased search text
@@ -2708,27 +3658,10 @@ func (a *app) filteredSplitPickerEntries(s *splitWindowState) []splitPickerEntry
 		return s.pickerFiltered
 	}
 
-	query := normalizedChannelQuery(s.pickerQuery)
-	if query == "" {
-		s.pickerFiltered = s.pickerAll
-	} else {
-		if s.pickerSearchText == nil {
-			s.pickerSearchText = make([]splitPickerSearchText, len(s.pickerAll))
-			for i, entry := range s.pickerAll {
-				s.pickerSearchText[i] = splitPickerSearchText{
-					pagesLoweredChannel: newPagesLoweredChannel(entry.channel),
-					tvg:                 strings.ToLower(entry.channel.TvgName()),
-				}
-			}
-		}
-		filtered := make([]splitPickerEntry, 0, min(len(s.pickerAll), 128))
-		for i, text := range s.pickerSearchText {
-			if text.matches(query) || strings.Contains(text.tvg, query) {
-				filtered = append(filtered, s.pickerAll[i])
-			}
-		}
-		s.pickerFiltered = filtered
+	if s.pickerSearchText == nil && normalizedChannelQuery(s.pickerQuery) != "" {
+		s.pickerSearchText = buildSplitPickerSearchIndex(s.pickerAll)
 	}
+	s.pickerFiltered = filterSplitPickerEntriesSlice(s.pickerAll, s.pickerSearchText, s.pickerQuery)
 	s.pickerFilterKey = s.pickerQuery
 	s.pickerFilterValid = true
 	return s.pickerFiltered
@@ -2762,6 +3695,8 @@ func (a *app) assignSplitSlotChannelAtRouteWithCookies(idx int, cfgID string, ch
 		}
 	}
 	beginSplitAudioClaim(s, idx)
+	s.cancelPickerAllJobs()
+	s.pickerAutoSwitchFav = false
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
@@ -2932,6 +3867,55 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 	}
 }
 
+var (
+	splitLoopbackNoProxyOnce   sync.Once
+	splitLoopbackNoProxyClient *http.Client
+)
+
+// splitLoopbackNoProxyHTTPClient returns a dedicated direct-only HTTP client
+// (Proxy: nil) so probing or reading an app-owned local loopback relay URL
+// never routes 127.0.0.1/localhost through HTTP_PROXY or a custom proxy.
+func splitLoopbackNoProxyHTTPClient() *http.Client {
+	splitLoopbackNoProxyOnce.Do(func() {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.Proxy = nil
+		splitLoopbackNoProxyClient = &http.Client{Transport: tr}
+	})
+	return splitLoopbackNoProxyClient
+}
+
+// splitOwnsLocalRelayURL reports whether rawURL is the exact LocalURL of an
+// active relay session or DLNA loopback guard/upload proxy owned by this app
+// (including any live split-slot relay session).
+func (a *app) splitOwnsLocalRelayURL(rawURL string) bool {
+	if a == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if a.ownsLocalRelayURL(trimmed) {
+		return true
+	}
+	if a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(trimmed) {
+		return true
+	}
+	if s, ok := a.lookupSplitState(); ok && s != nil {
+		for i := range s.slots {
+			if sess := s.slots[i].relaySess; sess != nil && sess.LocalURL != "" && sess.LocalURL == trimmed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // prepareSplitSlotPlayback returns route setup errors before starting a pipeline.
 func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	slot := &s.slots[idx]
@@ -2943,14 +3927,30 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	ch := slot.routeChannel()
 	rawURL := splitSlotRawURL(slot)
 	cfg := a.findConfigByID(slot.configID)
+	stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken := a.stalkerParamsForChannel(cfg, ch)
+	stalkerMediaType, stalkerSeries := stalkerMediaParamsForChannel(ch)
+	hasStalkerLink := stalkerCmd != "" && stalkerPortal != "" && stalkerMAC != ""
+
+	if hasStalkerLink {
+		// Companion fusion legs (if any) still pass the local-origin gate; the
+		// Stalker-minted URL itself is gated strictly as a network stream once
+		// CreateLinkForMedia resolves it.
+		for _, member := range []string{ch[model.KeyFusionVideo], ch[model.KeyFusionAudio]} {
+			member = normalizePlaybackRawURL(member)
+			if member != "" && !isBuiltInNetworkStreamURL(member) &&
+				!a.allowsLocalFileOrigin(slot.configID, cfg, ch, member, false, stalkerCmd, localFileLaunchSplit, false) {
+				a.refuseSplitLocalOrigin(s, idx)
+				return ""
+			}
+		}
+		return a.startSplitSlotStalkerPlayback(s, idx, cfg, ch, stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken, stalkerMediaType, stalkerSeries)
+	}
+
 	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, idx)
 		return ""
 	}
-	switch {
-	case strings.TrimSpace(ch[model.KeyStalkerCmd]) != "":
-		return tr("分屏暂不支持动态解析频道")
-	case rawURL == "":
+	if rawURL == "" {
 		return tr("播放地址为空")
 	}
 	if dlnaChannelHasCastProvenance(ch) {
@@ -3001,6 +4001,154 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL, opts) {
 		closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		return ""
+	}
+	a.startSplitSlotRelay(s, idx, opts)
+	return ""
+}
+
+// startSplitSlotStalkerPlayback resolves a Stalker channel's CreateLinkForMedia
+// target (off the UI thread when a dispatcher is installed) and opens the
+// resolved stream natively with origin-scoped headers so portal credentials
+// never leak to cross-origin CDNs.
+func (a *app) startSplitSlotStalkerPlayback(
+	s *splitWindowState,
+	idx int,
+	cfg *model.Config,
+	ch model.Channel,
+	stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken, stalkerMediaType, stalkerSeries string,
+) string {
+	slot := &s.slots[idx]
+	tr := func(text string) string { return i18n.T(a.settings.language, text) }
+	portalClient, clientErr := a.httpClientForChannel(cfg, ch)
+	if clientErr != nil {
+		return tr("代理配置无效：") + clientErr.Error()
+	}
+	_, _, portalHdrs := a.resolveChannelHeadersForTarget(cfg, ch, stalkerPortal)
+	if !s.pollHealth {
+		s.nextHealthCheck = time.Time{}
+	}
+	startID := nextSplitStartID()
+	winGen := s.windowGen
+	slot.startID = startID
+	slot.loading = true
+	slot.errMsg = ""
+	slot.lastRelayMode = ""
+
+	if splitSlotPlaybackFn != nil {
+		defer closeBrowserHandoffIdleConnections(portalClient)
+		a.releaseSplitSlotNativeSurface(slot)
+		a.claimSplitSlotAudio(s, idx)
+		splitSlotPlaybackFn(a, idx, ch)
+		a.applySplitAudioFocus()
+		return ""
+	}
+
+	timeout := time.Duration(max(2, int(a.settings.playTimeout)))*time.Second + 12*time.Second
+	loadCtx, cancel := context.WithTimeout(a.baseContext(), timeout)
+	slot.cancel = cancel
+
+	resolve := func() (string, *source.StalkerClient, error) {
+		sc := &source.StalkerClient{
+			PortalURL: stalkerPortal,
+			MAC:       stalkerMAC,
+			Headers:   portalHdrs,
+			Client:    portalClient,
+		}
+		if stalkerEndpoint != "" && stalkerToken != "" {
+			sc.SeedSession(stalkerEndpoint, stalkerToken)
+		}
+		resolvedURL, err := sc.CreateLinkForMedia(loadCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
+		return resolvedURL, sc, err
+	}
+
+	if !a.hasDispatcher() {
+		defer cancel()
+		defer closeBrowserHandoffIdleConnections(portalClient)
+		resolvedURL, sc, cErr := resolve()
+		slot.cancel = nil
+		if cErr != nil {
+			return tr("Stalker 解析播放地址失败：") + cErr.Error()
+		}
+		return a.finishSplitStalkerResolvedOnUI(s, idx, cfg, ch, stalkerPortal, resolvedURL, sc, true)
+	}
+
+	go func() {
+		defer cancel()
+		defer closeBrowserHandoffIdleConnections(portalClient)
+		resolvedURL, sc, cErr := resolve()
+		if loadCtx.Err() == context.Canceled || a.isShuttingDown() {
+			return
+		}
+		a.dispatchUI(changeSplitTiles|changeSplitLayout, func() {
+			cur, ok := a.lookupSplitState()
+			if !ok || cur.windowGen != winGen || a.isShuttingDown() {
+				return
+			}
+			owner := splitStartupOwner(cur, startID)
+			if owner < 0 {
+				return
+			}
+			ownerSlot := &cur.slots[owner]
+			ownerSlot.cancel = nil
+			if cErr != nil {
+				a.failSplitSlotRoute(owner, i18n.T(a.settings.language, "Stalker 解析播放地址失败：")+cErr.Error())
+				return
+			}
+			curCfg := a.findConfigByID(ownerSlot.configID)
+			if msg := a.finishSplitStalkerResolvedOnUI(cur, owner, curCfg, ownerSlot.routeChannel(), stalkerPortal, resolvedURL, sc, false); msg != "" {
+				a.failSplitSlotRoute(owner, msg)
+			}
+		})
+	}()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
+	return ""
+}
+
+func (a *app) finishSplitStalkerResolvedOnUI(
+	s *splitWindowState,
+	idx int,
+	cfg *model.Config,
+	ch model.Channel,
+	stalkerPortal, resolvedURL string,
+	sc *source.StalkerClient,
+	inline bool,
+) string {
+	tr := func(text string) string { return i18n.T(a.settings.language, text) }
+	if sc != nil && cfg != nil && !cfg.Archive {
+		_ = sc.SyncConfigMeta(cfg)
+	}
+	resolvedURL = normalizePlaybackRawURL(resolvedURL)
+	if resolvedURL == "" {
+		return tr("播放地址为空")
+	}
+	slot := &s.slots[idx]
+	// A Stalker portal response is remote untrusted input: refuse any non-network
+	// or local-file path regardless of local config provenance.
+	if !isBuiltInNetworkStreamURL(resolvedURL) {
+		a.refuseSplitLocalOrigin(s, idx)
+		return ""
+	}
+	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, resolvedURL, false); refused {
+		a.refuseSplitLocalOrigin(s, idx)
+		return ""
+	}
+	opts, optsErr := a.splitSlotStreamOptionsForResolvedStalker(cfg, ch, resolvedURL, stalkerPortal, slot)
+	applySplitLowMemoryStreamOptions(s, &opts)
+	if optsErr != nil {
+		if errors.Is(optsErr, errSplitLocalOrigin) {
+			a.refuseSplitLocalOrigin(s, idx)
+			return ""
+		}
+		return tr("代理配置无效：") + optsErr.Error()
+	}
+	slot.streamURL = resolvedURL
+	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, resolvedURL, opts) {
+		closeBrowserHandoffIdleConnections(opts.HTTPClient)
+		return ""
+	}
+	if inline && (a.relaySrv == nil || !a.hasDispatcher()) {
+		closeBrowserHandoffIdleConnections(opts.HTTPClient)
+		return tr("播放运行时未就绪")
 	}
 	a.startSplitSlotRelay(s, idx, opts)
 	return ""
@@ -3095,7 +4243,7 @@ func (a *app) splitSlotNativeEligibleForOS(goos string, slot *splitSlot, ch mode
 	if splitOptsHasBrowserHandoffCookies(opts) {
 		return false
 	}
-	if (goos == "windows" || goos == "linux") && a.ownsLocalRelayURL(opts.URL) {
+	if (goos == "windows" || goos == "linux") && a.splitOwnsLocalRelayURL(opts.URL) {
 		return true
 	}
 	return opts.ProxyURL == "" && !opts.DisableSystemProxy
@@ -3143,7 +4291,7 @@ func (a *app) splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngi
 	if splitOptsHasBrowserHandoffCookies(opts) {
 		return true
 	}
-	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	ownedRelay := a.splitOwnsLocalRelayURL(rawURL)
 	return nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, hasDarwinProxyPolicy)
 }
 
@@ -3158,7 +4306,7 @@ func (a *app) splitSlotNativeProxyPlan(goos, backendKind, plannedEngine, rawURL 
 	if splitOptsHasBrowserHandoffCookies(opts) {
 		return true, false
 	}
-	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	ownedRelay := a.splitOwnsLocalRelayURL(rawURL)
 	if nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, false) {
 		return true, false
 	}
@@ -3177,7 +4325,7 @@ func (a *app) splitSlotNativeProxyPlan(goos, backendKind, plannedEngine, rawURL 
 func (a *app) beginSplitDarwinProxyLookup(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, backendKind, plannedEngine string) {
 	slot := &s.slots[idx]
 	startID, winGen := slot.startID, s.windowGen
-	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	ownedRelay := a.splitOwnsLocalRelayURL(rawURL)
 	ctx, cancel := context.WithCancel(a.baseContext())
 	slot.cancel = cancel
 	run := func() {
@@ -3505,7 +4653,7 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 	default:
 		if sess != nil && nativeHLSProbeCandidate(rawURL) {
 			probe := nativeHLSProbe{
-				client: http.DefaultClient, url: openCfg.PlayURL, mediaURL: rawURL,
+				client: splitLoopbackNoProxyHTTPClient(), url: openCfg.PlayURL, mediaURL: rawURL,
 				ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: true,
 			}
 			if a.hasDispatcher() {
@@ -3626,9 +4774,9 @@ func (a *app) completeSplitNativeOpen(s *splitWindowState, idx int, rawURL strin
 	}
 	if resolvedState == nativeHLSUnknown && !opts.IsFinite && (slot.channel == nil || !(*slot.channel).IsMediaVOD()) && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
 		client := opts.HTTPClient
-		ownedRelay := sess != nil || a.ownsLocalRelayURL(openCfg.PlayURL)
-		if sess != nil {
-			client = http.DefaultClient
+		ownedRelay := sess != nil || a.splitOwnsLocalRelayURL(openCfg.PlayURL)
+		if ownedRelay {
+			client = splitLoopbackNoProxyHTTPClient()
 		}
 		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, mediaURL: rawURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay}
 	}
@@ -4077,9 +5225,22 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 	return a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, nil)
 }
 
+func (a *app) splitSlotStreamOptionsForResolvedStalker(cfg *model.Config, ch model.Channel, resolvedURL, stalkerPortal string, slot *splitSlot) (player.StreamOptions, error) {
+	opts, err := a.splitSlotStreamOptionsForTarget(cfg, ch, resolvedURL, stalkerPortal, true, slot)
+	if err != nil {
+		return player.StreamOptions{}, err
+	}
+	opts.AllowLocalFile = false
+	return opts, nil
+}
+
 func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel, rawURL string, slot *splitSlot) (player.StreamOptions, error) {
+	return a.splitSlotStreamOptionsForTarget(cfg, ch, rawURL, "", false, slot)
+}
+
+func (a *app) splitSlotStreamOptionsForTarget(cfg *model.Config, ch model.Channel, rawURL, stalkerPortal string, resolvedStalker bool, slot *splitSlot) (player.StreamOptions, error) {
 	playURL, fusionAudioURL, fusion := fusionCastStreamURLs(ch)
-	if !fusion || playURL == "" {
+	if !fusion || playURL == "" || resolvedStalker {
 		playURL = normalizePlaybackRawURL(rawURL)
 	}
 	cfgID := ""
@@ -4089,12 +5250,13 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 	if slot != nil {
 		cfgID = slot.configID
 	}
-	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL, slot.isTrustedLocalRoute())
+	trustedLocal := !resolvedStalker && slot.isTrustedLocalRoute()
+	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL, trustedLocal)
 	if refused {
 		return player.StreamOptions{}, errSplitLocalOrigin
 	}
 	splitHeaderTarget := ch.URL()
-	if strings.TrimSpace(ch[model.KeyStalkerCmd]) == "" && strings.TrimSpace(playURL) != "" {
+	if (resolvedStalker || strings.TrimSpace(ch[model.KeyStalkerCmd]) == "") && strings.TrimSpace(playURL) != "" {
 		splitHeaderTarget = playURL
 	}
 	ua, ref, hdrs := a.resolveChannelHeadersForTarget(cfg, ch, splitHeaderTarget)
@@ -4102,18 +5264,46 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 	// scopePlaybackHeadersForTarget ensures a cross-origin Xtream target never
 	// receives portal credentials or the portal Referer.
 	ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, playURL, ref, hdrs)
-	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
-	if proxyErr != nil {
-		return player.StreamOptions{}, proxyErr
+	if resolvedStalker || strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
+		portal := strings.TrimSpace(stalkerPortal)
+		if portal == "" {
+			_, portal, _, _, _ = a.stalkerParamsForChannel(cfg, ch)
+		}
+		portalOrigin := source.CanonicalOrigin(portal)
+		resolvedOrigin := source.CanonicalOrigin(playURL)
+		if portalOrigin == "" || resolvedOrigin == "" || resolvedOrigin != portalOrigin {
+			hdrs = source.StripCredentialHeaders(player.FilterNominatedHeaders(hdrs))
+			ref = ""
+		}
 	}
-	client, clientErr := a.httpClientForChannel(cfg, ch)
-	if clientErr != nil {
-		return player.StreamOptions{}, clientErr
+	var (
+		proxyURL           string
+		disableSystemProxy bool
+		client             *http.Client
+	)
+	if a.splitOwnsLocalRelayURL(playURL) {
+		// An app-owned local loopback relay/guard URL is already bound on
+		// 127.0.0.1 and performs upstream proxy routing itself: never route the
+		// local loopback leg through custom or system/env proxies.
+		proxyURL = ""
+		disableSystemProxy = true
+		client = splitLoopbackNoProxyHTTPClient()
+	} else {
+		var proxyErr error
+		proxyURL, proxyErr = a.resolveProxyURLForChannel(cfg, ch)
+		if proxyErr != nil {
+			return player.StreamOptions{}, proxyErr
+		}
+		var clientErr error
+		client, clientErr = a.httpClientForChannel(cfg, ch)
+		if clientErr != nil {
+			return player.StreamOptions{}, clientErr
+		}
+		if jar := slot.browserHandoffCookieJarFor(ch); jar != nil {
+			client = browserHandoffCookieTransportWithJar(client, jar, playURL)
+		}
+		proxyURL, disableSystemProxy = browserHandoffRelayProxyOptions(client, proxyURL, a.disableSystemProxyForChannel(cfg, ch))
 	}
-	if jar := slot.browserHandoffCookieJarFor(ch); jar != nil {
-		client = browserHandoffCookieTransportWithJar(client, jar, playURL)
-	}
-	proxyURL, disableSystemProxy := browserHandoffRelayProxyOptions(client, proxyURL, a.disableSystemProxyForChannel(cfg, ch))
 	audioDelay := 0
 	if a.settings.homePodMode {
 		audioDelay = -player.HomePodAudioDelayCompensationMs

@@ -98,6 +98,10 @@ func (a *app) mountQuick(w *windowSignals) {
 		padR = max(max(padR, tb.Right)+8, 16)
 		return s.Edges{Right: padR, Left: padL}
 	}
+	// didInitialURLFocus gates urlIn.AutoFocus() to the window's initial mount
+	// on the Network tab, so switching tabs via keyboard (Local -> Left -> Right)
+	// does not steal focus from the segmented tab selector.
+	didInitialURLFocus := q.tab.Peek() != 0
 	var rootEl ui.Element
 	ui.Column().Key("qp-win-root").Ref(&rootEl).Style(
 		s.Width(s.Fill),
@@ -138,7 +142,7 @@ func (a *app) mountQuick(w *windowSignals) {
 				// translate reactively, so a live locale change never unmounts an
 				// input and never drops a typed draft or the keyboard focus.
 				ui.Show(func() bool { return q.tab.Get() == 0 },
-					func() { a.renderQuickPlayNetworkTab(w, q, confirm, edits, &rootEl) },
+					func() { a.renderQuickPlayNetworkTab(w, q, confirm, edits, &rootEl, &didInitialURLFocus) },
 					func() { a.renderQuickPlayLocalTab(w, q, confirm) },
 				)
 			})
@@ -278,7 +282,7 @@ func (a *app) submitQuickPlayForm(q *quickSignals, edits *quickPlayFormEdits) {
 	a.publishUI(changeQuick)
 }
 
-func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confirm *ui.Signal[int], edits *quickPlayFormEdits, rootEl *ui.Element) {
+func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confirm *ui.Signal[int], edits *quickPlayFormEdits, rootEl *ui.Element, didInitialURLFocus *bool) {
 	c := ui.Current()
 	tr := trFunc(w)
 	trText := func(key string) string { return i18n.T(a.settings.language, key) }
@@ -342,6 +346,15 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 						a.publishUI(changeQuick)
 					})
 					urlIn.OnSubmit(submit)
+					// The address is what the window is for: it takes the focus on the
+					// window's initial mount when opened on the Network tab, so typing
+					// or Cmd+V lands in it without a click. Subsequent tab switches must
+					// not call AutoFocus() again, or keyboard navigation on the segmented
+					// tab selector loses focus as soon as it lands on Network Playback.
+					if didInitialURLFocus != nil && !*didInitialURLFocus {
+						*didInitialURLFocus = true
+						urlIn.AutoFocus()
+					}
 					action.Button(tr("粘贴"), action.ButtonProps{
 						Variant: action.Default,
 					}).Key("qp-paste").OnClick(func() {
@@ -351,6 +364,10 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 							a.quickPlayURL = clip
 							a.quickPlayError = ""
 							a.publishUI(changeQuick)
+							// The button filled the address: hand it back to the
+							// field so Enter plays what was pasted instead of
+							// pressing Paste again.
+							urlIn.Focus()
 						}
 					})
 				})
@@ -563,6 +580,11 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 	})
 }
 
+// quickPlayRowTextEls, when a test sets it, receives each network-tab history
+// row's name and address text elements, so the test can read their Truncated
+// state; production leaves it nil.
+var quickPlayRowTextEls func(name string, nameEl, urlEl ui.Element)
+
 // renderQuickPlayHistoryRow renders one network-tab history row, with a divider
 // above every row but the first of the filtered list.
 func (a *app) renderQuickPlayHistoryRow(w *windowSignals, rec quickPlayRecord, rows *ui.Memo[[]quickPlayRecord]) {
@@ -585,17 +607,22 @@ func (a *app) renderQuickPlayHistoryRow(w *windowSignals, rec quickPlayRecord, r
 			a.publishUI(changeQuick)
 		}
 		quickPlayHistoryRowButton(rec.Name, fill, func() {
-			ui.Text(rec.Name).Style(
+			nameText := ui.Text(rec.Name).Style(
 				s.FontSize(13),
 				s.FontWeight(s.Medium),
 				s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
 			)
-			ui.Text(redactDisplayURL(rec.URL)).Style(
+			nameText.TooltipTruncated()
+			urlText := ui.Text(redactDisplayURL(rec.URL)).Style(
 				s.FontSize(11),
 				s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 			)
+			urlText.TooltipTruncated()
+			if quickPlayRowTextEls != nil {
+				quickPlayRowTextEls(rec.Name, nameText, urlText)
+			}
 		})
 		action.Button(tr("填入"), action.ButtonProps{
 			Variant: action.Default,
@@ -791,20 +818,22 @@ func (a *app) renderQuickPlayLocalRow(w *windowSignals, q *quickSignals, v local
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 				)
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					ui.Text(v.Name).Style(
+					nameText := ui.Text(v.Name).Style(
 						s.FontSize(13),
 						s.FontWeight(s.Medium),
 						s.SingleLine(true),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
 					)
+					nameText.TooltipTruncated()
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text(v.Path).Style(
+						pathText := ui.Text(v.Path).Style(
 							s.FontSize(11),
 							s.SingleLine(true),
 							s.Shrink(1),
 							s.MinWidth(0),
 							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 						)
+						pathText.TooltipTruncated()
 						ui.Show(func() bool { return sizeLabel.Get() != "" }, func() {
 							ui.Text("·").Style(
 								s.FontSize(11),
@@ -1541,7 +1570,7 @@ func (a *app) sniffQuickPlayRecordAsync(submittedRec quickPlayRecord, fromForm b
 			a.playQuickRecord(submittedRec)
 		default:
 			a.setQuickLinkProbe(modalLinkProbe{})
-			a.quickPlayError = failurePrefix + out.Detail
+			a.quickPlayError = failurePrefix + i18n.TranslateSniffDetail(a.settings.language, out.Detail)
 		}
 	}
 

@@ -38,9 +38,14 @@ type ColorPickerProps struct {
 // It returns the trigger.
 func ColorPicker(value *ui.Signal[s.Color], p ColorPickerProps) ui.Element {
 	b := ui.ButtonBase()
-	b.Style(s.Cursor(s.CursorPointer), s.NoShrink(true), s.AlignSelf(s.Start))
+	b.Style(
+		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
+		s.NoShrink(true),
+		s.AlignSelf(s.Start),
+	)
 	if p.Disabled {
-		b.Disabled(true).Style(s.Cursor(s.CursorNotAllowed), s.Opacity(0.5))
+		b.Disabled(true)
 	}
 	switch p.Trigger {
 	case ColorTriggerField:
@@ -48,6 +53,7 @@ func ColorPicker(value *ui.Signal[s.Color], p ColorPickerProps) ui.Element {
 	case ColorTriggerChip:
 		chipTrigger(b, value, p.Size)
 	default:
+		b.Label(func() string { return formatHex(value.Get()) })
 		side := float32(28)
 		switch p.Size {
 		case theme.Small:

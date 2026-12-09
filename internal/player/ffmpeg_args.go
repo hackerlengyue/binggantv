@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -294,11 +295,21 @@ func applyMulticastFCCParams(rawURL string) string {
 }
 
 func appendLiveHTTPReconnect(args []string, playlist bool) []string {
-	args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2")
+	args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "5xx", "-reconnect_delay_max", "2")
 	if !playlist {
 		args = append(args, "-reconnect_at_eof", "1")
 	}
 	return args
+}
+
+func appendFiniteHTTPReconnect(args []string) []string {
+	// Omit -reconnect_streamed and -reconnect_at_eof on finite inputs so HTTP
+	// byte-range resume works cleanly and normal EOF terminates the muxer.
+	return append(args, "-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "5xx", "-reconnect_delay_max", "2")
+}
+
+func ffmpegNetworkIOTimeoutUS(timeout time.Duration) string {
+	return strconv.FormatInt(max(15*time.Second, timeout).Microseconds(), 10)
 }
 
 func isLikelyPlaylistURL(raw string) bool {
@@ -344,8 +355,15 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	if opts.HardwareDecode && videoFilters {
 		args = append(args, "-hwaccel", "auto")
 	}
-	if isRTSP && opts.RTSPOverTCP {
-		args = append(args, "-rtsp_transport", "tcp")
+	ioTimeoutUS := ffmpegNetworkIOTimeoutUS(opts.Timeout)
+	if isRTSP {
+		if opts.RTSPOverTCP {
+			args = append(args, "-rtsp_transport", "tcp")
+		}
+		args = append(args, "-timeout", ioTimeoutUS)
+	}
+	if isHTTP && !useProxyUpstream {
+		args = append(args, "-rw_timeout", ioTimeoutUS)
 	}
 	if isHTTP && !finite && !opts.cacheHTTPInput {
 		// Auto-reconnect dropped live HTTP connections instead of writing
@@ -355,6 +373,8 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			playlist = playlist || isLikelyPlaylistURL(effInput)
 		}
 		args = appendLiveHTTPReconnect(args, playlist)
+	} else if isHTTP && finite && !opts.cacheHTTPInput {
+		args = appendFiniteHTTPReconnect(args)
 	}
 	if isHTTP && opts.disableHTTPSeeking {
 		// Read from the start when upstream cannot serve usable byte ranges.
@@ -383,16 +403,26 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			offset := strconv.FormatFloat(float64(opts.FusionAudioOffsetMs)/1000, 'f', 3, 64)
 			args = append(args, "-itsoffset", offset)
 		}
-		if opts.RTSPOverTCP && (hasURLPrefix(audioInput, "rtsp://") || hasURLPrefix(audioInput, "rtsps://")) {
-			args = append(args, "-rtsp_transport", "tcp")
+		if hasURLPrefix(audioInput, "rtsp://") || hasURLPrefix(audioInput, "rtsps://") {
+			if opts.RTSPOverTCP {
+				args = append(args, "-rtsp_transport", "tcp")
+			}
+			args = append(args, "-timeout", ioTimeoutUS)
 		}
 		audioFinite, audioPlaylist := opts.fusionAudioFinite, opts.fusionAudioPlaylist
 		if !opts.fusionAudioProxied {
 			audioFinite = isLikelyFiniteMedia(audioInput)
 			audioPlaylist = audioPlaylist || isLikelyPlaylistURL(audioInput)
 		}
-		if isHTTPRelayInput(audioInput) && !finite && !audioFinite {
-			args = appendLiveHTTPReconnect(args, audioPlaylist)
+		if isHTTPRelayInput(audioInput) {
+			if !opts.fusionAudioProxied {
+				args = append(args, "-rw_timeout", ioTimeoutUS)
+			}
+			if !finite && !audioFinite {
+				args = appendLiveHTTPReconnect(args, audioPlaylist)
+			} else {
+				args = appendFiniteHTTPReconnect(args)
+			}
 		}
 		audioInput, _ = ResolveMediaInput(audioInput)
 		audioInput = canonicalizeFFmpegInputScheme(audioInput)
@@ -402,6 +432,14 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
 		args = append(args, "-map", "0:v:0?", "-map", "0:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
+	} else if opts.mpegtsProgram.set {
+		// Multi-programme MPEG-TS: lock video and audio to the same service and
+		// map the exact winning video stream within that programme.
+		progSpec := "0:p:" + strconv.FormatInt(opts.mpegtsProgram.id, 10)
+		args = append(args,
+			"-map", progSpec+":v:"+strconv.Itoa(max(0, opts.mpegtsProgram.videoPos)),
+			"-map", progSpec+":a:0?",
+		)
 	}
 
 	segSec := 2
@@ -411,7 +449,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		segSec = 1
 	}
 	if videoFilters {
-		var filterStorage [2]string
+		var filterStorage [3]string
 		filters := filterStorage[:0]
 		if opts.AutoDeinterlace || opts.FrameInterp {
 			mode := "send_frame"
@@ -419,6 +457,13 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 				mode = "send_field"
 			}
 			filters = append(filters, "yadif=mode="+mode+":deint=interlaced")
+		}
+		if opts.FrameInterp {
+			// yadif with deint=interlaced passes progressive frames through at 1x.
+			// Follow with real-time linear temporal interpolation capped at 60fps
+			// so 24/25/30p progressive sources double cleanly without exploding
+			// 60p inputs to 120fps.
+			filters = append(filters, "framerate=fps=60")
 		}
 		if opts.QualityEnhance {
 			// Clean lanczos resampling for any implicit scaling plus the unsharp
@@ -517,7 +562,10 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			"-hls_time", strconv.Itoa(segSec),
 		)
 		if opts.SecondOpen {
-			args = append(args, "-hls_init_time", "1")
+			// Use 0.6s (not 0.4s) so FFmpeg 9.1 rounds #EXT-X-TARGETDURATION
+			// up to 1 instead of emitting RFC-8216-invalid TARGETDURATION:0
+			// on 400ms-keyframe streams.
+			args = append(args, "-hls_init_time", "0.6")
 		}
 		args = append(args,
 			"-hls_list_size", strconv.Itoa(listSize),

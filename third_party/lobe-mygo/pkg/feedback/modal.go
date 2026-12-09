@@ -44,35 +44,40 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 	if from == 0 {
 		from = 0.97
 	}
-	present, shown := dialogShow(open, in, out)
-	if p.OnDismiss != nil {
-		dismiss := p.OnDismiss
-		ui.Watch(open.Get, func(is, was bool) {
-			if was && !is {
-				dismiss()
-			}
-		})
+	away := m.Exit.Scale
+	if away == 0 {
+		away = 0.98
 	}
 
-	ui.DialogBase(present, func(backdrop, panel ui.Element) {
+	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		// DialogBase's Exit keeps the backdrop and panel built, taking no
+		// input, while they animate out. The backdrop fades its own mask
+		// rather than the layer's opacity, so that the panel fades only as
+		// its own Exit says, not with everything in it.
 		backdrop.Style(
 			s.Padding(32, 16),
+			ui.Animate(&ui.Transition{Animation: in, ExitDuration: out.Duration, ExitEase: out.Ease, Colors: true}),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Background(tk.BgContainer.Alpha(0.6 * shown.Get()))
+				mask := tk.BgContainer.Alpha(0.6)
+				return s.Of(
+					s.Background(mask),
+					// Opacity(1) takes away the fade DialogBase adds to the
+					// backdrop with the panel's Exit, which would fade the
+					// panel's content with it more than its own Exit says.
+					s.Enter(s.Background(mask.Alpha(0)), s.Opacity(1)),
+					s.Exit(s.Background(mask.Alpha(0)), s.Opacity(1)),
+				)
 			}),
 		)
-		backdrop.IgnoreInput(func() bool { return !open.Get() })
 		panel.Style(
 			s.Width(width),
 			s.MaxWidth(s.Percent(100)),
 			s.MaxHeight(s.Percent(100)),
 			s.Radius(12),
 			s.Overflow(s.Clip),
-			s.Dynamic(func() s.Attr {
-				v := shown.Get()
-				scale := from + (1-from)*v
-				return s.Of(s.Opacity(v), s.Scale(scale))
-			}),
+			ui.Animate(&ui.Transition{Animation: in, ExitDuration: out.Duration, ExitEase: out.Ease, Opacity: true, Pose: true}),
+			s.Enter(s.Opacity(0), s.Scale(from)),
+			s.Exit(s.Opacity(0), s.Scale(away)),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(
 					s.Background(tk.BgElevated),
@@ -81,6 +86,9 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 				)
 			}),
 		)
+		if p.Title != "" {
+			panel.Label(p.Title)
+		}
 		theme.Elevate(panel, theme.BoxShadow)
 		panel.Children(func() {
 			if p.Title != "" {
@@ -115,4 +123,15 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 			close.OnClick(func() { open.Set(false) })
 		})
 	})
+	// Registered after DialogBase's watch: closing gives the focus back before
+	// OnDismiss runs, so what OnDismiss focuses then sticks instead of being
+	// restored over by the closing layer.
+	if p.OnDismiss != nil {
+		dismiss := p.OnDismiss
+		ui.Watch(open.Get, func(is, was bool) {
+			if was && !is {
+				dismiss()
+			}
+		})
+	}
 }

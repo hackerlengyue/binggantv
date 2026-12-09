@@ -43,11 +43,30 @@ func Popover(anchor ui.Element, open *ui.Signal[bool], p PopoverProps, content f
 			}
 		}
 	})
+	spaceHeld := false
+	ui.Watch(anchor.Focused, func(in, _ bool) {
+		if !in {
+			spaceHeld = false
+		}
+	})
 	anchor.OnKey(func(ev ui.KeyEvent) bool {
 		if !anchor.Focused() || ev.Mods != 0 || ev.Repeat {
 			return false
 		}
-		if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
+		switch ev.Key {
+		case ui.KeyEnter:
+			open.Set(!open.Peek())
+		case ui.KeySpace:
+			spaceHeld = true
+		}
+		return false
+	})
+	anchor.OnKeyUp(func(ev ui.KeyEvent) bool {
+		if ev.Key != ui.KeySpace || !spaceHeld {
+			return false
+		}
+		spaceHeld = false
+		if anchor.Focused() {
 			open.Set(!open.Peek())
 		}
 		return false

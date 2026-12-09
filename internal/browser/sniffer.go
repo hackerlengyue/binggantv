@@ -101,9 +101,13 @@ type SniffedStream struct {
 	// keeps its caller-supplied Referer as its page context.
 	unverifiedFrame bool
 	// opaqueAncestor is set when any intermediate frame ancestor between the
-	// requesting subframe and the top document is opaque, unverifiable, or
-	// schemefully cross-site to the top document (RFC 6265bis §5.2.1).
+	// requesting subframe and the top document is opaque or unverifiable.
 	opaqueAncestor bool
+	// crossSiteAncestor is set when any intermediate frame ancestor between the
+	// requesting subframe and the top document has a valid origin that is
+	// schemefully cross-site to the top document (RFC 6265bis §5.2.1). It affects
+	// SameSite cookie evaluation but does not strip a verified frame's own Origin.
+	crossSiteAncestor bool
 	chapter        bool
 }
 
@@ -144,6 +148,48 @@ func (s SniffedStream) PlaybackContext() (referer, audio string) {
 	return referer, audio
 }
 
+// PlaybackOrigin returns the verified HTTP(S) Origin header value
+// (<scheme>://<host>[:<port>]) for a cross-origin sniffed stream, or "" when
+// the stream is same-origin, the requesting frame is opaque/unverified, or the
+// target fails SSRF reachability checks. Per Fetch/CORS rules, cross-origin
+// requests still send Origin even when Referrer-Policy omits Referer.
+func (s SniffedStream) PlaybackOrigin() string {
+	if s.unverifiedFrame || s.opaqueAncestor {
+		return ""
+	}
+	page := s.pageOrigin
+	if page == "" {
+		page = s.Referer
+	}
+	frame := s.frameOrigin
+	if frame == "" {
+		frame = s.Referer
+	}
+	if !SniffTargetAllowed(page, s.URL) || !SniffTargetAllowed(frame, s.URL) {
+		return ""
+	}
+	reqOrigin, ok := serializedOrigin(frame)
+	if !ok || strings.IndexFunc(reqOrigin, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return ""
+	}
+	crossOrigin := false
+	if targetOrigin, ok := serializedOrigin(s.URL); ok && targetOrigin != reqOrigin {
+		crossOrigin = true
+	}
+	if !crossOrigin {
+		audio := SafeAudioURL(page, frame, s.AudioURL)
+		if audio != "" && audio != s.URL {
+			if audioOrigin, ok := serializedOrigin(audio); ok && audioOrigin != reqOrigin {
+				crossOrigin = true
+			}
+		}
+	}
+	if !crossOrigin {
+		return ""
+	}
+	return reqOrigin
+}
+
 func cookieSchemefulSite(rawOrigin string) (scheme, site string, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(rawOrigin))
 	if err != nil {
@@ -153,7 +199,7 @@ func cookieSchemefulSite(rawOrigin string) (scheme, site string, ok bool) {
 	if scheme != "http" && scheme != "https" {
 		return "", "", false
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return "", "", false
 	}
@@ -171,7 +217,7 @@ func cookieSchemefulSite(rawOrigin string) (scheme, site string, ok bool) {
 // frame or any intermediate ancestor is opaque, unverified, or cross-site to
 // the top-level document per RFC 6265bis §5.2.1.
 func (s SniffedStream) CookieContext() (pageOrigin, frameOrigin string, opaqueFrame bool) {
-	if s.unverifiedFrame || s.opaqueAncestor {
+	if s.unverifiedFrame || s.opaqueAncestor || s.crossSiteAncestor {
 		return s.pageOrigin, "", true
 	}
 	page := s.pageOrigin
@@ -842,7 +888,7 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, incoming.unverifiedFrame
-		existing.opaqueAncestor = incoming.opaqueAncestor
+		existing.opaqueAncestor, existing.crossSiteAncestor = incoming.opaqueAncestor, incoming.crossSiteAncestor
 	}
 	// A capture of the same frame route can arrive before the browser has reported that frame's
 	// origin, so a later verified observation upgrades the stored provenance. It is adopted
@@ -855,7 +901,7 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, false
-		existing.opaqueAncestor = incoming.opaqueAncestor
+		existing.opaqueAncestor, existing.crossSiteAncestor = incoming.opaqueAncestor, incoming.crossSiteAncestor
 		// The upgrade moves the verified scope and the companion track it validated
 		// together, but only a confirming observation may attach audio to an already
 		// confirmed capture. An unconfirmed upgrade observation's audio belongs to no
@@ -1761,6 +1807,17 @@ func SameOrigin(a, b string) bool {
 // through canonicalHost, the same IDNA/lowercase/trailing-dot pipeline hostTierOf classifies with,
 // so a name the browser would resolve to localhost cannot be spelled past an origin comparison.
 func webOrigin(raw string) (string, bool) {
+	return webOriginWithDot(raw, false)
+}
+
+// serializedOrigin returns the HTML ASCII serialization of a web address's
+// origin (<scheme>://<host>[:<port>]), preserving a single trailing root dot in
+// DNS hostnames per https://html.spec.whatwg.org/multipage/browsers.html#ascii-serialisation-of-an-origin.
+func serializedOrigin(raw string) (string, bool) {
+	return webOriginWithDot(raw, true)
+}
+
+func webOriginWithDot(raw string, preserveTrailingDot bool) (string, bool) {
 	if strings.ContainsRune(raw, '\\') {
 		// Same parser differential as webFrameURL: a backslash in the authority makes the
 		// browser and net/url disagree about which host a URL names, so it is never an origin.
@@ -1770,7 +1827,7 @@ func webOrigin(raw string) (string, bool) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", false
 	}
-	host, ok := canonicalHost(u.Hostname())
+	host, ok := canonicalHostWithDot(u.Hostname(), preserveTrailingDot)
 	if !ok {
 		return "", false
 	}
@@ -1787,6 +1844,10 @@ func webOrigin(raw string) (string, bool) {
 // canonicalHost validates an IP literal or normalizes a DNS name to lowercase ASCII with mapped
 // label separators and no trailing root dot.
 func canonicalHost(host string) (string, bool) {
+	return canonicalHostWithDot(host, false)
+}
+
+func canonicalHostWithDot(host string, preserveTrailingDot bool) (string, bool) {
 	if strings.IndexFunc(host, func(r rune) bool {
 		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
 	}) >= 0 {
@@ -1801,6 +1862,7 @@ func canonicalHost(host string) (string, bool) {
 		return host, true
 	}
 	ascii, err := idna.Lookup.ToASCII(host)
+	trailingDot := strings.HasSuffix(ascii, ".")
 	host = strings.TrimSuffix(ascii, ".")
 	if err != nil || host == "" || len(host) > 253 {
 		return "", false
@@ -1810,6 +1872,9 @@ func canonicalHost(host string) (string, bool) {
 		if label == "" || len(label) > 63 {
 			return "", false
 		}
+	}
+	if preserveTrailingDot && trailingDot {
+		return host + ".", true
 	}
 	return host, true
 }
@@ -2086,7 +2151,7 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 	pageTitle = strings.TrimSpace(stripControlBytes(pageTitle))
 	userAgent = strings.TrimSpace(stripControlBytes(userAgent))
 	base, baseErr := url.Parse(pageURL)
-	pageOrigin, _ := webOrigin(pageURL)
+	pageOrigin, _ := serializedOrigin(pageURL)
 	now := time.Now()
 	seen := make(map[streamCaptureKey]int, len(drain.items))
 	// A full-sync table is the complete statement about live registrations: the host applies
@@ -2206,7 +2271,7 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		safeReferer := mediaRefererForTargets(referer, item.RefPolicy, rawURL, audio)
 		// The stored frame scope is the verified origin, never the Referer: PlaybackContext
 		// re-checks it and must not be able to promote an opaque frame back to the page.
-		frameOrigin, _ := webOrigin(frameScope)
+		frameOrigin, _ := serializedOrigin(frameScope)
 		// Only a capture the preload explicitly confirmed with a matching request or
 		// response episode ID may lift an episode-mismatch block. A site.playurl item
 		// whose episode ID fell back to the page route is display-only: Go used to treat
@@ -2220,21 +2285,25 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			}
 		}
 		opaqueAncestor := false
+		crossSiteAncestor := false
 		if !top && len(item.FrameAncestors) > 0 {
 			pageScheme, pageSite, pageOK := cookieSchemefulSite(pageOrigin)
 			if !pageOK || len(item.FrameAncestors) > 32 {
 				opaqueAncestor = true
 			} else {
 				for _, rawAnc := range item.FrameAncestors {
-					ancOrigin, _ := webOrigin(rawAnc)
+					ancOrigin, _ := serializedOrigin(rawAnc)
 					if ancOrigin == "" {
 						opaqueAncestor = true
 						break
 					}
 					ancScheme, ancSite, ancOK := cookieSchemefulSite(ancOrigin)
-					if !ancOK || ancScheme != pageScheme || ancSite != pageSite {
+					if !ancOK {
 						opaqueAncestor = true
 						break
+					}
+					if ancScheme != pageScheme || ancSite != pageSite {
+						crossSiteAncestor = true
 					}
 				}
 			}
@@ -2267,8 +2336,9 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			refPolicy:       item.RefPolicy,
 			pageOrigin:      pageOrigin,
 			frameOrigin:     frameOrigin,
-			unverifiedFrame: !top && frameOrigin == "",
-			opaqueAncestor:  opaqueAncestor,
+			unverifiedFrame:   !top && frameOrigin == "",
+			opaqueAncestor:    opaqueAncestor,
+			crossSiteAncestor: crossSiteAncestor,
 			chapter:         item.Source == "site.chapter" && siteID == "cctv",
 		}
 		if suppressed {

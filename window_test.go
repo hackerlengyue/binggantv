@@ -106,3 +106,41 @@ func TestWindowStatesLoadClampsMinimumsAndDropsInvalidBounds(t *testing.T) {
 		t.Error("clamped player geometry was not cached as the last normal state")
 	}
 }
+
+func TestFitWindowSizeToWorkAreaKeepsScaledWindowsOnScreen(t *testing.T) {
+	// Windows 11 2424x1408 @ 200% DPI leaves roughly a 1212x656 DIP work area.
+	win11Scaled := mygo.Rectangle{X: 0, Y: 0, Width: 1212, Height: 656}
+	cases := []struct {
+		name               string
+		w, h, minW, minH   int
+		workArea           mygo.Rectangle
+	}{
+		{"split-window", 1160, 700, 760, 460, win11Scaled},
+		{"quick-play-window", 640, 700, 480, 520, win11Scaled},
+		{"browser-window", 1120, 740, 780, 520, win11Scaled},
+		{"settings-window", 820, 660, 700, 520, win11Scaled},
+		{"tiny-display", 1160, 700, 760, 460, mygo.Rectangle{X: 0, Y: 0, Width: 600, Height: 400}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, h, mw, mh := fitWindowSizeToWorkArea(tc.w, tc.h, tc.minW, tc.minH, tc.workArea)
+			if w > tc.workArea.Width || h > tc.workArea.Height {
+				t.Fatalf("fitted (%d,%d) exceeds workArea (%d,%d)", w, h, tc.workArea.Width, tc.workArea.Height)
+			}
+			if mw > w || mh > h {
+				t.Fatalf("min size (%d,%d) exceeds fitted size (%d,%d)", mw, mh, w, h)
+			}
+			// Centering the fitted window in workArea must never push its top edge above workArea.Y.
+			centeredY := tc.workArea.Y + (tc.workArea.Height-h)/2
+			if centeredY < tc.workArea.Y {
+				t.Fatalf("centered top Y=%d < workArea.Y=%d", centeredY, tc.workArea.Y)
+			}
+		})
+	}
+
+	// Empty workArea (headless tests) leaves requested sizes untouched.
+	w, h, mw, mh := fitWindowSizeToWorkArea(1160, 700, 760, 460, mygo.Rectangle{})
+	if w != 1160 || h != 700 || mw != 760 || mh != 460 {
+		t.Fatalf("empty workArea mutated sizes to (%d,%d,%d,%d)", w, h, mw, mh)
+	}
+}

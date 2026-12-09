@@ -328,3 +328,17 @@ func TestSwitchRightToLeftMirrorsTheThumb(t *testing.T) {
 		t.Errorf("rtl off: left = %+v, want FillSecondary over BgLayout %+v", got, want)
 	}
 }
+
+func TestSwitchDisabledCursor(t *testing.T) {
+	on := ui.NewSignal(false)
+	disabled := ui.NewSignal(true)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Switch(on, SwitchProps{Label: "Wi-Fi"}).Disabled(disabled)
+	}), 200, 100)
+	b := switchBounds(t, tt, "Wi-Fi")
+	tt.MoveTo(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	if got := tt.Cursor(); got != s.CursorNotAllowed {
+		t.Errorf("disabled switch cursor = %v, want CursorNotAllowed", got)
+	}
+}

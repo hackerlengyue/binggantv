@@ -54,6 +54,7 @@ func TestThemeMapsLobeTokensOntoMygoTheme(t *testing.T) {
 			{"AccentPressed", th.AccentPressed, tk.PrimaryActive},
 			{"AccentText", th.AccentText, tk.PrimaryForeground},
 			{"Border", th.Border, tk.FillBorder()},
+			{"BorderStrong", th.BorderStrong, tk.FillBorderStrong()},
 			{"Danger", th.Danger, tk.Error},
 			{"Focus", th.Focus, tk.Info.Alpha(0.9)},
 			{"Selection", th.Selection, tk.Yellow9},

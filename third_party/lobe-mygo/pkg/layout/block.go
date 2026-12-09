@@ -42,6 +42,7 @@ func Block(p BlockProps) ui.Element {
 			s.Align(s.Stretch),
 			s.Justify(s.Start),
 			s.Cursor(s.CursorPointer),
+			s.Disabled(s.Cursor(s.CursorNotAllowed)),
 		)
 	} else {
 		b = ui.Box()

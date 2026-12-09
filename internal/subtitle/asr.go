@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/bzip2"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -4035,21 +4036,81 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 		}
 		return errors.New("proxy routing is not supported for non-HTTP ASR streams")
 	}
-	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(trimmedURL, s.config.Headers)
+	origURL := trimmedURL
+	origTrackIndex := max(0, s.config.AudioTrackIndex)
+	origArgs := args
+	captureURL := origURL
+	audioTrackIndex := origTrackIndex
+	usingResolved := false
+	audioInputIsHLS := false
+	if isHTTP {
+		var resolution hlsAudioResolution
+		if s.isFinite() {
+			resolution = s.resolveFiniteHLSAudioCaptureStream(ctx, origURL)
+		} else {
+			resolution = s.resolveHLSAudioStreamDetailed(ctx, origURL, false)
+		}
+		audioInputIsHLS = resolution.isHLS
+		if resolution.url != origURL {
+			if resolvedArgs, rErr := s.audioCaptureArgsFor(resolution.url, resolution.track); rErr == nil {
+				captureURL = resolution.url
+				audioTrackIndex = resolution.track
+				args = resolvedArgs
+				usingResolved = true
+			}
+		}
+	}
+	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(captureURL, s.config.Headers)
 	legacyPacing := false
+	disableAccurateSeek := false
+	disableHLSSegmentRetry := false
+	currentStartOffset := max(0, s.config.StartOffset)
 	for {
-		retry, err := s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, isHTTP, useProxyUpstream, legacyPacing)
+		retry, canFallbackToMaster, deliveredBytes, err := s.runAudioCapture(ctx, bin, captureURL, audioTrackIndex, dir, args, backend, isHTTP, useProxyUpstream, legacyPacing, disableAccurateSeek, disableHLSSegmentRetry, audioInputIsHLS, usingResolved, currentStartOffset)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		switch {
-		case retry == retryWithLegacyPacing:
+		if retry == retryWithLegacyPacing && !legacyPacing {
 			legacyPacing = true
-		case retry == retryThroughProxy && isHTTP && !useProxyUpstream:
-			useProxyUpstream = true
-		default:
-			return err
+			continue
 		}
+		if retry == retryWithoutHLSSegmentRetry && !disableHLSSegmentRetry {
+			disableHLSSegmentRetry = true
+			if fallbackArgs, rErr := s.audioCaptureArgsForOffsetWithSeekPolicy(captureURL, audioTrackIndex, currentStartOffset, !disableAccurateSeek, false); rErr == nil {
+				args = fallbackArgs
+			}
+			continue
+		}
+		if retry == retryWithoutAccurateSeek && !disableAccurateSeek {
+			disableAccurateSeek = true
+			if fallbackArgs, rErr := s.audioCaptureArgsForOffsetWithSeek(captureURL, audioTrackIndex, currentStartOffset, false); rErr == nil {
+				args = fallbackArgs
+			}
+			continue
+		}
+		if usingResolved && canFallbackToMaster {
+			usingResolved = false
+			disableAccurateSeek = false
+			captureURL = origURL
+			audioTrackIndex = origTrackIndex
+			if s.isFinite() && deliveredBytes > 0 {
+				currentStartOffset += pcmBytesDuration(deliveredBytes)
+				if resumedArgs, rErr := s.audioCaptureArgsForOffsetWithSeekPolicy(captureURL, audioTrackIndex, currentStartOffset, true, !disableHLSSegmentRetry); rErr == nil {
+					args = resumedArgs
+				} else {
+					args = origArgs
+				}
+			} else {
+				args = origArgs
+			}
+			useProxyUpstream = isHTTP && subtitleHTTPInputNeedsProxy(captureURL, s.config.Headers)
+			continue
+		}
+		if retry == retryThroughProxy && isHTTP && !useProxyUpstream {
+			useProxyUpstream = true
+			continue
+		}
+		return err
 	}
 }
 
@@ -4059,23 +4120,72 @@ const (
 	noCaptureRetry audioCaptureRetry = iota
 	retryThroughProxy
 	retryWithLegacyPacing
+	retryWithoutAccurateSeek
+	// retryWithoutHLSSegmentRetry drops -seg_max_retry for FFmpeg builds that
+	// predate the HLS demuxer option.
+	retryWithoutHLSSegmentRetry
 )
 
-// runAudioCapture attempts capture once and reports whether a failure before
-// FFmpeg supplied any PCM qualifies for a retry.
-func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, dir string, args []string, backend localASR, isHTTP, useProxyUpstream, legacyPacing bool) (audioCaptureRetry, error) {
+// runAudioCapture attempts capture once and reports whether a retry or
+// master-playlist fallback is appropriate, along with how many PCM bytes were
+// delivered to the recognizer during this attempt.
+func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL string, audioTrackIndex int, dir string, args []string, backend localASR, isHTTP, useProxyUpstream, legacyPacing, disableAccurateSeek, disableHLSSegmentRetry, hlsInput, mediaPlaylistInput bool, startOffset time.Duration) (audioCaptureRetry, bool, int64, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	inputURL := streamURL
 	if useProxyUpstream {
 		localURL, stopProxy, sErr := source.StartSameOriginHTTPProxyWithOptions(runCtx, streamURL, source.SameOriginProxyOptions{
 			UserAgent: s.config.UserAgent, Headers: s.config.Headers,
 			ProxyURL: s.config.ProxyURL, DisableSystemProxy: s.config.DisableSystemProxy,
 		})
 		if sErr != nil {
-			return noCaptureRetry, fmt.Errorf("start same-origin ASR proxy: %w", sErr)
+			return noCaptureRetry, true, 0, fmt.Errorf("start same-origin ASR proxy: %w", sErr)
 		}
 		defer stopProxy()
-		args = s.appendAudioCaptureInput([]string{"-nostdin", "-v", "error"}, localURL)
+		inputURL = localURL
+		args = s.appendAudioCaptureInputForOffsetWithSeekPolicy([]string{"-nostdin", "-v", s.ffmpegLogLevel(isHTTP)}, inputURL, audioTrackIndex, startOffset, !disableAccurateSeek, !disableHLSSegmentRetry)
+	}
+	// Parsing the input playlist before FFmpeg starts enables two things: a
+	// finite seek plan that starts FFmpeg on the enclosing segment and skips
+	// the exact leading PCM in Go (immune to #EXT-X-DISCONTINUITY PTS resets),
+	// and a segment-skip guard that ignores unmapped video renditions. A known
+	// media-playlist input only needs the fetch when a seek is planned.
+	usedSeekPlan := false
+	var pcmSkip int64
+	audioPlaylistIndex := -1
+	if isHTTP && s.isFinite() && hlsInput && (startOffset > 0 || !mediaPlaylistInput) {
+		if doc := s.fetchCapturePlaylistDocument(runCtx, inputURL, useProxyUpstream); doc != nil {
+			if mediaPlaylist, ok := parseASRHLSMediaPlaylist(string(doc.body)); ok {
+				if startOffset > 0 {
+					if plan, ok := buildASRHLSSegmentSeekPlan(mediaPlaylist, startOffset, func(raw string) (string, bool) {
+						return resolveHLSCandidateURI(doc.baseURL, raw)
+					}); ok {
+						if seekServer, sErr := startASRSeekPlaylistServer(plan.playlist); sErr == nil {
+							defer seekServer.Close()
+							var planArgs []string
+							if useProxyUpstream {
+								// The proxy injects the configured credentials upstream;
+								// keep them off the FFmpeg command line as before.
+								planArgs = s.appendAudioCaptureInputForOffsetWithSeekPolicy([]string{"-nostdin", "-v", s.ffmpegLogLevel(isHTTP)}, seekServer.url, audioTrackIndex, 0, true, !disableHLSSegmentRetry)
+							} else {
+								var planErr error
+								planArgs, planErr = s.audioCaptureArgsForOffsetWithSeekPolicy(seekServer.url, audioTrackIndex, 0, true, !disableHLSSegmentRetry)
+								if planErr != nil {
+									planArgs = nil
+								}
+							}
+							if planArgs != nil {
+								args = planArgs
+								pcmSkip = plan.skipBytes
+								usedSeekPlan = true
+							}
+						}
+					}
+				}
+			} else if idx, ok := hlsMasterAudioPlaylistIndex(string(doc.body), audioTrackIndex); ok {
+				audioPlaylistIndex = idx
+			}
+		}
 	}
 	readrate := -1
 	if s.isFinite() && sanitizeASRPlaybackRate(s.config.PlaybackRate) != 1 {
@@ -4090,23 +4200,72 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 	if legacyPacing && readrate >= 0 {
 		args = slices.Replace(slices.Clone(args), readrate, readrate+2, "-re")
 	}
-	cmd := exec.CommandContext(runCtx, bin, args...)
+	ffmpegCtx, cancelFFmpeg := context.WithCancel(runCtx)
+	defer cancelFFmpeg()
+	cmd := exec.CommandContext(ffmpegCtx, bin, args...)
 	configureSubprocess(cmd)
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), streamURL, s.config.ProxyURL, isHTTP, s.config.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
-		return noCaptureRetry, fmt.Errorf("invalid ASR proxy: %w", pErr)
+		return noCaptureRetry, false, 0, fmt.Errorf("invalid ASR proxy: %w", pErr)
 	}
 	defer cleanupProxy()
 	cmd.Env = env
-	stderrTail, stderrPipe, err := newStderrTail(cmd)
+	var upstreamSkipped atomic.Bool
+	var upstreamErrMu sync.Mutex
+	var upstreamErrLine string
+	var upstreamWarnLine string
+	var onStderrLine func(string)
+	if isHTTP && s.isFinite() {
+		onStderrLine = func(line string) {
+			if ffmpegStderrSegmentSkipped(line) {
+				if !ffmpegSkipIsFatal(line, audioPlaylistIndex) {
+					// An unmapped video/alternate rendition skipped a segment;
+					// the selected audio playlist is unaffected, so the capture
+					// must keep running instead of being torn down.
+					return
+				}
+				upstreamErrMu.Lock()
+				if upstreamErrLine == "" {
+					upstreamErrLine = strings.TrimSpace(line)
+				}
+				upstreamErrMu.Unlock()
+				if upstreamSkipped.CompareAndSwap(false, true) {
+					// Terminate FFmpeg immediately before it moves on to later
+					// segments, while keeping decodeAudio's context alive so it
+					// cleanly drains and transcribes all PCM already written.
+					cancelFFmpeg()
+				}
+				return
+			}
+			if ffmpegStderrTransientHTTPError(line) {
+				// A 5xx/429 that FFmpeg retried successfully is only a warning:
+				// keep it for diagnostics but never fail a completed capture on
+				// its own.
+				upstreamErrMu.Lock()
+				if upstreamWarnLine == "" {
+					upstreamWarnLine = strings.TrimSpace(line)
+				}
+				upstreamErrMu.Unlock()
+				return
+			}
+			if ffmpegStderrHasUpstreamError(line) {
+				upstreamErrMu.Lock()
+				if upstreamErrLine == "" {
+					upstreamErrLine = strings.TrimSpace(line)
+				}
+				upstreamErrMu.Unlock()
+			}
+		}
+	}
+	stderrTail, stderrPipe, err := newStderrTailWithLineHook(cmd, onStderrLine)
 	if err != nil {
-		return noCaptureRetry, fmt.Errorf("start FFmpeg audio capture: %w", err)
+		return noCaptureRetry, false, 0, fmt.Errorf("start FFmpeg audio capture: %w", err)
 	}
 	capturePipe, err := startCapturedStdout(cmd)
 	stderrPipe.started()
 	if err != nil {
 		stderrPipe.finish()
-		return noCaptureRetry, fmt.Errorf("start FFmpeg audio capture: %w", err)
+		return noCaptureRetry, false, 0, fmt.Errorf("start FFmpeg audio capture: %w", err)
 	}
 	defer stderrPipe.finish()
 	stopClosingAudio := context.AfterFunc(runCtx, func() { _ = capturePipe.Close() })
@@ -4123,7 +4282,7 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 		})
 		defer stopWatchdog()
 	}
-	decodeErr := s.decodeAudio(runCtx, cancel, capture, dir, backend)
+	decodeErr := s.decodeAudio(runCtx, cancel, capture, dir, backend, startOffset, pcmSkip)
 	if decodeErr != nil {
 		cancel()
 	}
@@ -4133,37 +4292,198 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 	waitErr := capturePipe.finish()
 	stderrPipe.finish() // flush what FFmpeg wrote before it exited
 	if ctx.Err() != nil {
-		return noCaptureRetry, ctx.Err()
+		return noCaptureRetry, false, capture.delivered, ctx.Err()
 	}
 	if stalled.Load() {
 		// Retry through the proxy path only if the stream never produced audio,
 		// matching the exit-before-PCM rule below.
 		retry := noCaptureRetry
-		if !capture.receivedAudio {
+		if capture.delivered == 0 {
 			retry = retryThroughProxy
 		}
-		return retry, withFFmpegStderr(
+		return retry, true, capture.delivered, withFFmpegStderr(
 			fmt.Errorf("%w: no PCM data for %s", ErrASRCaptureStalled, asrCaptureStallTimeout),
 			stderrTail, streamURL, s.config.Headers)
 	}
 	if decodeErr != nil {
-		return noCaptureRetry, decodeErr
+		return noCaptureRetry, false, capture.delivered, decodeErr
+	}
+	upstreamErrMu.Lock()
+	recordedUpstreamErr := upstreamErrLine
+	recordedUpstreamWarn := upstreamWarnLine
+	upstreamErrMu.Unlock()
+	if upstreamSkipped.Load() {
+		retry := noCaptureRetry
+		if capture.delivered == 0 {
+			retry = retryThroughProxy
+		}
+		return retry, true, capture.delivered, withFFmpegStderrDetail(
+			errors.New("FFmpeg audio capture skipped a failed media segment"), recordedUpstreamErr, stderrTail, streamURL, s.config.Headers)
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		retry := noCaptureRetry
-		if !capture.receivedAudio && errors.As(waitErr, &exitErr) {
+		if capture.delivered == 0 && errors.As(waitErr, &exitErr) {
 			retry = retryThroughProxy
-			// Older FFmpeg builds only support -re. Retrying before PCM
-			// avoids feeding any of the same audio to the recognizer twice.
+			// Older FFmpeg builds only support -re. HLS segment retry is also a
+			// newer demuxer option. Retrying before PCM avoids feeding any of
+			// the same audio to the recognizer twice.
 			if readrate >= 0 && !legacyPacing && ffmpegReadrateUnsupported(stderrTail.String()) {
 				retry = retryWithLegacyPacing
+			} else if !disableHLSSegmentRetry && slices.Contains(args, "-seg_max_retry") && ffmpegSegMaxRetryUnsupported(stderrTail.String()) {
+				retry = retryWithoutHLSSegmentRetry
 			}
 		}
-		return retry, withFFmpegStderr(
+		return retry, true, capture.delivered, withFFmpegStderr(
 			fmt.Errorf("FFmpeg audio capture: %w", waitErr), stderrTail, streamURL, s.config.Headers)
 	}
-	return noCaptureRetry, nil
+	if capture.delivered == 0 {
+		if !usedSeekPlan && !disableAccurateSeek && startOffset > 0 {
+			// Discontinuous HLS segments (e.g. #EXT-X-DISCONTINUITY PTS resets)
+			// can produce 0 bytes under -copyts -start_at_zero + output -ss;
+			// retry once with plain input-side -ss.
+			return retryWithoutAccurateSeek, false, 0, nil
+		}
+		if isHTTP && s.isFinite() && (recordedUpstreamErr != "" || recordedUpstreamWarn != "" ||
+			ffmpegStderrHasUpstreamError(stderrTail.String())) {
+			// A capture that ended before delivering any audio after an upstream
+			// warning is a failed capture, even if FFmpeg exited 0.
+			preferred := recordedUpstreamErr
+			if preferred == "" {
+				preferred = recordedUpstreamWarn
+			}
+			return noCaptureRetry, true, 0, withFFmpegStderrDetail(
+				errors.New("FFmpeg audio capture ended after upstream error"), preferred, stderrTail, streamURL, s.config.Headers)
+		}
+		return noCaptureRetry, true, 0, nil
+	}
+	// Live streams exiting cleanly before ctx cancellation should still try
+	// the original master URL once (e.g., a pre-resolved child playlist failed
+	// to refresh with HTTP 401/404 and FFmpeg exited 0 without error output).
+	if !s.isFinite() {
+		return noCaptureRetry, true, capture.delivered, nil
+	}
+	// Finite HTTP captures can exit 0 after a truncated or failed mid-stream
+	// segment fetch; fatal upstream stderr errors mean a failed capture rather
+	// than clean EOF so Run falls back to master or returns an error. Recovered
+	// transient HTTP status warnings do not fail a completed capture.
+	if isHTTP && (recordedUpstreamErr != "" || ffmpegStderrHasUpstreamError(stderrTail.String())) {
+		return noCaptureRetry, true, capture.delivered, withFFmpegStderrDetail(
+			errors.New("FFmpeg audio capture ended after upstream error"), recordedUpstreamErr, stderrTail, streamURL, s.config.Headers)
+	}
+	return noCaptureRetry, false, capture.delivered, nil
+}
+
+func (s *LiveASRSession) ffmpegLogLevel(isHTTP bool) string {
+	// Finite HTTP HLS inputs need warning-level stderr so FFmpeg surfaces
+	// AV_LOG_WARNING segment-skip messages (e.g. isolated 404/401 segment
+	// failures) that -v error suppresses while exiting 0.
+	if isHTTP && s.isFinite() {
+		return "warning"
+	}
+	return "error"
+}
+
+func ffmpegStderrSegmentSkipped(line string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(line)), "failed too many times, skipping")
+}
+
+// ffmpegSkipPlaylistIndex extracts the playlist index from FFmpeg's
+// "Segment N of playlist I failed too many times, skipping" warning.
+func ffmpegSkipPlaylistIndex(line string) (int, bool) {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	const marker = " of playlist "
+	at := strings.Index(lower, marker)
+	if at < 0 {
+		return 0, false
+	}
+	rest := lower[at+len(marker):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 || !strings.HasPrefix(rest[end:], " ") {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0, false
+	}
+	return idx, true
+}
+
+// ffmpegSkipIsFatal reports whether a segment-skip warning must fail the
+// capture. When the input is a master and FFmpeg's playlist index for the
+// selected audio stream is known, a skip on any other playlist belongs to an
+// unmapped video or alternate-audio rendition whose failure the selected audio
+// survives. Media-playlist inputs (index unknown) stay fatal.
+func ffmpegSkipIsFatal(line string, audioPlaylistIndex int) bool {
+	idx, ok := ffmpegSkipPlaylistIndex(line)
+	return !ok || audioPlaylistIndex < 0 || idx == audioPlaylistIndex
+}
+
+func pcmBytesDuration(pcmBytes int64) time.Duration {
+	if pcmBytes <= 0 {
+		return 0
+	}
+	samples := pcmBytes / asrBytesPerSample
+	secs := samples / asrSampleRate
+	rem := samples % asrSampleRate
+	return time.Duration(secs)*time.Second + time.Duration(rem)*time.Second/asrSampleRate
+}
+
+// ffmpegStderrTransientHTTPError reports an HTTP status warning that FFmpeg can
+// recover from by retrying the same request. A capture that FFmpeg completed
+// after one of these must not be treated as failed.
+func ffmpegStderrTransientHTTPError(line string) bool {
+	line = strings.ToLower(strings.TrimSpace(line))
+	if line == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"http error 4", "http error 5",
+		"server returned 4", "server returned 5",
+	} {
+		if strings.Contains(line, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// ffmpegStderrHasUpstreamError reports fatal upstream/transport diagnostics: a
+// truncated body, a failed playlist load, or a broken connection. Plain HTTP
+// status warnings and per-segment open failures are excluded because FFmpeg
+// retries those and reports a definitive "failed too many times, skipping"
+// line when the retry budget is exhausted.
+func ffmpegStderrHasUpstreamError(stderr string) bool {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "stream ends prematurely") ||
+			strings.Contains(line, "failed to reload playlist") ||
+			strings.Contains(line, "error when loading") ||
+			strings.Contains(line, "error reading http response") ||
+			strings.Contains(line, "connection reset") ||
+			strings.Contains(line, "connection refused") ||
+			strings.Contains(line, "broken pipe") ||
+			strings.Contains(line, "i/o error") ||
+			strings.Contains(line, "input/output error") ||
+			strings.Contains(line, "timed out") {
+			return true
+		}
+		if strings.Contains(line, "end of file") &&
+			(strings.Contains(line, "[http ") ||
+				strings.Contains(line, "[https ") ||
+				strings.Contains(line, "[hls ") ||
+				strings.Contains(line, "[tls ") ||
+				strings.Contains(line, "[tcp ")) {
+			return true
+		}
+	}
+	return false
 }
 
 func ffmpegReadrateUnsupported(stderr string) bool {
@@ -4173,6 +4493,21 @@ func ffmpegReadrateUnsupported(stderr string) bool {
 			strings.HasPrefix(line, "option readrate not found") ||
 			strings.HasPrefix(line, "option 'readrate' not found") ||
 			(strings.HasPrefix(line, "failed to set value ") && strings.HasSuffix(line, " for option 'readrate': option not found")) {
+			return true
+		}
+	}
+	return false
+}
+
+// ffmpegSegMaxRetryUnsupported reports an FFmpeg build without the HLS
+// demuxer's -seg_max_retry option, so capture can retry without it.
+func ffmpegSegMaxRetryUnsupported(stderr string) bool {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if strings.HasPrefix(line, "unrecognized option 'seg_max_retry'") ||
+			strings.HasPrefix(line, "option seg_max_retry not found") ||
+			strings.HasPrefix(line, "option 'seg_max_retry' not found") ||
+			(strings.HasPrefix(line, "failed to set value ") && strings.HasSuffix(line, " for option 'seg_max_retry': option not found")) {
 			return true
 		}
 	}
@@ -4200,6 +4535,11 @@ var ErrASRCaptureStalled = errors.New("FFmpeg audio capture stalled")
 type audioCaptureReader struct {
 	io.ReadCloser
 	receivedAudio bool
+	bytesRead     int64
+	// delivered counts PCM bytes handed to the recognizer. It excludes any
+	// finite-seek leading samples discarded by decodeAudio, so resume offsets
+	// and "no audio was produced" retry decisions reflect transcribed audio.
+	delivered int64
 
 	// readStart is the UnixNano start of the Read in flight (0 when idle) and
 	// lastData the UnixNano of the last Read that returned bytes. The watchdog
@@ -4214,6 +4554,7 @@ func (r *audioCaptureReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 {
 		r.receivedAudio = true
+		r.bytesRead += int64(n)
 		r.lastData.Store(time.Now().UnixNano())
 	}
 	r.readStart.Store(0)
@@ -4301,6 +4642,10 @@ type stderrTailPipe struct {
 // newStderrTail points cmd.Stderr at a fresh pipe. The caller must call
 // started() after cmd starts (or fails to) and finish() when done.
 func newStderrTail(cmd *exec.Cmd) (*tailBuffer, *stderrTailPipe, error) {
+	return newStderrTailWithLineHook(cmd, nil)
+}
+
+func newStderrTailWithLineHook(cmd *exec.Cmd, onLine func(string)) (*tailBuffer, *stderrTailPipe, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
@@ -4310,9 +4655,44 @@ func newStderrTail(cmd *exec.Cmd) (*tailBuffer, *stderrTailPipe, error) {
 	cmd.Stderr = pw
 	go func() {
 		defer close(p.done)
-		_, _ = io.Copy(tail, pr)
+		if onLine == nil {
+			_, _ = io.Copy(tail, pr)
+			return
+		}
+		w := &stderrLineWatcher{dst: tail, onLine: onLine}
+		_, _ = io.Copy(w, pr)
+		w.flush()
 	}()
 	return tail, p, nil
+}
+
+type stderrLineWatcher struct {
+	dst    io.Writer
+	onLine func(string)
+	buf    []byte
+}
+
+func (w *stderrLineWatcher) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	for _, b := range p[:n] {
+		if b == '\n' || b == '\r' {
+			w.flush()
+			continue
+		}
+		if len(w.buf) < asrFFmpegStderrTail {
+			w.buf = append(w.buf, b)
+		}
+	}
+	return n, err
+}
+
+func (w *stderrLineWatcher) flush() {
+	if len(w.buf) == 0 {
+		return
+	}
+	line := string(w.buf)
+	w.buf = w.buf[:0]
+	w.onLine(line)
 }
 
 // started closes the parent's copy of the write end so the reader sees EOF
@@ -4366,23 +4746,51 @@ func ffmpegFailureDetail(stderr, streamURL string, headers map[string]string) st
 
 // withFFmpegStderr appends the captured stderr tail to err for diagnostics.
 func withFFmpegStderr(err error, tail *tailBuffer, streamURL string, headers map[string]string) error {
-	if err == nil || tail == nil {
-		return err
+	return withFFmpegStderrDetail(err, "", tail, streamURL, headers)
+}
+
+func withFFmpegStderrDetail(err error, preferred string, tail *tailBuffer, streamURL string, headers map[string]string) error {
+	if err == nil {
+		return nil
 	}
-	if detail := ffmpegFailureDetail(tail.String(), streamURL, headers); detail != "" {
+	raw := preferred
+	if raw == "" && tail != nil {
+		raw = tail.String()
+	}
+	if detail := ffmpegFailureDetail(raw, streamURL, headers); detail != "" {
 		return fmt.Errorf("%w: %s", err, detail)
 	}
 	return err
 }
 
 func (s *LiveASRSession) audioCaptureArgs() ([]string, error) {
+	return s.audioCaptureArgsFor(s.config.StreamURL, s.config.AudioTrackIndex)
+}
+
+func (s *LiveASRSession) audioCaptureArgsFor(streamURL string, audioTrackIndex int) ([]string, error) {
+	return s.audioCaptureArgsForOffset(streamURL, audioTrackIndex, s.config.StartOffset)
+}
+
+func (s *LiveASRSession) audioCaptureArgsForOffset(streamURL string, audioTrackIndex int, startOffset time.Duration) ([]string, error) {
+	return s.audioCaptureArgsForOffsetWithSeek(streamURL, audioTrackIndex, startOffset, true)
+}
+
+func (s *LiveASRSession) audioCaptureArgsForOffsetWithSeek(streamURL string, audioTrackIndex int, startOffset time.Duration, accurateSeek bool) ([]string, error) {
+	return s.audioCaptureArgsForOffsetWithSeekPolicy(streamURL, audioTrackIndex, startOffset, accurateSeek, true)
+}
+
+// audioCaptureArgsForOffsetWithSeekPolicy is audioCaptureArgsForOffsetWithSeek
+// with control over the HLS demuxer segment retry option, which older FFmpeg
+// builds reject.
+func (s *LiveASRSession) audioCaptureArgsForOffsetWithSeekPolicy(streamURL string, audioTrackIndex int, startOffset time.Duration, accurateSeek, hlsSegmentRetry bool) ([]string, error) {
 	config := s.config
-	input, err := validatedFFmpegMediaInput(config.StreamURL)
+	input, err := validatedFFmpegMediaInput(streamURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ASR media input: %w", err)
 	}
-	args := []string{"-nostdin", "-v", "error"}
-	if isHTTPMediaInput(config.StreamURL) {
+	isHTTP := isHTTPMediaInput(streamURL)
+	args := []string{"-nostdin", "-v", s.ffmpegLogLevel(isHTTP)}
+	if isHTTP {
 		opts := source.SameOriginProxyOptions{UserAgent: config.UserAgent, Headers: config.Headers}
 		if err := opts.ValidateHeaders(); err != nil {
 			return nil, err
@@ -4396,11 +4804,34 @@ func (s *LiveASRSession) audioCaptureArgs() ([]string, error) {
 			args = append(args, "-headers", headers.String())
 		}
 	}
-	return s.appendAudioCaptureInput(args, input), nil
+	return s.appendAudioCaptureInputForOffsetWithSeekPolicy(args, input, audioTrackIndex, startOffset, accurateSeek, hlsSegmentRetry), nil
 }
 
 func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []string {
-	tail := make([]string, 0, len(args)+16)
+	return s.appendAudioCaptureInputForOffset(args, input, s.config.AudioTrackIndex, s.config.StartOffset)
+}
+
+func (s *LiveASRSession) appendAudioCaptureInputFor(args []string, input string, audioTrackIndex int) []string {
+	return s.appendAudioCaptureInputForOffset(args, input, audioTrackIndex, s.config.StartOffset)
+}
+
+func (s *LiveASRSession) appendAudioCaptureInputForOffset(args []string, input string, audioTrackIndex int, startOffset time.Duration) []string {
+	return s.appendAudioCaptureInputForOffsetWithSeek(args, input, audioTrackIndex, startOffset, true)
+}
+
+func (s *LiveASRSession) appendAudioCaptureInputForOffsetWithSeek(args []string, input string, audioTrackIndex int, startOffset time.Duration, accurateSeek bool) []string {
+	return s.appendAudioCaptureInputForOffsetWithSeekPolicy(args, input, audioTrackIndex, startOffset, accurateSeek, true)
+}
+
+func (s *LiveASRSession) appendAudioCaptureInputForOffsetWithSeekPolicy(args []string, input string, audioTrackIndex int, startOffset time.Duration, accurateSeek, hlsSegmentRetry bool) []string {
+	tail := make([]string, 0, len(args)+28)
+	if startOffset > 0 && accurateSeek {
+		// Normalize input timestamps to zero and pair fast input-side -ss with
+		// exact output-side -ss. On audio-only MPEG-TS HLS playlists, input-side
+		// -ss alone lands on the enclosing segment boundary (~1s early), which
+		// would shift handoff offsets by ~1s when resuming onto the master.
+		tail = append(tail, "-copyts", "-start_at_zero")
+	}
 	if s.isFinite() {
 		// Pace a finite input at the player's speed so captions keep matching
 		// the audio after a 0.5x/2x rate change. -re is exactly -readrate 1;
@@ -4412,21 +4843,1195 @@ func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []
 			tail = append(tail, "-readrate", strconv.FormatFloat(rate, 'f', -1, 64))
 		}
 	}
-	if s.config.StartOffset > 0 {
-		tail = append(tail, "-ss", fmt.Sprintf("%.3f", s.config.StartOffset.Seconds()))
+	var ssArg string
+	if startOffset > 0 {
+		ssArg = fmt.Sprintf("%.3f", startOffset.Seconds())
+		tail = append(tail, "-ss", ssArg)
 	}
-	if !s.isFinite() && isHTTPMediaInput(input) {
-		// A live HTTP(S) feed drops sockets routinely. Let FFmpeg reconnect
-		// and bound a hung read instead of blocking the session forever.
-		tail = append(tail, "-reconnect", "1", "-reconnect_streamed", "1",
-			"-reconnect_delay_max", "5", "-rw_timeout", asrCaptureRWTimeoutMicros)
+	if isHTTPMediaInput(input) {
+		if s.isFinite() {
+			// Seekable finite HTTP(S) VOD/catchup inputs omit -reconnect_streamed
+			// so byte-range reconnects resume at the current offset instead of
+			// restarting from byte 0.
+			tail = append(tail, "-reconnect", "1",
+				"-reconnect_on_network_error", "1",
+				"-reconnect_on_http_error", "5xx",
+				"-reconnect_delay_max", "5",
+				"-rw_timeout", asrCaptureRWTimeoutMicros)
+			// Retry a transiently failing HLS segment (e.g. one HTTP 503) before
+			// FFmpeg skips it, which would silently drop audio from the capture.
+			if hlsSegmentRetry && isLikelyHLSPlaylistURLString(input) {
+				tail = append(tail, "-seg_max_retry", strconv.Itoa(asrHLSSegmentMaxRetry))
+			}
+		} else {
+			// A live HTTP(S) feed drops sockets routinely. Let FFmpeg reconnect
+			// and bound a hung read instead of blocking the session forever.
+			tail = append(tail, "-reconnect", "1",
+				"-reconnect_streamed", "1",
+				"-reconnect_on_network_error", "1",
+				"-reconnect_on_http_error", "5xx",
+				"-reconnect_delay_max", "5",
+				"-rw_timeout", asrCaptureRWTimeoutMicros)
+		}
 	}
-	audioMap := fmt.Sprintf("0:a:%d", max(0, s.config.AudioTrackIndex))
-	tail = append(tail, "-i", input, "-map", audioMap, "-ac", "1", "-ar", "16000",
-		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
+	audioMap := fmt.Sprintf("0:a:%d", max(0, audioTrackIndex))
+	tail = append(tail, "-i", input)
+	if ssArg != "" && accurateSeek {
+		tail = append(tail, "-ss", ssArg)
+	}
+	tail = append(tail, "-map", audioMap, "-vn", "-sn", "-dn",
+		"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
 	// The demuxer guard is inserted directly before -i: it applies to the input
 	// that follows and cannot reach the pipe:1 output arguments.
 	return append(args, ffmpegInputOptionsAfterPacing(ffmpegInputOptionsFor(input), tail)...)
+}
+
+const (
+	// asrHLSMaxPlaylistBytes caps the master playlist body read by the HLS audio pre-resolver.
+	asrHLSMaxPlaylistBytes = 1 << 20
+	// asrHLSHeaderSniffBytes is the leading prefix inspected for #EXTM3U before
+	// reading the remainder of an HLS playlist response.
+	asrHLSHeaderSniffBytes = 64
+	// asrHLSSegmentMaxRetry retries a transiently failing HLS segment before
+	// FFmpeg skips it. Without it a single HTTP 503 silently removes that
+	// segment's audio from an otherwise healthy finite capture.
+	asrHLSSegmentMaxRetry = 3
+)
+
+func isLikelyHLSPlaylistURLString(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && isLikelyHLSPlaylistURL(u)
+}
+
+// asrHLSResolveTimeout bounds the HLS master playlist pre-resolution fetch.
+// A variable so tests can shorten it.
+var asrHLSResolveTimeout = 3 * time.Second
+
+func isLikelyHLSPlaylistURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	switch strings.ToLower(path.Ext(u.Path)) {
+	case ".m3u8", ".m3u":
+		return true
+	case ".mp4", ".m4s", ".m4a", ".m4v", ".ts", ".mkv", ".flv", ".webm", ".mov", ".avi", ".mp3", ".aac", ".ogg", ".wav", ".flac":
+		return false
+	default:
+		return false
+	}
+}
+
+func isHLSBinaryContentType(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	return strings.HasPrefix(ct, "video/") ||
+		strings.HasPrefix(ct, "audio/") ||
+		ct == "application/octet-stream"
+}
+
+func hasHLSPlaylistHeader(prefix []byte) bool {
+	s := strings.TrimPrefix(string(prefix), "\xef\xbb\xbf")
+	s = strings.TrimLeft(s, " \t\r\n")
+	if !strings.HasPrefix(s, "#EXTM3U") {
+		return false
+	}
+	if len(s) == len("#EXTM3U") {
+		return true
+	}
+	switch s[len("#EXTM3U")] {
+	case '\r', '\n', ' ', '\t':
+		return true
+	default:
+		return false
+	}
+}
+
+// hlsAudioResolution reports which URL and audio stream LiveASRSession should
+// capture after pre-resolving an HTTP(S) HLS input.
+type hlsAudioResolution struct {
+	url   string
+	track int
+	// isHLS reports that the input was confirmed to be an HLS playlist
+	// document, so the capture can parse it for seek and segment decisions.
+	isHLS bool
+}
+
+// resolveHLSAudioStream performs a bounded, fail-open pre-resolution of an
+// HTTP(S) HLS master playlist so LiveASRSession fetches a demuxed audio-only
+// rendition or the lowest-bitrate muxed variant instead of downloading a 4K
+// video stream just to extract 16 kHz mono PCM.
+//
+// Any failure, timeout, non-master playlist, cross-origin credential mismatch,
+// or SSRF restriction falls back cleanly to rawURL and the original track index.
+func (s *LiveASRSession) resolveHLSAudioStream(ctx context.Context, rawURL string) (string, int) {
+	res := s.resolveHLSAudioStreamDetailed(ctx, rawURL, false)
+	return res.url, res.track
+}
+
+// resolveFiniteHLSAudioCaptureStream is resolveHLSAudioStream for finite ASR
+// captures, where the recognizer never needs a video stream. In addition to the
+// strict single-rendition rewrite it selects the requested external audio
+// rendition directly when every variant takes its audio from one shared
+// AUDIO group of distinct URI renditions. FFmpeg numbers those renditions in
+// master order (verified on FFmpeg 9.1), so 0:a:<index> still names the same
+// language while the capture never opens a video playlist, whose segment
+// failures would otherwise abort an otherwise healthy audio capture.
+func (s *LiveASRSession) resolveFiniteHLSAudioCaptureStream(ctx context.Context, rawURL string) hlsAudioResolution {
+	return s.resolveHLSAudioStreamDetailed(ctx, rawURL, true)
+}
+
+func (s *LiveASRSession) resolveHLSAudioStreamDetailed(ctx context.Context, rawURL string, includeTrackRenditions bool) hlsAudioResolution {
+	fallbackTrack := max(0, s.config.AudioTrackIndex)
+	res := hlsAudioResolution{url: rawURL, track: fallbackTrack}
+	if !isHTTPMediaInput(rawURL) || strings.ContainsRune(rawURL, '\\') {
+		return res
+	}
+	endpoint, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || source.NormalizeMediaHost(endpoint.Hostname()) == "" ||
+		(endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
+		return res
+	}
+	if !isLikelyHLSPlaylistURL(endpoint) {
+		return res
+	}
+	opts := source.SameOriginProxyOptions{UserAgent: s.config.UserAgent, Headers: s.config.Headers}
+	if err := opts.ValidateHeaders(); err != nil {
+		return res
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return res
+	}
+	doc, ok := s.fetchHLSPlaylistDocument(ctx, endpoint)
+	if !ok {
+		return res
+	}
+	res.isHLS = true
+	resolvedStr, resolvedTrack, ok := selectHLSAudioPlaylistURI(string(doc.body), doc.baseURL, fallbackTrack)
+	if !ok && includeTrackRenditions {
+		resolvedStr, ok = selectSharedGroupHLSAudioRenditionURI(string(doc.body), doc.baseURL, fallbackTrack)
+		resolvedTrack = 0
+	}
+	if !ok || resolvedStr == "" {
+		return res
+	}
+	resolvedStr, ok = s.validateHLSAudioCandidate(rawURL, endpoint, doc.baseURL, resolvedStr)
+	if !ok {
+		return res
+	}
+	res.url = resolvedStr
+	res.track = resolvedTrack
+	return res
+}
+
+// validateHLSAudioCandidate applies the origin and credential boundaries a
+// pre-resolved playlist URI must respect before FFmpeg is pointed at it.
+func (s *LiveASRSession) validateHLSAudioCandidate(rawURL string, endpoint, baseURL *url.URL, uri string) (string, bool) {
+	resolvedStr, ok := resolveHLSCandidateURI(baseURL, uri)
+	if !ok {
+		return "", false
+	}
+	resolvedParsed, err := url.Parse(resolvedStr)
+	if err != nil || source.NormalizeMediaHost(resolvedParsed.Hostname()) == "" ||
+		(resolvedParsed.Scheme != "http" && resolvedParsed.Scheme != "https") || resolvedParsed.User != nil {
+		return "", false
+	}
+	// Never let a public master playlist steer FFmpeg onto a restricted host.
+	if !isRestrictedSubtitleHost(endpoint.Hostname()) && isRestrictedSubtitleHost(resolvedParsed.Hostname()) {
+		return "", false
+	}
+	// Never send origin-scoped/credential headers to a different origin.
+	if source.HasCredentialHeaders(s.config.Headers) &&
+		source.CanonicalOrigin(resolvedStr) != source.CanonicalOrigin(rawURL) {
+		return "", false
+	}
+	if _, err := validatedFFmpegMediaInput(resolvedStr); err != nil {
+		return "", false
+	}
+	return resolvedStr, true
+}
+
+// hlsPlaylistDocument is a bounded playlist body and the URL its relative
+// references resolve against.
+type hlsPlaylistDocument struct {
+	body    []byte
+	baseURL *url.URL
+}
+
+// fetchHLSPlaylistDocument performs the bounded, credential-scoped playlist
+// fetch used by the HLS pre-resolver and the finite seek planner. Every
+// failure is reported as ok=false so callers fail open.
+func (s *LiveASRSession) fetchHLSPlaylistDocument(ctx context.Context, endpoint *url.URL) (*hlsPlaylistDocument, bool) {
+	resolveCtx, cancel := context.WithTimeout(ctx, asrHLSResolveTimeout)
+	defer cancel()
+
+	proxyCfg := source.ProxyConfig{
+		UseSystemProxy: !s.config.DisableSystemProxy,
+	}
+	if p := strings.TrimSpace(s.config.ProxyURL); p != "" {
+		proxyCfg.UseCustomProxy = true
+		proxyCfg.CustomProxyAddr = p
+	}
+	baseClient, err := source.NewHTTPClient(asrHLSResolveTimeout, proxyCfg)
+	if err != nil {
+		return nil, false
+	}
+	doClient, cleanup := subtitleURLClient(baseClient, endpoint)
+	defer cleanup()
+
+	req, err := http.NewRequestWithContext(resolveCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, false
+	}
+	nominated := subtitleConnectionHeaders(s.config.Headers)
+	for key, value := range s.config.Headers {
+		_, hopByHop := nominated[strings.ToLower(key)]
+		if !hopByHop && subtitleURLHeaderAllowed(key, value) {
+			req.Header.Set(key, value)
+		}
+	}
+	if ua := strings.TrimSpace(s.config.UserAgent); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+
+	resp, err := doClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	data, ok := readASRPlaylistBody(resp)
+	if !ok {
+		return nil, false
+	}
+	baseURL := endpoint
+	if resp.Request != nil && resp.Request.URL != nil {
+		baseURL = resp.Request.URL
+	}
+	return &hlsPlaylistDocument{body: data, baseURL: baseURL}, true
+}
+
+// readASRPlaylistBody sniffs and reads at most asrHLSMaxPlaylistBytes of a
+// playlist response. A binary content type or body size is rejected before the
+// rest of the body is drained.
+func readASRPlaylistBody(resp *http.Response) ([]byte, bool) {
+	if isHLSBinaryContentType(resp.Header.Get("Content-Type")) || resp.ContentLength > asrHLSMaxPlaylistBytes {
+		return nil, false
+	}
+	var prefix [asrHLSHeaderSniffBytes]byte
+	n, err := io.ReadFull(resp.Body, prefix[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, false
+	}
+	head := prefix[:n]
+	if !hasHLSPlaylistHeader(head) {
+		return nil, false
+	}
+	remLimit := int64(asrHLSMaxPlaylistBytes - len(head) + 1)
+	rest, err := io.ReadAll(io.LimitReader(resp.Body, remLimit))
+	if err != nil || int64(len(head)+len(rest)) > asrHLSMaxPlaylistBytes {
+		return nil, false
+	}
+	data := make([]byte, 0, len(head)+len(rest))
+	data = append(data, head...)
+	data = append(data, rest...)
+	return data, true
+}
+
+type hlsAudioRendition struct {
+	groupID    string
+	uri        string
+	isDefault  bool
+	autoselect bool
+}
+
+type hlsStreamVariant struct {
+	bandwidth  int64
+	codecs     string
+	audioGroup string
+	uri        string
+}
+
+// selectHLSAudioPlaylistURI parses an HLS master playlist and returns the
+// resolved URI of the best audio-bearing media playlist for audioTrackIndex.
+// It returns ok=false for media playlists, unsupported/encrypted master
+// structures, video-only or unverified-codec variants, or ambiguous alternate
+// audio track selections.
+func selectHLSAudioPlaylistURI(playlist string, baseURL *url.URL, audioTrackIndex int) (string, int, bool) {
+	if baseURL == nil {
+		return "", audioTrackIndex, false
+	}
+	audioRenditions, variants, ok := parseHLSMasterLists(playlist)
+	if !ok {
+		return "", audioTrackIndex, false
+	}
+
+	// 1. Demuxed #EXT-X-MEDIA:TYPE=AUDIO renditions: only rewrite when track
+	// identity is 100% unambiguous (a single audio rendition with an explicit
+	// URI, track 0, and every variant referencing that same audio group). Any
+	// multi-track, multi-group, or mixed muxed+demuxed layout fails open to the
+	// master playlist so FFmpeg's 0:a:<idx> numbering stays identical to playback.
+	if len(audioRenditions) > 0 {
+		uri, ok := selectUnambiguousDemuxedHLSAudioURI(audioRenditions, variants, audioTrackIndex)
+		if !ok {
+			return "", audioTrackIndex, false
+		}
+		abs, ok := resolveHLSCandidateURI(baseURL, uri)
+		if !ok {
+			return "", audioTrackIndex, false
+		}
+		return abs, 0, true
+	}
+
+	// 2. Muxed #EXT-X-STREAM-INF variants: only rewrite for default track 0
+	// when the variant does not reference an external AUDIO group and declares
+	// an explicit recognized audio codec in CODECS.
+	if audioTrackIndex != 0 || len(variants) == 0 {
+		return "", audioTrackIndex, false
+	}
+
+	bestIdx := -1
+	bestBW := int64(math.MaxInt64)
+	for i, v := range variants {
+		if v.uri == "" || strings.Contains(v.uri, "{$") || v.audioGroup != "" {
+			continue
+		}
+		if !hlsCodecsHasExplicitAudio(v.codecs) {
+			continue
+		}
+		bw := v.bandwidth
+		if bw <= 0 {
+			bw = math.MaxInt64 - 1
+		}
+		if bestIdx < 0 || bw < bestBW {
+			bestIdx = i
+			bestBW = bw
+		}
+	}
+	if bestIdx < 0 {
+		return "", audioTrackIndex, false
+	}
+	abs, ok := resolveHLSCandidateURI(baseURL, variants[bestIdx].uri)
+	if !ok {
+		return "", audioTrackIndex, false
+	}
+	return abs, 0, true
+}
+
+// parseHLSMasterLists parses audio renditions and stream variants from a
+// master playlist. ok=false reports a media playlist or an unsupported master
+// layout (DRM session keys, malformed header), which every caller fails open.
+func parseHLSMasterLists(playlist string) ([]hlsAudioRendition, []hlsStreamVariant, bool) {
+	playlist = strings.TrimPrefix(playlist, "\xef\xbb\xbf")
+	playlist = strings.ReplaceAll(playlist, "\r\n", "\n")
+	playlist = strings.ReplaceAll(playlist, "\r", "\n")
+
+	lines := strings.Split(playlist, "\n")
+	firstNonEmpty := ""
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			firstNonEmpty = trimmed
+			break
+		}
+	}
+	if firstNonEmpty != "#EXTM3U" {
+		return nil, nil, false
+	}
+
+	var audioRenditions []hlsAudioRendition
+	var variants []hlsStreamVariant
+	var pendingVariant *hlsStreamVariant
+
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			switch {
+			case strings.HasPrefix(line, "#EXTINF:"),
+				strings.HasPrefix(line, "#EXT-X-TARGETDURATION:"),
+				strings.HasPrefix(line, "#EXT-X-SESSION-KEY:"):
+				// Already a media playlist or carries session-level DRM/key tags:
+				// fail open to the master URL.
+				return nil, nil, false
+			case strings.HasPrefix(line, "#EXT-X-MEDIA:"):
+				attrs := source.ParseHLSAttrList(line[len("#EXT-X-MEDIA:"):])
+				if strings.EqualFold(attrs["TYPE"], "AUDIO") {
+					audioRenditions = append(audioRenditions, hlsAudioRendition{
+						groupID:    strings.TrimSpace(attrs["GROUP-ID"]),
+						uri:        strings.TrimSpace(attrs["URI"]),
+						isDefault:  strings.EqualFold(attrs["DEFAULT"], "YES"),
+						autoselect: strings.EqualFold(attrs["AUTOSELECT"], "YES"),
+					})
+				}
+			case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
+				attrs := source.ParseHLSAttrList(line[len("#EXT-X-STREAM-INF:"):])
+				bw := parseHLSBandwidth(attrs["BANDWIDTH"])
+				if bw <= 0 {
+					bw = parseHLSBandwidth(attrs["AVERAGE-BANDWIDTH"])
+				}
+				pendingVariant = &hlsStreamVariant{
+					bandwidth:  bw,
+					codecs:     attrs["CODECS"],
+					audioGroup: strings.TrimSpace(attrs["AUDIO"]),
+				}
+			}
+			continue
+		}
+		if pendingVariant != nil {
+			pendingVariant.uri = line
+			variants = append(variants, *pendingVariant)
+			pendingVariant = nil
+		}
+	}
+	return audioRenditions, variants, true
+}
+
+// selectSharedGroupHLSAudioRenditionURI selects the media playlist FFmpeg
+// exposes as 0:a:audioTrackIndex for a master whose audio comes entirely from
+// one shared AUDIO group of distinct URI renditions. FFmpeg 9.1 numbers those
+// renditions in master order regardless of the order in which variants
+// reference their groups, so selecting the rendition keeps the track identity
+// while ASR never opens a video playlist. Mixed muxed+demuxed layouts,
+// multiple groups, missing URIs, and duplicated URIs stay ambiguous and fail
+// open to the master.
+func selectSharedGroupHLSAudioRenditionURI(playlist string, baseURL *url.URL, audioTrackIndex int) (string, bool) {
+	if baseURL == nil {
+		return "", false
+	}
+	renditions, variants, ok := parseHLSMasterLists(playlist)
+	if !ok {
+		return "", false
+	}
+	rendition, ok := sharedGroupHLSAudioRendition(renditions, variants, audioTrackIndex)
+	if !ok {
+		return "", false
+	}
+	return resolveHLSCandidateURI(baseURL, rendition.uri)
+}
+
+// sharedGroupHLSAudioRendition is the conservative master layout where
+// FFmpeg's 0:a:<index> names the index-th external audio rendition in master
+// order: exactly one AUDIO group, every rendition carries a distinct URI, and
+// every variant takes its audio from that group. Anything else is ambiguous.
+func sharedGroupHLSAudioRendition(renditions []hlsAudioRendition, variants []hlsStreamVariant, audioTrackIndex int) (hlsAudioRendition, bool) {
+	if len(renditions) == 0 || len(variants) == 0 || audioTrackIndex < 0 || audioTrackIndex >= len(renditions) {
+		return hlsAudioRendition{}, false
+	}
+	group := renditions[0].groupID
+	if group == "" {
+		return hlsAudioRendition{}, false
+	}
+	seen := make(map[string]struct{}, len(renditions))
+	for _, r := range renditions {
+		if r.groupID != group || r.uri == "" {
+			return hlsAudioRendition{}, false
+		}
+		if _, dup := seen[r.uri]; dup {
+			return hlsAudioRendition{}, false
+		}
+		seen[r.uri] = struct{}{}
+	}
+	for _, v := range variants {
+		if v.audioGroup != group {
+			return hlsAudioRendition{}, false
+		}
+	}
+	return renditions[audioTrackIndex], true
+}
+
+// hlsMasterAudioPlaylistIndex maps FFmpeg's 0:a:<audioTrackIndex> stream to the
+// playlist index used in FFmpeg's "Segment N of playlist I failed too many
+// times, skipping" diagnostics. FFmpeg lists external audio renditions before
+// stream variants, and only the rendition selected for the captured track is
+// fatal to ASR; a skip on any other playlist belongs to an unmapped video (or
+// alternate-audio) rendition whose failure the selected audio survives.
+// Ambiguous layouts report ok=false so every skip stays fatal.
+func hlsMasterAudioPlaylistIndex(playlist string, audioTrackIndex int) (int, bool) {
+	renditions, variants, ok := parseHLSMasterLists(playlist)
+	if !ok {
+		return 0, false
+	}
+	if _, ok := sharedGroupHLSAudioRendition(renditions, variants, audioTrackIndex); !ok {
+		return 0, false
+	}
+	return audioTrackIndex, true
+}
+
+// selectUnambiguousDemuxedHLSAudioURI returns the sole demuxed audio rendition
+// URI only when there is literally one audio stream in the master playlist:
+// audioTrackIndex == 0, exactly one TYPE=AUDIO rendition with a non-empty
+// GROUP-ID and URI, and at least one variant with every variant referencing
+// that exact GROUP-ID.
+func selectUnambiguousDemuxedHLSAudioURI(renditions []hlsAudioRendition, variants []hlsStreamVariant, audioTrackIndex int) (string, bool) {
+	if audioTrackIndex != 0 || len(renditions) != 1 || len(variants) == 0 {
+		return "", false
+	}
+	sole := renditions[0]
+	if sole.groupID == "" || sole.uri == "" {
+		return "", false
+	}
+	for _, v := range variants {
+		if v.audioGroup != sole.groupID {
+			return "", false
+		}
+	}
+	return sole.uri, true
+}
+
+func resolveHLSCandidateURI(baseURL *url.URL, rawURI string) (string, bool) {
+	rawURI = strings.TrimSpace(rawURI)
+	if rawURI == "" || strings.Contains(rawURI, "{$") || strings.ContainsRune(rawURI, '\\') {
+		return "", false
+	}
+	ref, err := url.Parse(rawURI)
+	if err != nil {
+		return "", false
+	}
+	resolved := baseURL.ResolveReference(ref)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+		return "", false
+	}
+	return resolved.String(), true
+}
+
+func parseHLSBandwidth(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// hlsCodecsHasExplicitAudio reports whether a CODECS attribute string
+// explicitly declares at least one recognized audio codec. Missing or
+// unrecognized CODECS strings return false so the resolver never guesses that
+// a variant carries muxed audio.
+func hlsCodecsHasExplicitAudio(codecs string) bool {
+	codecs = strings.TrimSpace(codecs)
+	if codecs == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(codecs, ",") {
+		c := strings.ToLower(strings.TrimSpace(part))
+		if c != "" && isHLSAudioCodec(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHLSAudioCodec(codec string) bool {
+	for _, prefix := range []string{
+		"mp4a", "ac-3", "ec-3", "ac-4", "opus", "flac", "alac", "vorbis",
+		"mp3", "aac", "dtsc", "dtsh", "dtse", "dtsl", "dtsx", "mlpa", "samr", "sawb",
+	} {
+		if codec == prefix || strings.HasPrefix(codec, prefix+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// asrHLSSegment is one media-playlist entry: the tag lines accumulated since
+// the previous URI (including its #EXTINF) and the segment URI they describe.
+type asrHLSSegment struct {
+	tags     []string
+	uri      string
+	duration time.Duration
+}
+
+// asrHLSMediaPlaylist is a finite (ENDLIST) HLS media playlist.
+type asrHLSMediaPlaylist struct {
+	header   []string
+	segments []asrHLSSegment
+}
+
+// isASRHLSPreSegmentTag reports whether an HLS tag scopes to the media segment
+// that follows it rather than to the playlist as a whole. The EXT-X-CUE-
+// prefixes cover the ad markers used by the CUE-OUT/CUE-IN drafts.
+func isASRHLSPreSegmentTag(line string) bool {
+	if line == "#EXT-X-DISCONTINUITY" || line == "#EXT-X-GAP" {
+		return true
+	}
+	for _, prefix := range []string{
+		"#EXT-X-KEY:",
+		"#EXT-X-MAP:",
+		"#EXT-X-BYTERANGE:",
+		"#EXT-X-PROGRAM-DATE-TIME:",
+		"#EXT-X-BITRATE:",
+		"#EXT-X-DATERANGE:",
+		"#EXT-X-CUE-",
+	} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseASRHLSMediaPlaylist parses a complete HLS media playlist. ok=false for
+// master playlists, playlists without #EXT-X-ENDLIST (a rolling window cannot
+// be frozen into a local seek playlist), and malformed durations.
+//
+// Segment-scoped tags keep their position in the playlist: a tag appearing
+// after the first segment, or after another segment-scoped tag, belongs to the
+// next #EXTINF entry, never to pl.header. Leaking a rotated #EXT-X-KEY or a
+// later #EXT-X-MAP into the header would apply it to earlier segments of the
+// truncated seek playlist, decrypting them with the wrong key or init section.
+func parseASRHLSMediaPlaylist(body string) (*asrHLSMediaPlaylist, bool) {
+	body = strings.TrimPrefix(body, "\xef\xbb\xbf")
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\r", "\n")
+	pl := &asrHLSMediaPlaylist{}
+	endList := false
+	open := false
+	var current asrHLSSegment
+	var pendingTags []string
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if line == "#EXTM3U" {
+				continue
+			}
+			if line == "#EXT-X-ENDLIST" {
+				endList = true
+				continue
+			}
+			if !open {
+				if strings.HasPrefix(line, "#EXTINF:") {
+					secs, err := strconv.ParseFloat(strings.TrimSpace(strings.SplitN(line[len("#EXTINF:"):], ",", 2)[0]), 64)
+					if err != nil || secs < 0 || math.IsNaN(secs) || math.IsInf(secs, 0) {
+						return nil, false
+					}
+					tags := make([]string, 0, len(pendingTags)+1)
+					tags = append(tags, pendingTags...)
+					tags = append(tags, line)
+					current = asrHLSSegment{tags: tags, duration: time.Duration(math.Round(secs * float64(time.Second)))}
+					pendingTags = nil
+					open = true
+					continue
+				}
+				// Before the first segment, playlist-level tags apply to the
+				// whole playlist even when a segment-scoped tag such as
+				// #EXT-X-KEY precedes them (RFC 8216 section 4.3.3.2), so they
+				// belong in the header rather than in pendingTags. Once segments
+				// exist, every tag between them stays scoped to the next one.
+				if len(pl.segments) == 0 && !isASRHLSPreSegmentTag(line) {
+					pl.header = append(pl.header, line)
+					continue
+				}
+				pendingTags = append(pendingTags, line)
+				continue
+			}
+			current.tags = append(current.tags, line)
+			continue
+		}
+		if !open {
+			// A URI outside a segment entry belongs to a master playlist or a
+			// malformed body, neither of which can be truncated safely.
+			return nil, false
+		}
+		current.uri = line
+		pl.segments = append(pl.segments, current)
+		open = false
+	}
+	if open || !endList || len(pl.segments) == 0 {
+		return nil, false
+	}
+	// Trailing segment-scoped tags after the last URI describe no segment and
+	// must not reach the derived playlist header.
+	return pl, true
+}
+
+// asrHLSSeekPlan is a media playlist truncated to the segment that contains
+// the requested start offset, plus the exact leading PCM bytes to discard from
+// the decoded output so the first transcribed sample is startOffset itself.
+type asrHLSSeekPlan struct {
+	playlist  string
+	skipBytes int64
+}
+
+// buildASRHLSSegmentSeekPlan truncates pl to the segment enclosing startOffset.
+// Starting FFmpeg on that segment with no -ss keeps capture immune to
+// #EXT-X-DISCONTINUITY PTS resets: -copyts -start_at_zero with an output -ss
+// drops post-discontinuity audio whose reset PTS is below the seek target,
+// while a plain input -ss replays the enclosing segment from its start. The
+// Go-side sample skip is exact because every segment duration and the 16 kHz
+// sample rate are known. resolveURI turns a playlist-relative URI into the
+// absolute URL FFmpeg must fetch (already absolute for proxy-rewritten URIs).
+func buildASRHLSSegmentSeekPlan(pl *asrHLSMediaPlaylist, startOffset time.Duration, resolveURI func(string) (string, bool)) (*asrHLSSeekPlan, bool) {
+	if pl == nil || startOffset <= 0 || len(pl.segments) == 0 || resolveURI == nil {
+		return nil, false
+	}
+	cumulative := make([]time.Duration, len(pl.segments)+1)
+	for i, seg := range pl.segments {
+		cumulative[i+1] = cumulative[i] + seg.duration
+	}
+	first := 0
+	for i := range pl.segments {
+		if cumulative[i] <= startOffset {
+			first = i
+			continue
+		}
+		break
+	}
+	delta := startOffset - cumulative[first]
+	samples := int64(math.Round(float64(delta) * asrSampleRate / float64(time.Second)))
+	skipBytes := samples * asrBytesPerSample
+
+	resolvedByteRanges, ok := resolveASRHLSImplicitByteRanges(pl)
+	if !ok {
+		return nil, false
+	}
+
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	// RFC 8216 defaults an omitted #EXT-X-MEDIA-SEQUENCE to 0, and the default
+	// AES-128 IV of a segment is its media sequence number. Re-emitting the
+	// sequence of the first kept segment keeps those IVs exact even when the
+	// source playlist omitted the tag.
+	mediaSequence := 0
+	discontinuitySequence, hasDiscontinuitySequence := 0, false
+	droppedDiscontinuities := 0
+	for i := 0; i < first; i++ {
+		for _, tag := range pl.segments[i].tags {
+			if tag == "#EXT-X-DISCONTINUITY" {
+				droppedDiscontinuities++
+			}
+		}
+	}
+	for _, line := range pl.header {
+		if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") {
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:")))
+			if err != nil || n < 0 {
+				return nil, false
+			}
+			mediaSequence = n
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:") {
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-DISCONTINUITY-SEQUENCE:")))
+			if err != nil || n < 0 {
+				return nil, false
+			}
+			discontinuitySequence = n
+			hasDiscontinuitySequence = true
+			continue
+		}
+		rewritten, ok := absolutizeASRHLSURIAttributes(line, resolveURI)
+		if !ok {
+			return nil, false
+		}
+		b.WriteString(rewritten)
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", mediaSequence+first)
+	if hasDiscontinuitySequence || droppedDiscontinuities > 0 {
+		fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", discontinuitySequence+droppedDiscontinuities)
+	}
+	// Key and init-section tags are stateful: the kept segments depend on the
+	// last value seen before the first kept segment. Keys are scoped by
+	// KEYFORMAT, and #EXT-X-KEY:METHOD=NONE clears every format.
+	var keyFormats []string
+	keyByFormat := make(map[string]string)
+	applyKey := func(tag string) {
+		if method, _ := asrHLSAttributeValue(tag, "METHOD"); strings.EqualFold(strings.TrimSpace(method), "NONE") {
+			keyFormats = nil
+			clear(keyByFormat)
+			return
+		}
+		format, ok := asrHLSAttributeValue(tag, "KEYFORMAT")
+		if !ok || strings.TrimSpace(format) == "" {
+			format = "identity"
+		}
+		if _, seen := keyByFormat[format]; !seen {
+			keyFormats = append(keyFormats, format)
+		}
+		keyByFormat[format] = tag
+	}
+	lastMap := ""
+	// An init section is encrypted only by the EXT-X-KEY that was active when
+	// its #EXT-X-MAP tag appeared (RFC 8216 section 4.3.2.4), so each map tag
+	// snapshots the key state: replaying the media keys ahead of a map that
+	// was declared while no key was active would make FFmpeg decrypt an
+	// unencrypted init.mp4 and reject the whole input.
+	var mapKeyFormats []string
+	mapKeyByFormat := make(map[string]string)
+	for i := 0; i < first; i++ {
+		for _, tag := range pl.segments[i].tags {
+			switch {
+			case strings.HasPrefix(tag, "#EXT-X-KEY:"):
+				applyKey(tag)
+			case strings.HasPrefix(tag, "#EXT-X-MAP:"):
+				lastMap = tag
+				mapKeyFormats = slices.Clone(keyFormats)
+				mapKeyByFormat = maps.Clone(keyByFormat)
+			}
+		}
+	}
+	// The first kept segment may declare its own key format or init section;
+	// replaying the superseded value would make FFmpeg fetch a key or init
+	// section it immediately replaces. Keys appearing after the first kept
+	// segment's own #EXT-X-MAP do not apply to that init section (RFC 8216
+	// section 4.3.2.4), so they do not supersede the inherited key state that
+	// the map needs.
+	firstSegKeyFormats := make(map[string]bool)
+	firstSegKeyCleared, firstSegHasMap := false, false
+	for _, tag := range pl.segments[first].tags {
+		switch {
+		case strings.HasPrefix(tag, "#EXT-X-KEY:"):
+			if firstSegHasMap {
+				continue
+			}
+			if method, _ := asrHLSAttributeValue(tag, "METHOD"); strings.EqualFold(strings.TrimSpace(method), "NONE") {
+				firstSegKeyCleared = true
+				continue
+			}
+			format, ok := asrHLSAttributeValue(tag, "KEYFORMAT")
+			if !ok || strings.TrimSpace(format) == "" {
+				format = "identity"
+			}
+			firstSegKeyFormats[format] = true
+		case strings.HasPrefix(tag, "#EXT-X-MAP:"):
+			firstSegHasMap = true
+		}
+	}
+	writeKey := func(tag string) bool {
+		rewritten, ok := absolutizeASRHLSURIAttributes(tag, resolveURI)
+		if !ok {
+			return false
+		}
+		b.WriteString(rewritten)
+		b.WriteByte('\n')
+		return true
+	}
+	emitActiveKeys := func(force bool) bool {
+		for _, format := range keyFormats {
+			if firstSegKeyFormats[format] {
+				continue
+			}
+			if !force {
+				if mapTag, ok := mapKeyByFormat[format]; ok && mapTag == keyByFormat[format] {
+					continue
+				}
+			}
+			if !writeKey(keyByFormat[format]) {
+				return false
+			}
+		}
+		return true
+	}
+	carriedMap := lastMap != "" && !firstSegHasMap
+	if carriedMap {
+		// Replay the map's own key state before the map tag. When nothing was
+		// active at the map tag the state stays empty, so the map is emitted
+		// before any EXT-X-KEY and FFmpeg knows the init section is clear.
+		for _, format := range mapKeyFormats {
+			if !writeKey(mapKeyByFormat[format]) {
+				return nil, false
+			}
+		}
+		if !writeKey(lastMap) {
+			return nil, false
+		}
+	}
+	if !firstSegKeyCleared {
+		if carriedMap {
+			// #EXT-X-KEY:METHOD=NONE clears every KEYFORMAT, so a format that
+			// was active at the map tag but is gone now needs an explicit
+			// clear before the kept segments. The clear also drops the formats
+			// that are still active, which are then re-emitted.
+			needsClear := false
+			for _, format := range mapKeyFormats {
+				if _, active := keyByFormat[format]; !active {
+					needsClear = true
+					break
+				}
+			}
+			if needsClear {
+				b.WriteString("#EXT-X-KEY:METHOD=NONE\n")
+			}
+			if !emitActiveKeys(needsClear) {
+				return nil, false
+			}
+		} else {
+			// The first segment redeclares the init section, so the carried
+			// key state is the one its map tag sees: every active key must be
+			// replayed before those tags regardless of the map snapshot.
+			if !emitActiveKeys(true) {
+				return nil, false
+			}
+		}
+	}
+	for i, seg := range pl.segments[first:] {
+		resolvedRange, hasResolvedRange := resolvedByteRanges[first+i]
+		replacedByteRange := false
+		for _, tag := range seg.tags {
+			line := tag
+			if hasResolvedRange && !replacedByteRange && strings.HasPrefix(tag, "#EXT-X-BYTERANGE:") {
+				// An @-less tag counts from the previous sub-range of the same
+				// URI, which the truncation may have dropped: pin the offset.
+				line = resolvedRange
+				replacedByteRange = true
+			}
+			rewritten, ok := absolutizeASRHLSURIAttributes(line, resolveURI)
+			if !ok {
+				return nil, false
+			}
+			b.WriteString(rewritten)
+			b.WriteByte('\n')
+		}
+		uri, ok := resolveURI(seg.uri)
+		if !ok {
+			return nil, false
+		}
+		b.WriteString(uri)
+		b.WriteByte('\n')
+	}
+	b.WriteString("#EXT-X-ENDLIST\n")
+	return &asrHLSSeekPlan{playlist: b.String(), skipBytes: skipBytes}, true
+}
+
+// asrHLSAttributeValue returns the value of the named attribute in a tag's
+// attribute list, skipping quoted values so embedded commas do not split it.
+func asrHLSAttributeValue(tag, name string) (string, bool) {
+	colon := strings.IndexByte(tag, ':')
+	if colon < 0 {
+		return "", false
+	}
+	attrs := tag[colon+1:]
+	for len(attrs) > 0 {
+		attrs = strings.TrimLeft(attrs, " \t,")
+		if attrs == "" {
+			break
+		}
+		eq := strings.IndexByte(attrs, '=')
+		if eq < 0 {
+			return "", false
+		}
+		key := strings.TrimSpace(attrs[:eq])
+		rest := attrs[eq+1:]
+		var value string
+		if strings.HasPrefix(rest, `"`) {
+			end := strings.IndexByte(rest[1:], '"')
+			if end < 0 {
+				return "", false
+			}
+			value = rest[1 : end+1]
+			attrs = rest[end+2:]
+		} else {
+			end := strings.IndexByte(rest, ',')
+			if end < 0 {
+				value = strings.TrimSpace(rest)
+				attrs = ""
+			} else {
+				value = strings.TrimSpace(rest[:end])
+				attrs = rest[end:]
+			}
+		}
+		if strings.EqualFold(key, name) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// parseASRHLSByteRange parses the <length>[@<offset>] value of an
+// #EXT-X-BYTERANGE tag. explicit reports whether the offset was present.
+func parseASRHLSByteRange(tag string) (length, offset int64, explicit, ok bool) {
+	raw := strings.TrimSpace(strings.TrimPrefix(tag, "#EXT-X-BYTERANGE:"))
+	lenPart, offPart, hasOffset := strings.Cut(raw, "@")
+	n, err := strconv.ParseInt(strings.TrimSpace(lenPart), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, 0, false, false
+	}
+	if !hasOffset {
+		return n, 0, false, true
+	}
+	o, err := strconv.ParseInt(strings.TrimSpace(offPart), 10, 64)
+	if err != nil || o < 0 {
+		return 0, 0, false, false
+	}
+	return n, o, true, true
+}
+
+// resolveASRHLSImplicitByteRanges resolves every @-less #EXT-X-BYTERANGE in pl
+// to an explicit tag. RFC 8216 section 4.3.2.2 starts such a sub-range where
+// the preceding Media Segment's sub-range ended, and that predecessor must be
+// a sub-range of the same resource: an @-less tag without an immediately
+// preceding same-URI #EXT-X-BYTERANGE is invalid and rejects the playlist.
+func resolveASRHLSImplicitByteRanges(pl *asrHLSMediaPlaylist) (map[int]string, bool) {
+	resolved := make(map[int]string)
+	prevURI := ""
+	prevHasByteRange := false
+	prevEnd := int64(0)
+	for i, seg := range pl.segments {
+		var rangeTag string
+		for _, tag := range seg.tags {
+			if strings.HasPrefix(tag, "#EXT-X-BYTERANGE:") {
+				rangeTag = tag
+				break
+			}
+		}
+		if rangeTag == "" {
+			prevURI = seg.uri
+			prevHasByteRange = false
+			prevEnd = 0
+			continue
+		}
+		length, offset, explicit, ok := parseASRHLSByteRange(rangeTag)
+		if !ok {
+			return nil, false
+		}
+		if !explicit {
+			if i == 0 || !prevHasByteRange || prevURI != seg.uri {
+				return nil, false
+			}
+			offset = prevEnd
+			resolved[i] = fmt.Sprintf("#EXT-X-BYTERANGE:%d@%d", length, offset)
+		}
+		if offset > math.MaxInt64-length {
+			return nil, false
+		}
+		prevURI = seg.uri
+		prevHasByteRange = true
+		prevEnd = offset + length
+	}
+	return resolved, true
+}
+
+// asrHLSURIAttributeRe matches URI="..." attributes in EXT-X-KEY, EXT-X-MAP
+// and related tags whose relative value would otherwise resolve against the
+// local seek playlist instead of the origin.
+var asrHLSURIAttributeRe = regexp.MustCompile(`(?i)\bURI="([^"]*)"`)
+
+// absolutizeASRHLSURIAttributes rewrites every URI="..." attribute in an HLS
+// tag line to the absolute URL resolveURI returns.
+func absolutizeASRHLSURIAttributes(line string, resolveURI func(string) (string, bool)) (string, bool) {
+	if !asrHLSURIAttributeRe.MatchString(line) {
+		return line, true
+	}
+	failed := false
+	rewritten := asrHLSURIAttributeRe.ReplaceAllStringFunc(line, func(match string) string {
+		raw := asrHLSURIAttributeRe.FindStringSubmatch(match)[1]
+		abs, ok := resolveURI(raw)
+		if !ok {
+			failed = true
+			return match
+		}
+		return `URI="` + abs + `"`
+	})
+	if failed {
+		return "", false
+	}
+	return rewritten, true
+}
+
+// asrSeekPlaylistServer serves one generated media playlist to the FFmpeg
+// capture subprocess. A loopback HTTP input is required because FFmpeg only
+// forwards -headers/-user_agent to segment requests when the input itself is
+// an HTTP URL; a local playlist file would fetch segments anonymously.
+type asrSeekPlaylistServer struct {
+	server *http.Server
+	url    string
+}
+
+func startASRSeekPlaylistServer(playlist string) (*asrSeekPlaylistServer, error) {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	path := "/asr-" + hex.EncodeToString(nonce[:]) + ".m3u8"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	server := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if r.URL.Path != path {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, playlist)
+		}),
+	}
+	go func() { _ = server.Serve(ln) }()
+	return &asrSeekPlaylistServer{server: server, url: "http://" + ln.Addr().String() + path}, nil
+}
+
+func (p *asrSeekPlaylistServer) Close() {
+	if p != nil && p.server != nil {
+		_ = p.server.Close()
+	}
+}
+
+// fetchCapturePlaylistDocument fetches the playlist that FFmpeg is about to
+// capture so the finite seek planner and the segment-skip guard can inspect
+// it. A proxied input is fetched through the loopback proxy without the
+// configured credentials: the proxy adds those upstream itself.
+func (s *LiveASRSession) fetchCapturePlaylistDocument(ctx context.Context, inputURL string, proxied bool) *hlsPlaylistDocument {
+	if proxied {
+		client, err := source.NewHTTPClient(asrHLSResolveTimeout, source.ProxyConfig{})
+		if err != nil {
+			return nil
+		}
+		fetchCtx, cancel := context.WithTimeout(ctx, asrHLSResolveTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, inputURL, nil)
+		if err != nil {
+			return nil
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil
+		}
+		body, ok := readASRPlaylistBody(resp)
+		if !ok {
+			return nil
+		}
+		baseURL := resp.Request.URL
+		if baseURL == nil {
+			return nil
+		}
+		return &hlsPlaylistDocument{body: body, baseURL: baseURL}
+	}
+	endpoint, err := url.Parse(strings.TrimSpace(inputURL))
+	if err != nil || source.NormalizeMediaHost(endpoint.Hostname()) == "" ||
+		(endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
+		return nil
+	}
+	doc, ok := s.fetchHLSPlaylistDocument(ctx, endpoint)
+	if !ok {
+		return nil
+	}
+	return doc
 }
 
 func (s *LiveASRSession) isFinite() bool {
@@ -6334,7 +7939,7 @@ func asrArchivePath(name string) (string, bool) {
 	return name, true
 }
 
-func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.CancelFunc, audio io.Reader, dir string, backend localASR) error {
+func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.CancelFunc, capture *audioCaptureReader, dir string, backend localASR, startOffset time.Duration, skipBytes int64) error {
 	// Buffer one chunk. Finite media waits for the worker, while live media
 	// replaces stale queued audio to keep captions close to live playback.
 	type pcmChunk struct {
@@ -6369,9 +7974,7 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 		if cancelCapture != nil {
 			cancelCapture()
 		}
-		if closer, ok := audio.(io.Closer); ok {
-			_ = closer.Close()
-		}
+		_ = capture.Close()
 	}
 
 	// Give translation its own cancellation lifetime so a clean audio EOF can
@@ -6477,7 +8080,7 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 	}()
 
 	finite := s.isFinite()
-	mediaPos := max(0, s.config.StartOffset)
+	mediaPos := max(0, startOffset)
 	var readLoopErr error
 capture:
 	for {
@@ -6495,7 +8098,7 @@ capture:
 			readLoopErr = workerCtx.Err()
 			break capture
 		}
-		n, readErr := io.ReadFull(audio, buf)
+		n, readErr := io.ReadFull(capture, buf)
 		if workerFailed.Load() {
 			break
 		}
@@ -6507,6 +8110,21 @@ capture:
 			readLoopErr = errors.New("FFmpeg returned a truncated PCM sample")
 			break
 		}
+		if n > 0 && skipBytes > 0 {
+			// Skip the leading samples before startOffset. The truncated seek
+			// playlist starts FFmpeg on the enclosing segment, so these bytes
+			// are exactly (startOffset - segment start) of decoded audio.
+			if int64(n) <= skipBytes {
+				skipBytes -= int64(n)
+				recycle(buf)
+				n = 0
+			} else {
+				drop := int(skipBytes)
+				copy(buf, buf[drop:n])
+				n -= drop
+				skipBytes = 0
+			}
+		}
 		if n > 0 {
 			item := pcmChunk{data: buf[:n], at: time.Now()}
 			if finite {
@@ -6515,14 +8133,17 @@ capture:
 				item.end = mediaPos
 				select {
 				case chunks <- item:
+					capture.delivered += int64(n)
 				case <-workerCtx.Done():
 					recycle(buf)
 					readLoopErr = workerCtx.Err()
 					break capture
 				}
 			} else {
+				queued := false
 				select {
 				case chunks <- item:
+					queued = true
 				default:
 					select {
 					case dropped := <-chunks:
@@ -6531,9 +8152,13 @@ capture:
 					}
 					select {
 					case chunks <- item:
+						queued = true
 					default:
 						recycle(buf)
 					}
+				}
+				if queued {
+					capture.delivered += int64(n)
 				}
 			}
 		}

@@ -161,7 +161,7 @@ func saturationArea(value *ui.Signal[s.Color], st *ui.Signal[pickerState]) {
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			return s.Shadow(s.BoxShadow{Spread: 1, Color: tk.FillSecondary, Inset: true})
 		}),
-	).FocusRing(false)
+	)
 
 	pickAt := func(x, y float32) {
 		h := st.Peek().hsv
@@ -272,22 +272,32 @@ func pickerSlider(label func() string, v *ui.Signal[float64], lo, hi float64, fi
 			}),
 		).IgnoreInput(true)
 		decorate(track)
-		pickerThumb(fill).Style(
+		thumb := pickerThumb(fill).Style(
 			s.Top(0),
 			s.Left(func() float32 { return frac() * (sl.Size().Get().Width - thumbSize) }),
 		)
+		thumb.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if sl.FocusVisible() {
+				pt.FocusRing(r, thumbSize/2)
+			}
+		})
+		ui.Effect(func() {
+			sl.FocusVisible()
+			thumb.Repaint()
+		})
 	})
 }
 
 // checkerboard adds a box filling its parent with the cells of a transparent color's backdrop,
 // each cell DIPs wide.
 func checkerboard(cell float32) ui.Element {
+	tokens := theme.TokensReader()
 	box := ui.Box().Style(
 		s.Position(s.Absolute),
 		s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 	).IgnoreInput(true)
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
-		color := theme.TokensFor(pt.Theme()).FillSecondary
+		color := tokens.Peek().FillSecondary
 		for y := float32(0); y < r.H; y += cell {
 			for x := float32(0); x < r.W; x += cell {
 				if int(x/cell+y/cell)%2 == 0 {
@@ -295,6 +305,10 @@ func checkerboard(cell float32) ui.Element {
 				}
 			}
 		}
+	})
+	ui.Effect(func() {
+		_ = tokens.Get()
+		box.Repaint()
 	})
 	return box
 }

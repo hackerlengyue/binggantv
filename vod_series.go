@@ -65,14 +65,16 @@ const (
 )
 
 type mediaCatalogCacheEntry[T any] struct {
-	configRev uint64
-	loaded    bool
-	loading   bool
-	err       error
-	items     []T
-	cats      []string
-	gen       uint64
-	catalog   mediaCatalogView[T]
+	configRev  uint64
+	loaded     bool
+	loading    bool
+	err        error
+	items      []T
+	cats       []string
+	incomplete bool
+	totalCount int
+	gen        uint64
+	catalog    mediaCatalogView[T]
 }
 
 type (
@@ -672,6 +674,13 @@ func runVODSeriesFetch[E any, R any](
 	}()
 }
 
+type mediaCatalogFetchResult[T any] struct {
+	items      []T
+	cats       []string
+	incomplete bool
+	totalCount int
+}
+
 func ensureMediaCatalogLoaded[T any](
 	a *app,
 	cfg *model.Config,
@@ -679,7 +688,7 @@ func ensureMediaCatalogLoaded[T any](
 	slotPrefix string,
 	getMap func(*vodSeriesAppState) map[string]*mediaCatalogCacheEntry[T],
 	entryFor func(*model.Config) *mediaCatalogCacheEntry[T],
-	fetch func(context.Context, *http.Client, *model.Config) ([]T, []string, error),
+	fetch func(context.Context, *http.Client, *model.Config) (mediaCatalogFetchResult[T], error),
 ) {
 	if !a.configSupportsVODSeries(cfg) || a.isShuttingDown() {
 		return
@@ -688,54 +697,58 @@ func ensureMediaCatalogLoaded[T any](
 	if !force && (entry.loaded || entry.loading) {
 		return
 	}
-	type catRes struct {
-		items []T
-		cats  []string
-	}
 	cfgID := cfg.ID
 	runVODSeriesFetch(a, cfg, slotPrefix+cfgID, entry, &entry.gen, &entry.loading, &entry.loaded, &entry.err,
 		func(st *vodSeriesAppState) *mediaCatalogCacheEntry[T] { return getMap(st)[cfgID] },
-		func(ctx context.Context, client *http.Client, snap *model.Config) (catRes, error) {
-			items, cats, err := fetch(ctx, client, snap)
-			return catRes{items: items, cats: cats}, err
-		},
-		func(cur *mediaCatalogCacheEntry[T], r catRes) {
+		fetch,
+		func(cur *mediaCatalogCacheEntry[T], r mediaCatalogFetchResult[T]) {
 			cur.gen++
 			cur.items, cur.cats = r.items, r.cats
+			cur.incomplete, cur.totalCount = r.incomplete, r.totalCount
 		})
 }
 
 func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	ensureMediaCatalogLoaded(a, cfg, force, "vod:", func(st *vodSeriesAppState) map[string]*vodCatalogCacheEntry { return st.vodByCfg },
-		a.vodCacheEntryFor, func(ctx context.Context, client *http.Client, cfgSnap *model.Config) ([]model.Channel, []string, error) {
+		a.vodCacheEntryFor, func(ctx context.Context, client *http.Client, cfgSnap *model.Config) (mediaCatalogFetchResult[model.Channel], error) {
 			fetch := source.FetchXtreamVOD
 			if cfgSnap.Type == model.ConfigTypeStalker {
 				fetch = source.FetchStalkerVOD
 			} else if cfgSnap.Type != model.ConfigTypeXtream {
-				return nil, nil, nil
+				return mediaCatalogFetchResult[model.Channel]{}, nil
 			}
 			res, err := fetch(ctx, client, cfgSnap)
 			if err != nil || res == nil {
-				return nil, nil, err
+				return mediaCatalogFetchResult[model.Channel]{}, err
 			}
-			return res.Items, res.Categories, nil
+			return mediaCatalogFetchResult[model.Channel]{
+				items:      res.Items,
+				cats:       res.Categories,
+				incomplete: res.Incomplete,
+				totalCount: res.TotalCount,
+			}, nil
 		})
 }
 
 func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	ensureMediaCatalogLoaded(a, cfg, force, "series:", func(st *vodSeriesAppState) map[string]*seriesCatalogCacheEntry { return st.seriesByCfg },
-		a.seriesCacheEntryFor, func(ctx context.Context, client *http.Client, cfgSnap *model.Config) ([]source.SeriesItem, []string, error) {
+		a.seriesCacheEntryFor, func(ctx context.Context, client *http.Client, cfgSnap *model.Config) (mediaCatalogFetchResult[source.SeriesItem], error) {
 			fetch := source.FetchXtreamSeries
 			if cfgSnap.Type == model.ConfigTypeStalker {
 				fetch = source.FetchStalkerSeries
 			} else if cfgSnap.Type != model.ConfigTypeXtream {
-				return nil, nil, nil
+				return mediaCatalogFetchResult[source.SeriesItem]{}, nil
 			}
 			res, err := fetch(ctx, client, cfgSnap)
 			if err != nil || res == nil {
-				return nil, nil, err
+				return mediaCatalogFetchResult[source.SeriesItem]{}, err
 			}
-			return res.Items, res.Categories, nil
+			return mediaCatalogFetchResult[source.SeriesItem]{
+				items:      res.Items,
+				cats:       res.Categories,
+				incomplete: res.Incomplete,
+				totalCount: res.TotalCount,
+			}, nil
 		})
 }
 
@@ -1023,6 +1036,12 @@ func renderModeBarCatalogActions[T any](a *app, tr func(string) func() string, e
 		ui.Text(func() string { return fmt.Sprintf(tr("共 %d 部")(), count) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 			return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
 		}), s.SingleLine(true), s.NoShrink(true))
+		if entry.incomplete {
+			loadedCount := len(entry.items)
+			lobeTag(func() string {
+				return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), loadedCount)
+			}, display.TagWarning, display.TagFilled).Style(s.NoShrink(true))
+		}
 	}
 	lobeButton(tr("刷新"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
 		return entry.loading
@@ -1280,7 +1299,7 @@ func mountMediaCatalogPage[T any](a *app, w *windowSignals, cfg *model.Config, c
 													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
 													s.Background(s.RGBA(0, 0, 0, alpha)),
 												).Children(func() {
-													ui.Text(text).Style(s.FontSize(10), s.SingleLine(true), txtStyle)
+													ui.Text(text).Style(s.FontSize(10), s.SingleLine(true), txtStyle).TooltipTruncated()
 												})
 											}
 											if rating := strings.TrimSpace(spec.itemRating(it)); rating != "" {
@@ -1305,7 +1324,7 @@ func mountMediaCatalogPage[T any](a *app, w *windowSignals, cfg *model.Config, c
 									titleBtn.Children(func() {
 										ui.Text(name).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 											return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
-										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 										if spec.favorited != nil {
 											ui.Show(spec.favorited(it), func() {
 												ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -1547,22 +1566,44 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				if !entry.loaded {
 					return
 				}
-				var seasons []source.SeriesSeason
+				var playableSeasons []source.SeriesSeason
+				anySeasonIncomplete := false
+				droppedIncompleteSeason := false
 				if entry.info != nil {
-					seasons = entry.info.Seasons
+					for _, season := range entry.info.Seasons {
+						if season.Incomplete {
+							anySeasonIncomplete = true
+						}
+						if len(season.Episodes) > 0 {
+							playableSeasons = append(playableSeasons, season)
+						} else if season.Incomplete {
+							droppedIncompleteSeason = true
+						}
+					}
 				}
-				if len(seasons) == 0 {
+				seasonsIncomplete := entry.info != nil && (entry.info.SeasonsIncomplete ||
+					droppedIncompleteSeason ||
+					(entry.info.Incomplete && !anySeasonIncomplete))
+				if seasonsIncomplete {
+					shownSeasons := len(playableSeasons)
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+						lobeTag(func() string {
+							return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), shownSeasons)
+						}, display.TagWarning, display.TagFilled)
+					})
+				}
+				if len(playableSeasons) == 0 {
 					ui.Row().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 						ui.Text(tr("暂无可播放剧集")).Style(s.FontSize(13.5), a9DescriptionTextStyle())
 					})
 					return
 				}
-				seasonAt := func() int { return min(max(0, seasonIdx.Get()), len(seasons)-1) }
+				seasonAt := func() int { return min(max(0, seasonIdx.Get()), len(playableSeasons)-1) }
 				ui.Dynamic(func() {
 					idx := seasonAt()
 					ui.ScrollView().Style(s.Width(s.Fill), s.NoShrink(true), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
 						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-							for i, season := range seasons {
+							for i, season := range playableSeasons {
 								label := cmp.Or(strings.TrimSpace(season.Name), fmt.Sprintf(tr("第 %d 季")(), season.SeasonNumber))
 								variant := action.Filled
 								if i == idx {
@@ -1581,17 +1622,25 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				playLabel := tr("播放")()
 				episodeFormat := tr("第 %d 集")()
 				seasonFor := func(number int) source.SeriesSeason {
-					for _, season := range seasons {
+					for _, season := range playableSeasons {
 						if season.SeasonNumber == number {
 							return season
 						}
 					}
-					return seasons[0]
+					return playableSeasons[0]
 				}
 				ui.DynamicOn(func() seriesPickerScope {
-					return seriesPickerScope{cfgID: cfg.ID, seriesID: st.modalSeries.SeriesID, season: seasons[seasonAt()].SeasonNumber}
+					return seriesPickerScope{cfgID: cfg.ID, seriesID: st.modalSeries.SeriesID, season: playableSeasons[seasonAt()].SeasonNumber}
 				}, func(scope seriesPickerScope) {
 					active := seasonFor(scope.season)
+					if active.Incomplete {
+						shownEpisodes := len(active.Episodes)
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							lobeTag(func() string {
+								return fmt.Sprintf(tr("仅展示前 %d 项（服务器返回内容过多，已截断）")(), shownEpisodes)
+							}, display.TagWarning, display.TagFilled)
+						})
+					}
 					if len(active.Episodes) == 0 {
 						return
 					}
@@ -1625,11 +1674,11 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 								ui.Text(epTitle).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 									return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.TextHeading))
-								}), s.SingleLine(true))
+								}), s.SingleLine(true), s.MinWidth(0))
 								if ep.Plot != "" && ep.Plot != plot {
 									ui.Text(ep.Plot).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 										return s.Of(s.FontSize(11.5), s.TextColor(tk.TextDescription))
-									}), s.SingleLine(true))
+									}), s.SingleLine(true), s.MinWidth(0))
 								}
 							})
 							if ep.Duration != "" {

@@ -80,8 +80,9 @@ func fadeGradient(angle, length, before, after float32) ui.LinearGradient {
 	if length <= 0 {
 		return ui.LinearGradient{From: black, To: black}
 	}
-	start := min(fadeSize, max(before, 0)) / length
-	end := 1 - min(fadeSize, max(after, 0))/length
+	fade := min(float32(fadeSize), length/2)
+	start := min(fade, max(before, 0)) / length
+	end := 1 - min(fade, max(after, 0))/length
 	return ui.LinearGradient{Angle: angle, Stops: []ui.GradientStop{
 		{Color: s.Transparent, At: 0}, {Color: black, At: start}, {Color: black, At: end}, {Color: s.Transparent, At: 1},
 	}}

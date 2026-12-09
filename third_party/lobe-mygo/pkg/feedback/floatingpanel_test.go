@@ -8,6 +8,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -199,6 +200,9 @@ func TestFloatingPanelMask(t *testing.T) {
 	a.p = FloatingPanelProps{Mask: true}
 	tt := floatTester(t, a)
 	settle(tt)
+	if !tt.Focused("Close") {
+		t.Error("the focus did not move into the masked panel")
+	}
 	if got := testkit.PixelAt(tt, 1000, 50, 50); testkit.Near(got, tk.BgLayout) {
 		t.Error("Mask does not dim the page")
 	}
@@ -206,6 +210,396 @@ func TestFloatingPanelMask(t *testing.T) {
 	settle(tt)
 	if a.open.Peek() || a.under != 0 {
 		t.Errorf("click on the mask: open %v, page clicked %d: want closed, the page untouched", a.open.Peek(), a.under)
+	}
+}
+
+func TestFloatingPanelMaskClosesOnEscape(t *testing.T) {
+	a := newFloatApp(true)
+	a.p = FloatingPanelProps{Mask: true}
+	tt := floatTester(t, a)
+	settle(tt)
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	if a.open.Peek() {
+		t.Error("Escape left the masked panel open")
+	}
+}
+
+func TestFloatingPanelMaskReleasesPageDuringExit(t *testing.T) {
+	open := ui.NewSignal(true)
+	underClicks := 0
+	shortcuts := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Shortcut(0, ui.KeyK, func() { shortcuts++ })
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.ButtonBase().Label("Under").Style(
+				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+			).OnClick(func() { underClicks++ })
+			FloatingPanel(open, FloatingPanelProps{Title: "Run", Mask: true}, func() {
+				ui.Box().Label("body").Style(s.Height(200))
+			})
+		})
+	}, 1000, 700)
+	settle(tt)
+
+	// While open, mask blocks both page clicks and background shortcuts.
+	tt.Key(0, ui.KeyK)
+	if shortcuts != 0 {
+		t.Fatalf("background shortcut ran %d times while masked panel open, want 0", shortcuts)
+	}
+
+	// Closing must immediately release modal capture so clicks and shortcuts
+	// reach the page 20 ms into the 200 ms exit animation.
+	open.Set(false)
+	tt.Advance(20 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 50, Y: 50})
+	tt.Key(0, ui.KeyK)
+	if underClicks != 1 {
+		t.Errorf("page clicks 20ms into masked exit = %d, want 1", underClicks)
+	}
+	if shortcuts != 1 {
+		t.Errorf("background shortcuts 20ms into masked exit = %d, want 1", shortcuts)
+	}
+}
+
+func TestFloatingPanelMaskFadesPanelOnExitAndReopensWithoutDarkFlash(t *testing.T) {
+	open := ui.NewSignal(true)
+	accent := s.RGB(0x10, 0x70, 0xe0)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			FloatingPanel(open, FloatingPanelProps{Title: "Run", Mask: true}, func() {
+				ui.Box().Label("body").Style(s.Height(200), s.Background(accent))
+			})
+		})
+	}, 1000, 700)
+	settle(tt)
+
+	body, ok := tt.AccessNamed("body")
+	if !ok {
+		t.Fatal("missing panel body")
+	}
+	bodyCenter := body.Bounds.Center()
+	settledMask := testkit.PixelAt(tt, 1000, 50, 50)
+	settledBody := testkit.PixelAt(tt, 1000, bodyCenter.X, bodyCenter.Y)
+
+	// One closed frame into exit: panel body must still be visibly fading (not gone on frame 1).
+	open.Set(false)
+	tt.Frame()
+	exitBody := testkit.PixelAt(tt, 1000, bodyCenter.X, bodyCenter.Y)
+	exitMask := testkit.PixelAt(tt, 1000, 50, 50)
+	if testkit.Near(exitBody, exitMask) {
+		t.Fatalf("panel body disappeared immediately on first closed frame: body=%+v mask=%+v (settled=%+v)", exitBody, exitMask, settledBody)
+	}
+
+	// Reopening during exit must not double-darken the mask below settled-open luminance.
+	open.Set(true)
+	for i := 0; i < 6; i++ {
+		tt.Frame()
+		px := testkit.PixelAt(tt, 1000, 50, 50)
+		if int(px.R)+3 < int(settledMask.R) || int(px.G)+3 < int(settledMask.G) || int(px.B)+3 < int(settledMask.B) {
+			t.Fatalf("reopen frame %d flashed darker than settled mask: got %+v, settled %+v", i, px, settledMask)
+		}
+	}
+}
+
+func TestFloatingPanelMaskBodyFadesMonotonicallyOnClose(t *testing.T) {
+	white := s.RGB(0xff, 0xff, 0xff)
+	red := s.RGB(0xff, 0x00, 0x00)
+
+	for _, mode := range []string{"escape", "signal"} {
+		t.Run(mode, func(t *testing.T) {
+			// Verify immediate frame-1 modal release (0ms delay).
+			{
+				open := ui.NewSignal(true)
+				underClicks := 0
+				tt := testkit.NewTester(t, func() {
+					theme.Apply()
+					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(white)).Children(func() {
+						ui.ButtonBase().Label("Under").Style(
+							s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+						).OnClick(func() { underClicks++ })
+						FloatingPanel(open, FloatingPanelProps{
+							Title:  "Run",
+							Mask:   true,
+							Width:  360,
+							Height: 220,
+						}, func() {
+							ui.Box().Label("red-body").Style(s.Width(s.Fill), s.Height(160), s.Background(red))
+						})
+					})
+				}, 720, 360)
+				settle(tt)
+				if mode == "escape" {
+					tt.Key(0, ui.KeyEscape)
+				} else {
+					open.Set(false)
+					tt.Frame()
+				}
+				tt.ClickAt(ui.Point{X: 20, Y: 20})
+				if underClicks != 1 {
+					t.Fatalf("%s frame 1 underClicks = %d, want 1 (immediate modal release)", mode, underClicks)
+				}
+			}
+
+			// Verify frame-by-frame (16ms) monotonic fade of both mask and red panel body.
+			open := ui.NewSignal(true)
+			tt := testkit.NewTester(t, func() {
+				theme.Apply()
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(white)).Children(func() {
+					FloatingPanel(open, FloatingPanelProps{
+						Title:  "Run",
+						Mask:   true,
+						Width:  360,
+						Height: 220,
+					}, func() {
+						ui.Box().Label("red-body").Style(s.Width(s.Fill), s.Height(160), s.Background(red))
+					})
+				})
+			}, 720, 360)
+			settle(tt)
+
+			body, ok := tt.AccessNamed("red-body")
+			if !ok {
+				t.Fatal("missing red-body")
+			}
+			bc := body.Bounds.Center()
+			openMask := testkit.PixelAt(tt, 720, 20, 20)
+			openBody := testkit.PixelAt(tt, 720, bc.X, bc.Y)
+			if openBody.R < 250 || openBody.G > 5 || openBody.B > 5 {
+				t.Fatalf("settled open red body = %+v, want near #FF0000", openBody)
+			}
+			if openMask.R >= 240 {
+				t.Fatalf("settled open mask = %+v, want visibly dimmed over white", openMask)
+			}
+
+			if mode == "escape" {
+				tt.Key(0, ui.KeyEscape)
+			} else {
+				open.Set(false)
+			}
+
+			prevMaskR := int(openMask.R)
+			prevBodyG := int(openBody.G)
+			var bodyGs []int
+			var maskRs []int
+
+			// Step exact 16ms frames via tt.Frame() from frame 1 (16ms) through frame 15 (240ms).
+			// Note: tt.Key already advances and paints the first closed frame.
+			for frame := 1; frame <= 15; frame++ {
+				if mode != "escape" || frame > 1 {
+					tt.Frame()
+				}
+				mpx := testkit.PixelAt(tt, 720, 20, 20)
+				bpx := testkit.PixelAt(tt, 720, bc.X, bc.Y)
+				maskRs = append(maskRs, int(mpx.R))
+				bodyGs = append(bodyGs, int(bpx.G))
+
+				if int(mpx.R) < prevMaskR-1 {
+					t.Fatalf("%s frame %d mask R regressed: %d < %d (series=%v)", mode, frame, mpx.R, prevMaskR, maskRs)
+				}
+				if int(bpx.G) < prevBodyG-1 {
+					t.Fatalf("%s frame %d body G regressed: %d < %d (series=%v)", mode, frame, bpx.G, prevBodyG, bodyGs)
+				}
+				prevMaskR = int(mpx.R)
+				prevBodyG = int(bpx.G)
+
+				// Frame 1 must not have vanished completely.
+				if frame == 1 && bpx.G >= 245 {
+					t.Fatalf("%s frame 1 body vanished immediately: %+v", mode, bpx)
+				}
+				// Early/mid-exit frames (1..7) must be strictly intermediate between solid red (G=0) and white (G=255).
+				if frame >= 1 && frame <= 7 {
+					if bpx.G <= 5 || bpx.G >= 250 {
+						t.Fatalf("%s frame %d body not visibly fading (stuck or vanished): body=%+v mask=%+v (bodyGs=%v)", mode, frame, bpx, mpx, bodyGs)
+					}
+				}
+			}
+
+			// After exit completes (frame 15 = 240ms > 200ms), both mask and body return to pure white.
+			finalMask := testkit.PixelAt(tt, 720, 20, 20)
+			finalBody := testkit.PixelAt(tt, 720, bc.X, bc.Y)
+			if finalMask.R < 254 || finalMask.G < 254 || finalMask.B < 254 {
+				t.Errorf("%s final mask = %+v, want pure white", mode, finalMask)
+			}
+			if finalBody.R < 254 || finalBody.G < 254 || finalBody.B < 254 {
+				t.Errorf("%s final body = %+v, want pure white", mode, finalBody)
+			}
+			t.Logf("%s openMask.R=%d maskRs=%v bodyGs=%v", mode, openMask.R, maskRs, bodyGs)
+		})
+	}
+}
+
+func TestFloatingPanelMaskReopenNoDarkFlashAcrossDelays(t *testing.T) {
+	white := s.RGB(0xff, 0xff, 0xff)
+	delays := []int{16, 32, 48, 96, 160, 192}
+
+	for _, delayMs := range delays {
+		open := ui.NewSignal(true)
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(white)).Children(func() {
+				FloatingPanel(open, FloatingPanelProps{
+					Title:  "Run",
+					Mask:   true,
+					Width:  360,
+					Height: 220,
+				}, func() {
+					ui.Box().Label("body").Style(s.Height(160))
+				})
+			})
+		}, 720, 360)
+		settle(tt)
+
+		openMask := testkit.PixelAt(tt, 720, 20, 20)
+		open.Set(false)
+		steps := delayMs / 16
+		for i := 0; i < steps; i++ {
+			tt.Frame()
+		}
+
+		open.Set(true)
+		minR := 255
+		for i := 0; i < 16; i++ {
+			tt.Frame()
+			px := testkit.PixelAt(tt, 720, 20, 20)
+			if int(px.R) < minR {
+				minR = int(px.R)
+			}
+			if int(px.R) < int(openMask.R)-1 || int(px.G) < int(openMask.G)-1 || int(px.B) < int(openMask.B)-1 {
+				t.Fatalf("delay %dms frame %d darkened below settled open mask: got %+v, open %+v", delayMs, i+1, px, openMask)
+			}
+		}
+		t.Logf("delay=%dms openMask.R=%d minReopenR=%d", delayMs, openMask.R, minR)
+	}
+}
+
+func TestFloatingPanelMaskRapidCyclesThemeSwitchAndUnmaskedFade(t *testing.T) {
+	// 1. 30 rapid open/close cycles on a masked panel settle cleanly.
+	open := ui.NewSignal(false)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			FloatingPanel(open, FloatingPanelProps{
+				Title:  "Run",
+				Mask:   true,
+				Width:  360,
+				Height: 220,
+			}, func() {
+				ui.Box().Label("body").Style(s.Height(160))
+			})
+		})
+	}, 720, 360)
+	settle(tt)
+
+	for i := 0; i < 30; i++ {
+		open.Set(true)
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+		open.Set(false)
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	settle(tt)
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Run"); ok {
+		t.Fatal("dialog still present after 30 rapid open/close cycles")
+	}
+
+	// 2. Light -> dark -> light theme switch while open.
+	open.Set(true)
+	settle(tt)
+	lightMask := testkit.PixelAt(tt, 720, 20, 20)
+	tt.SetDark(true)
+	settle(tt)
+	darkMask := testkit.PixelAt(tt, 720, 20, 20)
+	if testkit.Near(lightMask, darkMask) {
+		t.Fatalf("theme switch light->dark did not update masked backdrop: light=%+v dark=%+v", lightMask, darkMask)
+	}
+	tt.SetDark(false)
+	settle(tt)
+	backLightMask := testkit.PixelAt(tt, 720, 20, 20)
+	if !testkit.Near(lightMask, backLightMask) {
+		t.Fatalf("theme switch dark->light did not restore light backdrop: initial=%+v restored=%+v", lightMask, backLightMask)
+	}
+
+	// 3. Unmasked FloatingPanel still fades smoothly on exit.
+	white := s.RGB(0xff, 0xff, 0xff)
+	red := s.RGB(0xff, 0x00, 0x00)
+	unmaskedOpen := ui.NewSignal(true)
+	ut := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(white)).Children(func() {
+			FloatingPanel(unmaskedOpen, FloatingPanelProps{
+				Title:  "Run",
+				Mask:   false,
+				Width:  360,
+				Height: 220,
+			}, func() {
+				ui.Box().Label("unmasked-body").Style(s.Width(s.Fill), s.Height(160), s.Background(red))
+			})
+		})
+	}, 720, 360)
+	settle(ut)
+	ub, ok := ut.AccessNamed("unmasked-body")
+	if !ok {
+		t.Fatal("missing unmasked-body")
+	}
+	uc := ub.Bounds.Center()
+	unmaskedOpen.Set(false)
+	ut.Advance(80 * time.Millisecond)
+	ut.Frame()
+	mid := testkit.PixelAt(ut, 720, uc.X, uc.Y)
+	if mid.G <= 5 || mid.G >= 250 {
+		t.Fatalf("unmasked panel body at 80ms not fading smoothly: %+v", mid)
+	}
+	settle(ut)
+	end := testkit.PixelAt(ut, 720, uc.X, uc.Y)
+	if end.R < 254 || end.G < 254 || end.B < 254 {
+		t.Fatalf("unmasked panel body after settle = %+v, want pure white", end)
+	}
+}
+
+func TestFloatingPanelNamesItsDialog(t *testing.T) {
+	a := newFloatApp(true)
+	tt := floatTester(t, a)
+	settle(tt)
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Run"); !ok {
+		t.Error("the panel has no name")
+	}
+}
+
+func TestFloatingPanelEscapeClosesItsMenuFirst(t *testing.T) {
+	a := newFloatApp(true)
+	menu := ui.NewSignal(false)
+	a.content = func() {
+		overlay.DropdownMenu(menu, overlay.DropdownMenuProps{
+			Items: []overlay.MenuItem{{Key: "copy", Label: "Copy"}},
+		}, func(trigger ui.Element) {
+			trigger.Label("More").Style(s.Width(80), s.Height(32))
+		})
+	}
+	tt := floatTester(t, a)
+	settle(tt)
+	if err := tt.Click("More"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if !menu.Peek() {
+		t.Fatal("the menu did not open")
+	}
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	if menu.Peek() {
+		t.Error("Escape did not close the menu")
+	}
+	if !a.open.Peek() {
+		t.Error("Escape closed the panel under its menu")
+	}
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	if a.open.Peek() {
+		t.Error("a second Escape did not close the panel")
 	}
 }
 

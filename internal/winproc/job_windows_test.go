@@ -3,12 +3,15 @@ package winproc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -200,5 +203,123 @@ func TestWaitInJobHandlesNilGuards(t *testing.T) {
 	released := false
 	if err := WaitInJob(nil, func() { released = true }); err == nil || !released {
 		t.Fatalf("WaitInJob(nil) = %v, released=%t, want error and release", err, released)
+	}
+}
+
+func TestCancelInJobClosesJobDirectlyAndFallsBackOnlyWithoutJob(t *testing.T) {
+	t.Run("assigned live process closes job without calling origCancel", func(t *testing.T) {
+		var closeCalls, origCalls atomic.Int32
+		var once sync.Once
+		closeJob := func() error {
+			once.Do(func() { closeCalls.Add(1) })
+			return nil
+		}
+		origCancel := func() error {
+			origCalls.Add(1)
+			return nil
+		}
+		err := cancelInJob(&os.Process{Pid: 1234}, true, func(*os.Process) bool { return false }, closeJob, origCancel)
+		if err != nil {
+			t.Fatalf("cancelInJob error = %v, want nil", err)
+		}
+		if closeCalls.Load() != 1 || origCalls.Load() != 0 {
+			t.Fatalf("closeCalls=%d origCalls=%d, want 1 and 0", closeCalls.Load(), origCalls.Load())
+		}
+	})
+
+	t.Run("assigned exited process returns ErrProcessDone and releases job once", func(t *testing.T) {
+		var closeCalls, origCalls atomic.Int32
+		var once sync.Once
+		closeJob := func() error {
+			once.Do(func() { closeCalls.Add(1) })
+			return nil
+		}
+		origCancel := func() error {
+			origCalls.Add(1)
+			return nil
+		}
+		err := cancelInJob(&os.Process{Pid: 1234}, true, func(*os.Process) bool { return true }, closeJob, origCancel)
+		if !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("cancelInJob error = %v, want os.ErrProcessDone", err)
+		}
+		if closeCalls.Load() != 1 || origCalls.Load() != 0 {
+			t.Fatalf("closeCalls=%d origCalls=%d, want 1 and 0", closeCalls.Load(), origCalls.Load())
+		}
+	})
+
+	t.Run("unassigned optional-job fallback delegates to origCancel", func(t *testing.T) {
+		var closeCalls, origCalls atomic.Int32
+		wantErr := errors.New("fallback cancel")
+		err := cancelInJob(
+			&os.Process{Pid: 1234},
+			false,
+			func(*os.Process) bool { t.Fatal("hasExited must not run when !jobAssigned"); return false },
+			func() error { closeCalls.Add(1); return nil },
+			func() error { origCalls.Add(1); return wantErr },
+		)
+		if !errors.Is(err, wantErr) || closeCalls.Load() != 0 || origCalls.Load() != 1 {
+			t.Fatalf("err=%v closeCalls=%d origCalls=%d, want %v, 0, 1", err, closeCalls.Load(), origCalls.Load(), wantErr)
+		}
+	})
+}
+
+func TestStartInKillOnCloseJobCancelTerminatesTreeViaJobClose(t *testing.T) {
+	const role = "KANKAN_TEST_CANCEL_JOB_ROLE"
+	const selector = "-test.run=^TestStartInKillOnCloseJobCancelTerminatesTreeViaJobClose$"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch os.Getenv(role) {
+	case "parent":
+		child := exec.Command(exe, selector)
+		child.Env = append(os.Environ(), role+"=child")
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(os.Stdout, child.Process.Pid)
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "child":
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, selector)
+	cmd.Env = append(os.Environ(), role+"=parent")
+	var origCalled atomic.Bool
+	cmd.Cancel = func() error {
+		origCalled.Store(true)
+		return killProcessTree(cmd.Process)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := StartInKillOnCloseJob(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	var pid uint32
+	if _, err := fmt.Fscan(stdout, &pid); err != nil {
+		t.Fatalf("read descendant PID: %v", err)
+	}
+	descendant, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(descendant)
+
+	cancel()
+	_ = WaitInJob(cmd, release)
+	if origCalled.Load() {
+		t.Fatal("cmd.Cancel called origCancel (taskkill fallback) even though jobAssigned was true")
+	}
+	if status, err := windows.WaitForSingleObject(descendant, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("descendant survived job-close cancellation: status=%d err=%v", status, err)
 	}
 }

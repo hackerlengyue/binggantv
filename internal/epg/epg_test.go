@@ -417,7 +417,7 @@ func TestNormalizeChannelName(t *testing.T) {
 func TestXMLTVMatchPriority(t *testing.T) {
 	guide := &Guide{
 		Channels: []Channel{
-			{ID: "normalized-id", Names: []string{"CCTV-5+ HD"}},
+			{ID: "normalized-id", Names: []string{"CCTV-1 HD"}},
 			{ID: "exact-id", Names: []string{"CCTV5+"}},
 			{ID: "by-id"}, {ID: "empty-id"},
 		},
@@ -433,8 +433,8 @@ func TestXMLTVMatchPriority(t *testing.T) {
 	}{
 		{model.Channel{model.KeyTvgID: " BY-ID ", model.KeyTvgName: "CCTV5+"}, "ID", "tvg-id", "BY-ID"},
 		{model.Channel{model.KeyTvgID: "empty-id", model.KeyTvgName: "CCTV5+"}, "Exact", "tvg-name", "CCTV5+"},
-		{model.Channel{model.KeyTvgName: "ＣＣＴＶ５＋", model.KeyName: "by-id"}, "Normalized", "tvg-name", "ＣＣＴＶ５＋"},
-		{model.Channel{model.KeyTvgName: "CCTV5+ FHD", model.KeyName: "CCTV5+"}, "Exact", "name", "CCTV5+"},
+		{model.Channel{model.KeyTvgName: "ＣＣＴＶ１", model.KeyName: "by-id"}, "Normalized", "tvg-name", "ＣＣＴＶ１"},
+		{model.Channel{model.KeyTvgName: "CCTV-1 FHD", model.KeyName: "CCTV5+"}, "Exact", "name", "CCTV5+"},
 		{model.Channel{model.KeyName: "Undeclared"}, "Undeclared", "name", "Undeclared"},
 	}
 	for _, test := range tests {
@@ -1372,4 +1372,295 @@ func TestXtreamEPGUsesPanelTimezoneForNaiveWallClock(t *testing.T) {
 			t.Fatalf("panel info requests = %d, want 1 (cached by account)", got)
 		}
 	})
+}
+
+func TestXMLTVAmbiguousDisplayNameOrderIndependent(t *testing.T) {
+	const (
+		eastChannel = `<channel id="ch-east"><display-name>CCTV-1</display-name><display-name>CCTV-1 East</display-name></channel>`
+		westChannel = `<channel id="ch-west"><display-name>CCTV-1</display-name><display-name>CCTV-1 West</display-name></channel>`
+		uniqChannel = `<channel id="ch-unique"><display-name>CCTV-2</display-name></channel>`
+		programmes  = `
+		<programme channel="ch-east" start="20260101120000 +0800" stop="20260101130000 +0800"><title>East Schedule</title></programme>
+		<programme channel="ch-west" start="20260101120000 +0800" stop="20260101130000 +0800"><title>West Schedule</title></programme>
+		<programme channel="ch-unique" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Unique Schedule</title></programme>`
+	)
+	forwardXML := `<?xml version="1.0" encoding="UTF-8"?><tv>` + eastChannel + westChannel + uniqChannel + programmes + `</tv>`
+	reverseXML := `<?xml version="1.0" encoding="UTF-8"?><tv>` + westChannel + eastChannel + uniqChannel + programmes + `</tv>`
+
+	forwardGuide, err := ParseXMLTV(strings.NewReader(forwardXML))
+	if err != nil {
+		t.Fatalf("ParseXMLTV(forward): %v", err)
+	}
+	reverseGuide, err := ParseXMLTV(strings.NewReader(reverseXML))
+	if err != nil {
+		t.Fatalf("ParseXMLTV(reverse): %v", err)
+	}
+	forwardEntry := indexGuide(forwardGuide)
+	reverseEntry := indexGuide(reverseGuide)
+
+	cases := []struct {
+		name      string
+		ch        model.Channel
+		wantTitle string
+		wantField string
+	}{
+		{
+			name:      "ambiguous display name without tvg-id does not match",
+			ch:        model.Channel{model.KeyName: "CCTV-1"},
+			wantTitle: "",
+			wantField: "",
+		},
+		{
+			name:      "ambiguous normalized display name does not reuse ambiguous alias",
+			ch:        model.Channel{model.KeyTvgName: "CCTV-1 HD", model.KeyName: "ＣＣＴＶ１"},
+			wantTitle: "",
+			wantField: "",
+		},
+		{
+			name:      "ambiguous tvg-name falls through to unambiguous name alias",
+			ch:        model.Channel{model.KeyTvgName: "CCTV-1", model.KeyName: "CCTV-1 West"},
+			wantTitle: "West Schedule",
+			wantField: model.KeyName,
+		},
+		{
+			name:      "explicit tvg-id resolves east deterministically",
+			ch:        model.Channel{model.KeyTvgID: "ch-east", model.KeyName: "CCTV-1"},
+			wantTitle: "East Schedule",
+			wantField: model.KeyTvgID,
+		},
+		{
+			name:      "explicit tvg-id resolves west deterministically",
+			ch:        model.Channel{model.KeyTvgID: "ch-west", model.KeyName: "CCTV-1"},
+			wantTitle: "West Schedule",
+			wantField: model.KeyTvgID,
+		},
+		{
+			name:      "unique display name still matches",
+			ch:        model.Channel{model.KeyName: "CCTV-2"},
+			wantTitle: "Unique Schedule",
+			wantField: model.KeyName,
+		},
+		{
+			name:      "unique normalized display name still matches",
+			ch:        model.Channel{model.KeyName: "CCTV-2 HD"},
+			wantTitle: "Unique Schedule",
+			wantField: model.KeyName,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fProgs, fField, fVal := forwardEntry.match(tc.ch)
+			rProgs, rField, rVal := reverseEntry.match(tc.ch)
+			if fField != rField || fVal != rVal || !reflect.DeepEqual(fProgs, rProgs) {
+				t.Fatalf("order-dependent match: forward=(%v,%q,%q) reverse=(%v,%q,%q)", fProgs, fField, fVal, rProgs, rField, rVal)
+			}
+			if tc.wantTitle == "" {
+				if len(fProgs) != 0 || fField != "" {
+					t.Fatalf("expected no match, got (%v, %q, %q)", fProgs, fField, fVal)
+				}
+				return
+			}
+			if len(fProgs) != 1 || fProgs[0].Title != tc.wantTitle || fField != tc.wantField {
+				t.Fatalf("match = (%v, %q, %q), want title=%q field=%q", fProgs, fField, fVal, tc.wantTitle, tc.wantField)
+			}
+		})
+	}
+
+	// Multi-guide lookup must fall through an ambiguous first guide to a second
+	// guide that resolves the display name unambiguously, regardless of channel
+	// order in the first guide.
+	fallbackXML := `<?xml version="1.0" encoding="UTF-8"?><tv>
+		<channel id="ch-fallback"><display-name>CCTV-1</display-name></channel>
+		<programme channel="ch-fallback" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Fallback Schedule</title></programme>
+	</tv>`
+	now := time.Date(2026, 1, 1, 12, 30, 0, 0, time.FixedZone("CST", 8*3600))
+	for _, tc := range []struct {
+		name     string
+		firstXML string
+	}{
+		{name: "forward", firstXML: forwardXML},
+		{name: "reverse", firstXML: reverseXML},
+	} {
+		t.Run("multi-guide-fallthrough-"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/first.xml":
+					_, _ = io.WriteString(w, tc.firstXML)
+				case "/second.xml":
+					_, _ = io.WriteString(w, fallbackXML)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			mgr := NewManager("", time.Hour)
+			ch := model.Channel{model.KeyName: "CCTV-1"}
+			specs := []SourceSpec{
+				{Kind: formatXMLTV, URL: srv.URL + "/first.xml"},
+				{Kind: formatXMLTV, URL: srv.URL + "/second.xml"},
+			}
+			res := mgr.Lookup(t.Context(), srv.Client(), ch, specs, now)
+			if res.Current == nil || res.Current.Title != "Fallback Schedule" {
+				t.Fatalf("multi-guide Lookup current = %+v, attempts=%+v", res.Current, res.Attempts)
+			}
+		})
+	}
+}
+
+func TestXMLTVAmbiguousDisplayNameNoFallbackLeak(t *testing.T) {
+	// 1. Unicode SimpleFold equivalence (Greek sigma Σ/σ/ς): "ΦΩΣ" and "Φως"
+	// share a folded key AND must share a normalized key so neither exact nor
+	// normalized lookups (including with quality suffixes like "HD") pick a side.
+	if gotA, gotB := NormalizeChannelName("ΦΩΣ"), NormalizeChannelName("Φως"); gotA != gotB {
+		t.Fatalf("NormalizeChannelName mismatch for SimpleFold equivalents: %q != %q", gotA, gotB)
+	}
+	const (
+		greekUpper = `<channel id="gr-upper"><display-name>ΦΩΣ</display-name></channel>`
+		greekLower = `<channel id="gr-lower"><display-name>Φως</display-name></channel>`
+		// 2. Ambiguous display name "CCTV-1" where one channel ALSO uses "CCTV-1"
+		// as its XMLTV id: a name-only lookup must NOT fall back to exactIDs/foldedIDs,
+		// while an explicit tvg-id="CCTV-1" still resolves deterministically.
+		idCollisionA = `<channel id="CCTV-1"><display-name>CCTV-1</display-name></channel>`
+		idCollisionB = `<channel id="cctv1.backup"><display-name>CCTV-1</display-name></channel>`
+		programmes   = `
+		<programme channel="gr-upper" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek Upper</title></programme>
+		<programme channel="gr-lower" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek Lower</title></programme>
+		<programme channel="CCTV-1" start="20260101120000 +0800" stop="20260101130000 +0800"><title>CCTV-1 Primary</title></programme>
+		<programme channel="cctv1.backup" start="20260101120000 +0800" stop="20260101130000 +0800"><title>CCTV-1 Backup</title></programme>`
+	)
+	orders := []struct {
+		name string
+		xml  string
+	}{
+		{name: "forward", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + greekUpper + greekLower + idCollisionA + idCollisionB + programmes + `</tv>`},
+		{name: "reverse", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + greekLower + greekUpper + idCollisionB + idCollisionA + programmes + `</tv>`},
+	}
+	now := time.Date(2026, 1, 1, 12, 30, 0, 0, time.FixedZone("CST", 8*3600))
+
+	for _, order := range orders {
+		t.Run(order.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, order.xml)
+			}))
+			defer srv.Close()
+
+			mgr := NewManager("", time.Hour)
+			specs := []SourceSpec{{Kind: formatXMLTV, URL: srv.URL + "/guide.xml"}}
+
+			noMatchCases := []struct {
+				desc string
+				ch   model.Channel
+			}{
+				{desc: "greek upper exact", ch: model.Channel{model.KeyName: "ΦΩΣ"}},
+				{desc: "greek lower exact", ch: model.Channel{model.KeyName: "Φως"}},
+				{desc: "greek upper HD normalized", ch: model.Channel{model.KeyName: "ΦΩΣ HD"}},
+				{desc: "greek lower HD normalized", ch: model.Channel{model.KeyName: "Φως HD"}},
+				{desc: "ambiguous CCTV-1 name must not fall back to exact XMLTV id", ch: model.Channel{model.KeyName: "CCTV-1"}},
+				{desc: "ambiguous CCTV-1 lowercase name must not fall back to folded id", ch: model.Channel{model.KeyName: "cctv-1"}},
+				{desc: "ambiguous CCTV-1 tvg-name must not fall back to exact XMLTV id", ch: model.Channel{model.KeyTvgName: "CCTV-1"}},
+			}
+			for _, tc := range noMatchCases {
+				res := mgr.Lookup(t.Context(), srv.Client(), tc.ch, specs, now)
+				if res.Current != nil || len(res.Programs) != 0 {
+					t.Fatalf("%s: expected no match, got current=%+v programs=%d", tc.desc, res.Current, len(res.Programs))
+				}
+			}
+
+			// Explicit tvg-id must still resolve deterministically.
+			res := mgr.Lookup(t.Context(), srv.Client(), model.Channel{model.KeyTvgID: "CCTV-1", model.KeyName: "CCTV-1"}, specs, now)
+			if res.Current == nil || res.Current.Title != "CCTV-1 Primary" {
+				t.Fatalf("explicit tvg-id CCTV-1 = %+v, want CCTV-1 Primary", res.Current)
+			}
+		})
+	}
+}
+
+func TestXMLTVNormalizedNameAmbiguityAndPrioritySeparation(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 30, 0, 0, time.FixedZone("CST", 8*3600))
+
+	// Case 1: Ambiguous normalized display names must NOT resolve through XMLTV IDs
+	// (e.g. two channels labeled "CCTV-1" where one has id="CCTV1", or "ΦΩΣ"/"Φως"
+	// where one has id="ΦΩΣ HD").
+	const (
+		cctvA = `<channel id="CCTV1"><display-name>CCTV-1</display-name></channel>`
+		cctvB = `<channel id="cctv1.alt"><display-name>CCTV-1</display-name></channel>`
+		grA   = `<channel id="ΦΩΣ HD"><display-name>ΦΩΣ HD</display-name></channel>`
+		grB   = `<channel id="gr.alt"><display-name>Φως HD</display-name></channel>`
+		grC   = `<channel id="ΦΩΣ 4K"><display-name>ΦΩΣ</display-name></channel>`
+		grD   = `<channel id="gr.alt2"><display-name>Φως</display-name></channel>`
+		progs1 = `
+		<programme channel="CCTV1" start="20260101120000 +0800" stop="20260101130000 +0800"><title>CCTV1 A</title></programme>
+		<programme channel="cctv1.alt" start="20260101120000 +0800" stop="20260101130000 +0800"><title>CCTV1 B</title></programme>
+		<programme channel="ΦΩΣ HD" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek HD A</title></programme>
+		<programme channel="gr.alt" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek HD B</title></programme>
+		<programme channel="ΦΩΣ 4K" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek 4K A</title></programme>
+		<programme channel="gr.alt2" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Greek 4K B</title></programme>`
+	)
+	for _, order := range []struct {
+		name string
+		xml  string
+	}{
+		{name: "forward", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + cctvA + cctvB + grA + grB + grC + grD + progs1 + `</tv>`},
+		{name: "reverse", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + cctvB + cctvA + grB + grA + grD + grC + progs1 + `</tv>`},
+	} {
+		t.Run("ambiguous-norm-blocks-id-"+order.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, order.xml)
+			}))
+			defer srv.Close()
+			mgr := NewManager("", time.Hour)
+			specs := []SourceSpec{{Kind: formatXMLTV, URL: srv.URL + "/guide.xml"}}
+
+			for _, ch := range []model.Channel{
+				{model.KeyName: "CCTV1"},
+				{model.KeyTvgName: "cctv1"},
+				{model.KeyName: "ΦΩΣ HD"},
+				{model.KeyName: "Φως HD"},
+				{model.KeyName: "ΦΩΣ 4K"},
+			} {
+				res := mgr.Lookup(t.Context(), srv.Client(), ch, specs, now)
+				if res.Current != nil || len(res.Programs) != 0 {
+					t.Fatalf("ch=%v: expected no match, got current=%+v", ch, res.Current)
+				}
+			}
+			// Explicit tvg-id still resolves.
+			res := mgr.Lookup(t.Context(), srv.Client(), model.Channel{model.KeyTvgID: "CCTV1", model.KeyName: "CCTV1"}, specs, now)
+			if res.Current == nil || res.Current.Title != "CCTV1 A" {
+				t.Fatalf("explicit tvg-id CCTV1 = %+v, want CCTV1 A", res.Current)
+			}
+		})
+	}
+
+	// Case 2: A unique normalized display name keeps priority even when a different
+	// channel's XMLTV id normalizes to the same key.
+	const (
+		uniqueLabel = `<channel id="ch-display"><display-name>CCTV-1</display-name></channel>`
+		otherByID   = `<channel id="CCTV1"><display-name>Other Channel</display-name></channel>`
+		progs2      = `
+		<programme channel="ch-display" start="20260101120000 +0800" stop="20260101130000 +0800"><title>Display Schedule</title></programme>
+		<programme channel="CCTV1" start="20260101120000 +0800" stop="20260101130000 +0800"><title>ID Schedule</title></programme>`
+	)
+	for _, order := range []struct {
+		name string
+		xml  string
+	}{
+		{name: "forward", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + uniqueLabel + otherByID + progs2 + `</tv>`},
+		{name: "reverse", xml: `<?xml version="1.0" encoding="UTF-8"?><tv>` + otherByID + uniqueLabel + progs2 + `</tv>`},
+	} {
+		t.Run("unique-display-name-keeps-priority-"+order.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, order.xml)
+			}))
+			defer srv.Close()
+			mgr := NewManager("", time.Hour)
+			specs := []SourceSpec{{Kind: formatXMLTV, URL: srv.URL + "/guide.xml"}}
+
+			res := mgr.Lookup(t.Context(), srv.Client(), model.Channel{model.KeyName: "CCTV-1 HD"}, specs, now)
+			if res.Current == nil || res.Current.Title != "Display Schedule" {
+				t.Fatalf("name=CCTV-1 HD = %+v, want Display Schedule", res.Current)
+			}
+		})
+	}
 }

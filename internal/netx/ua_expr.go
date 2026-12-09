@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // UAExprErrorKind enumerates User-Agent random expression errors matching APTV Ch. 6.3 & 14.1.
@@ -239,29 +240,42 @@ func (n shuffleNode) eval(st *uaEvalState, out *strings.Builder) error {
 	return nil
 }
 
-// EscapeUATemplate escapes UA expression metacharacters so literal browser UAs can be embedded safely.
+// EscapeUATemplate escapes UA expression metacharacters and keywords so literal
+// browser UAs and arbitrary text can be embedded safely.
 func EscapeUATemplate(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 8)
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "RANDOM") {
+			b.WriteString(`\RANDOM`)
+			i += len("RANDOM")
+			continue
+		}
+		if strings.HasPrefix(s[i:], "SHUFFLE") {
+			b.WriteString(`\SHUFFLE`)
+			i += len("SHUFFLE")
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(s[i:])
 		switch r {
 		case '\\', '(', ')', '[', ']', '{', '}', '|':
 			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
+		i += width
 	}
 	return b.String()
 }
 
 // HasUAExpressionSyntax reports whether raw appears to intentionally use UA random expression
-// operators ([...], a|b, {n}, RANDOM, SHUFFLE), avoiding misinterpreting plain browser UAs
-// that merely contain literal parentheses like "Mozilla/5.0 (Macintosh; ...)" or literal
-// bracketed app metadata like "[FBAN/FBIOS;FBAV/430.0.0.36.117;...]".
+// operators ([...], a|b, {n}, RANDOM, SHUFFLE, or backslash escapes), avoiding misinterpreting
+// plain browser UAs that merely contain literal parentheses like "Mozilla/5.0 (Macintosh; ...)"
+// or literal bracketed app metadata like "[FBAN/FBIOS;FBAV/430.0.0.36.117;...]".
 func HasUAExpressionSyntax(raw string) bool {
 	if strings.Contains(raw, "RANDOM") || strings.Contains(raw, "SHUFFLE") {
 		return true
 	}
-	if !strings.ContainsAny(raw, "[{|") {
+	if !strings.ContainsAny(raw, `[{|\`) {
 		return false
 	}
 	escaped, inBracket := false, false
@@ -280,6 +294,10 @@ func HasUAExpressionSyntax(raw string) bool {
 		}
 		if escaped {
 			escaped = false
+			if !inBracket {
+				return true
+			}
+			operatorInBracket = true
 			continue
 		}
 		if r == '\\' {

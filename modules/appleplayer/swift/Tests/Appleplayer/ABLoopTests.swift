@@ -237,7 +237,7 @@ struct ABLoopTests {
             aspectMode: 0, autoPlay: false, volume: 1, muted: false, rate: 1,
             videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
             videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
-            loopFile: false, abLoopA: -1, abLoopB: -1
+            loopFile: false, abLoopA: -1, abLoopB: -1, liveStream: false, lowMemoryProfile: false
         ))
         return try #require(view.playerLayer)
     }

@@ -42,6 +42,23 @@ var windowsRootPEM = sync.OnceValue(func() []byte {
 	}
 })
 
+var warmRootCAsOnce sync.Once
+
+func init() {
+	WarmRootCAs()
+}
+
+// WarmRootCAs pre-populates the Windows ROOT certificate bundle on a background
+// goroutine so the first mpvbackend.New call does not stall the UI thread
+// enumerating the system certificate store.
+func WarmRootCAs() {
+	warmRootCAsOnce.Do(func() {
+		go func() {
+			_ = windowsRootPEM()
+		}()
+	})
+}
+
 var rootFile struct {
 	sync.Mutex
 	path  string

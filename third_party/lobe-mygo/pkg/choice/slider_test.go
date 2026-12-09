@@ -229,3 +229,70 @@ func TestSliderFollowsRootDirectionOverride(t *testing.T) {
 		t.Errorf("left to right again: track at 15%% = %+v, want Primary", got)
 	}
 }
+
+func TestSliderDynamicDisabledNoDoubleDimAndCursor(t *testing.T) {
+	tk := theme.Light()
+	v := ui.NewSignal(50.0)
+	disabled := ui.NewSignal(false)
+	tt := sliderTester(t, v, SliderProps{}, func(sl ui.Element) {
+		sl.Disabled(disabled)
+	})
+	info, _ := tt.AccessByRole(ui.RoleSlider, "volume")
+	r := info.Bounds
+	cy := r.Y + r.H/2
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.25, cy); !testkit.Near(got, tk.Primary) {
+		t.Fatalf("enabled track fill = %+v, want Primary %+v", got, tk.Primary)
+	}
+
+	disabled.Set(true)
+	tt.Frame()
+	tt.MoveTo(ui.Point{X: r.X + r.W*0.25, Y: cy})
+	tt.Frame()
+	if got := tt.Cursor(); got != s.CursorNotAllowed {
+		t.Errorf("disabled slider cursor = %v, want CursorNotAllowed", got)
+	}
+	wantFill := testkit.Over(tk.BgLayout, tk.TextQuaternary)
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.25, cy); !testkit.Near(got, wantFill) {
+		t.Errorf("disabled track fill = %+v, want single-dimmed TextQuaternary over BgLayout %+v", got, wantFill)
+	}
+}
+
+func TestSliderScopedTokensSurviveInactiveWindow(t *testing.T) {
+	winCfg := theme.NewConfig(*theme.Light(), *theme.Dark())
+	customPrimary := s.RGB(210, 40, 120)
+	scoped := ui.NewSignal(true)
+	v := ui.NewSignal(50.0)
+	derived := theme.DeriveTheme(winCfg.Theme(false), func(th *ui.Theme, tk *theme.Tokens) {
+		tk.Primary = customPrimary
+		th.Accent = customPrimary
+	})
+	tt := testkit.NewTester(t, func() {
+		winCfg.Apply()
+		theme.Scope(func() *ui.Theme {
+			if scoped.Get() {
+				return derived
+			}
+			return winCfg.Theme(false)
+		}).Children(func() {
+			ui.Column().Style(s.Padding(40, 50), s.Width(300)).Children(func() {
+				Slider(v, SliderProps{}).Label("volume")
+			})
+		})
+	}, 300, 100)
+	info, _ := tt.AccessByRole(ui.RoleSlider, "volume")
+	r := info.Bounds
+	cy := r.Y + r.H/2
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.25, cy); !testkit.Near(got, customPrimary) {
+		t.Fatalf("scoped slider fill = %+v, want %+v", got, customPrimary)
+	}
+	tt.SetWindowActive(false)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.25, cy); !testkit.Near(got, customPrimary) {
+		t.Errorf("inactive scoped slider fill = %+v, want %+v", got, customPrimary)
+	}
+	scoped.Set(false)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.25, cy); !testkit.Near(got, theme.Light().Primary) {
+		t.Errorf("unscoped slider fill = %+v, want Light Primary %+v", got, theme.Light().Primary)
+	}
+}

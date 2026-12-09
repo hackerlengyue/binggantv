@@ -45,6 +45,10 @@ const (
 	defaultUserAgent = "mpv"
 
 	qualityEnhanceFilter = "unsharp=5:5:0.6:3:3:0.3"
+	// Wrap the FFmpeg zscale+tonemap graph in mpv's lavfi=[...] syntax so
+	// FFmpeg's format=gbrpf32le/yuv420p filters run inside libavfilter instead
+	// of colliding with mpv's built-in vf_format option syntax.
+	swHDRTonemapFilter = "lavfi=[zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p]"
 	loadFailureMessage   = "stream failed to load (timeout or unsupported format)"
 
 	// maxVolumePercent is libmpv's volume ceiling with volume-max=200, which
@@ -120,6 +124,23 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		// A zero request means "no A-B loop"; mpv needs both endpoints reset.
 		abA, abB = -1, -1
 	}
+	// Reset fast-start live overrides on non-SecondOpen / VOD opens.
+	// mpv enforces M_RANGE(32, INT_MAX) on demuxer-lavf-probesize (so "0" is
+	// rejected by libmpv); 5000000 restores FFmpeg's standard 5 MB default.
+	// demuxer-lavf-analyzeduration accepts 0 (FFmpeg's 5s default) and
+	// cache-pause-wait defaults to 1s (clamped safely below the demuxer cache
+	// budget so libmpv never stalls waiting for more data than the cache holds).
+	fastStartLive := req.SecondOpen && req.LiveStream
+	cachePauseWait := cachePauseWaitValue(buf, fastStartLive)
+	lavfProbesize, lavfAnalyzeDuration := "5000000", "0"
+	if fastStartLive {
+		// Fast-start live opens: trim mpv's initial pause hold from 1.0s to 0.2s
+		// and bound lavf probing to 1 MiB / 0.8s instead of 5 MiB / 5.0s.
+		// Non-fast-start or VOD opens reset explicitly so warm backends never
+		// leak live limits across loadfile.
+		lavfProbesize = "1048576"
+		lavfAnalyzeDuration = "0.8"
+	}
 	opts := []option{
 		{Name: "hwdec", Value: hardwareDecodeValue(req.HardwareDecode)},
 		{Name: "user-agent", Value: userAgentValue(req.UserAgent)},
@@ -128,6 +149,7 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "rtsp-transport", Value: rtspTransportValue(req.RTSPOverTCP)},
 		{Name: "hls-bitrate", Value: hlsBitrateValue(req.PreferredDPI)},
 		{Name: "network-timeout", Value: strconv.Itoa(networkTimeoutSec(req.TimeoutSec))},
+		{Name: "demuxer-lavf-o", Value: demuxerLavfOptions(req.URL, req.TimeoutSec)},
 		{Name: "cache-secs", Value: secondsValue(buf.CacheSecs)},
 		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
 		// Fill the initial cache before advancing a live stream. mpv's default
@@ -137,6 +159,9 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		// write "no" explicitly: the property survives loadfile, and a reused
 		// backend must never carry a live open's "yes" onto a VOD seek.
 		{Name: "cache-pause-initial", Value: yesNo(req.LiveStream)},
+		{Name: "cache-pause-wait", Value: cachePauseWait},
+		{Name: "demuxer-lavf-probesize", Value: lavfProbesize},
+		{Name: "demuxer-lavf-analyzeduration", Value: lavfAnalyzeDuration},
 		{Name: "demuxer-max-bytes", Value: demuxerMax},
 		{Name: "demuxer-max-back-bytes", Value: demuxerBack},
 		{Name: "vd-lavc-threads", Value: decoderThreads},
@@ -172,9 +197,7 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "speed", Value: secondsValue(rateValue(req.Rate))},
 		{Name: "pause", Value: yesNo(!req.AutoPlay)},
 		{Name: "interpolation", Value: yesNo(req.FrameInterp && !req.LowMemoryProfile)},
-	}
-	if req.ForceAVSync {
-		opts = append(opts, option{Name: "video-sync", Value: "audio"})
+		{Name: "video-sync", Value: "audio"},
 	}
 	if req.FrameInterp {
 		// Keep the temporal scaler cheap: interpolation with the default
@@ -201,6 +224,59 @@ func networkTimeoutSec(timeoutSec int) int {
 		return timeoutSec
 	}
 	return 10
+}
+
+func isRTSPURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	return (len(trimmed) >= len("rtsp://") && strings.EqualFold(trimmed[:len("rtsp://")], "rtsp://")) ||
+		(len(trimmed) >= len("rtsps://") && strings.EqualFold(trimmed[:len("rtsps://")], "rtsps://"))
+}
+
+// demuxerLavfOptions supplies FFmpeg's microsecond RTSP timeout on RTSP/RTSPS
+// opens and resets demuxer-lavf-o to "" on non-RTSP warm reopens so an RTSP
+// timeout never leaks onto HTTP/VOD/local loads.
+func demuxerLavfOptions(rawURL string, timeoutSec int) string {
+	if !isRTSPURL(rawURL) {
+		return ""
+	}
+	sec := int64(networkTimeoutSec(timeoutSec))
+	const maxSec = math.MaxInt64 / 1_000_000
+	if sec > maxSec {
+		sec = maxSec
+	}
+	return "timeout=" + strconv.FormatInt(sec*1_000_000, 10)
+}
+
+var remoteURLSchemes = [...]string{
+	"http://",
+	"https://",
+	"rtsp://",
+	"rtsps://",
+	"rtmp://",
+	"rtmps://",
+	"rtp://",
+	"udp://",
+	"srt://",
+	"mms://",
+	"mmsh://",
+	"icy://",
+}
+
+// canonicalizeRemoteScheme lowercases only the scheme prefix of known remote
+// stream URLs so libmpv protocol dispatch and loopback proxy bypass work on
+// uppercase schemes (e.g. "HTTP://127.0.0.1:1234/live") without altering
+// host/path/query/fragment case or local Windows drive paths ("C:\...").
+func canonicalizeRemoteScheme(input string) string {
+	trimmed := strings.TrimSpace(input)
+	for _, scheme := range remoteURLSchemes {
+		if len(trimmed) >= len(scheme) && strings.EqualFold(trimmed[:len(scheme)], scheme) {
+			if trimmed == input && trimmed[:len(scheme)] == scheme {
+				return input
+			}
+			return scheme + trimmed[len(scheme):]
+		}
+	}
+	return input
 }
 
 // loadTimeoutDuration converts a request timeout in seconds to a time.Duration
@@ -383,6 +459,24 @@ func planBuffer(miniBufferSec float64, secondOpen bool) bufferPlan {
 	return bufferPlan{CacheSecs: mini, ReadaheadSecs: readahead}
 }
 
+// cachePauseWaitValue picks mpv's cache-pause-wait in seconds, always clamped
+// safely below the demuxer cache ceiling (0.8 * min(CacheSecs, ReadaheadSecs))
+// so a small miniBufferSec can never deadlock libmpv waiting for more cached
+// seconds than the demuxer cache will ever hold.
+func cachePauseWaitValue(buf bufferPlan, fastStartLive bool) string {
+	target := 1.0
+	if fastStartLive {
+		target = 0.2
+	}
+	ceiling := min(buf.CacheSecs, buf.ReadaheadSecs) * 0.8
+	wait := min(target, ceiling)
+	wait = math.Round(wait*1000) / 1000
+	if wait < 0.1 {
+		wait = 0.1
+	}
+	return strconv.FormatFloat(wait, 'f', -1, 64)
+}
+
 type aspectPlan struct {
 	Override string
 	Panscan  float64
@@ -458,20 +552,23 @@ type rotationSample struct {
 type rotationState struct {
 	sourceRotate           int  // normalized container display rotation (0/90/180/270)
 	filterOwnsSourceRotate bool // true when vf applies sourceRotate with video-rotate=no
+	swTonemap              bool // true when probed SW HDR-to-SDR tone-mapping is active in vf
 	vfGen                  uint64
 }
 
 func (s *rotationState) reset() {
 	s.sourceRotate = 0
 	s.filterOwnsSourceRotate = false
+	s.swTonemap = false
 	s.vfGen++
 }
 
 func (s *rotationState) effectiveFilterChain(req player.BackendOpenRequest) string {
+	containerRotate := 0
 	if s.filterOwnsSourceRotate {
-		return videoFilterChainForRotation(req, s.sourceRotate)
+		containerRotate = s.sourceRotate
 	}
-	return videoFilterChain(req)
+	return buildVideoFilterChain(req, containerRotate, s.swTonemap)
 }
 
 // applyManualTransform updates rotation ownership for a user SetVideoTransform
@@ -532,12 +629,104 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 	return videoFilterChainForRotation(req, 0)
 }
 
+// needsSWHDRTonemap reports whether a detected dynamic range should probe
+// FFmpeg software HDR-to-SDR tone mapping under MPV_RENDER_API_TYPE_SW.
+// LowMemoryProfile skips tone mapping to stay within dense-grid CPU budgets.
+func needsSWHDRTonemap(kind string, lowMemory bool) bool {
+	if lowMemory {
+		return false
+	}
+	return kind == string(player.DynamicRangeHDR10) || kind == string(player.DynamicRangeHLG)
+}
+
+// isHDRTransferGamma reports whether a libmpv video-out-params/gamma value is
+// an HDR transfer function (PQ or HLG). When swHDRTonemapFilter succeeds,
+// zscale converts output frames to BT.709 SDR so gamma leaves this set.
+func isHDRTransferGamma(gamma string) bool {
+	switch strings.ToLower(strings.TrimSpace(gamma)) {
+	case "pq", "hlg":
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	swTonemapMinRawHDRPolls     = 2
+	swTonemapGracePosAdvanceSec = 0.75
+	swTonemapGracePosMinElapsed = 600 * time.Millisecond
+	swTonemapGraceWallElapsed   = 1500 * time.Millisecond
+)
+
+// swTonemapMonitor continuously tracks raw HDR output persistence while
+// software HDR-to-SDR tone mapping is active. Unlike a one-shot verification
+// flag, seeing an SDR output frame resets the failure timer without disabling
+// monitoring, so a draining SDR frame during an SDR -> HLG transition cannot
+// hide a broken filter graph once raw HLG output arrives.
+type swTonemapMonitor struct {
+	rawHDRSince time.Time
+	rawHDRPos   float64
+	rawHDRPolls int
+}
+
+func (m *swTonemapMonitor) reset() {
+	m.rawHDRSince = time.Time{}
+	m.rawHDRPos = -1
+	m.rawHDRPolls = 0
+}
+
+// observe records one video-out-params/gamma sample while swTonemap is active
+// and reports whether raw PQ/HLG output has persisted past the filter
+// startup/flush grace window, indicating libmpv bypassed or dropped the lavfi
+// tone-map graph asynchronously.
+func (m *swTonemapMonitor) observe(now time.Time, playing bool, outGamma string, posSec float64, hasPos bool) bool {
+	if !playing {
+		m.reset()
+		return false
+	}
+	trimmed := strings.TrimSpace(outGamma)
+	if trimmed == "" {
+		return false
+	}
+	if !isHDRTransferGamma(trimmed) {
+		// Output is SDR (either tone mapping is working or a previous SDR frame
+		// is still draining during an SDR -> HLG switch). Reset persistence but
+		// keep monitoring continuously.
+		m.reset()
+		return false
+	}
+	m.rawHDRPolls++
+	if m.rawHDRSince.IsZero() {
+		m.rawHDRSince = now
+		if hasPos && posSec >= 0 {
+			m.rawHDRPos = posSec
+		} else {
+			m.rawHDRPos = -1
+		}
+	}
+	elapsed := now.Sub(m.rawHDRSince)
+	posAdvanced := 0.0
+	if hasPos && posSec >= 0 && m.rawHDRPos >= 0 && posSec >= m.rawHDRPos {
+		posAdvanced = posSec - m.rawHDRPos
+	}
+	return m.rawHDRPolls >= swTonemapMinRawHDRPolls &&
+		((posAdvanced >= swTonemapGracePosAdvanceSec && elapsed >= swTonemapGracePosMinElapsed) ||
+			elapsed >= swTonemapGraceWallElapsed)
+}
+
 // videoFilterChainForRotation builds the vf chain when containerRotate is
 // composed directly into the software filter chain alongside manual controls.
 func videoFilterChainForRotation(req player.BackendOpenRequest, containerRotate int) string {
+	return buildVideoFilterChain(req, containerRotate, false)
+}
+
+func buildVideoFilterChain(req player.BackendOpenRequest, containerRotate int, swTonemap bool) string {
 	var filters []string
 	if wantsDoubleRateDeinterlace(req) {
 		filters = append(filters, "yadif=mode=send_field:deint=interlaced")
+	}
+	if swTonemap && !req.LowMemoryProfile {
+		filters = append(filters, swHDRTonemapFilter)
 	}
 	if req.QualityEnhance && !req.LowMemoryProfile {
 		filters = append(filters, qualityEnhanceFilter)

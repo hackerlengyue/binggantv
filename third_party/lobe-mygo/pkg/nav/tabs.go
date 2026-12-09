@@ -93,7 +93,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 		dir := rtl.Track()
 		tabs := ui.TabsBase(selected)
 		list := tabs.List
-		list.Style(s.Gap(2))
+		list.Style(s.Gap(2), s.MaxWidth(s.Percent(100)))
 		if p.Vertical {
 			list.Style(s.Direction(s.Vertical), s.Align(s.Stretch))
 		} else {
@@ -129,7 +129,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 				label, disabled := tabLabel(it), tabDisabled(it)
 				tab := tabs.Tab()
 				tab.Label(label)
-				tab.Disabled(disabled)
+				tab.Disabled(disabled).DimDisabled(false)
 				tab.Style(
 					s.Direction(s.Horizontal),
 					s.Gap(6),
@@ -138,6 +138,8 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 					s.FontSize(fontSize),
 					s.FontWeight(s.Medium),
 					s.NoShrink(true),
+					s.MaxWidth(s.Percent(100)),
+					s.Disabled(s.Cursor(s.CursorNotAllowed)),
 					ui.Animate(&ui.Transition{Animation: tabPress, Colors: true, Pose: true}),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
 						attrs := []s.Attr{}
@@ -180,7 +182,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 					if it.Icon != nil {
 						ui.Icon(it.Icon).Style(s.FontSize(fontSize + 2))
 					}
-					ui.Text(label).Style(s.SingleLine(true))
+					ui.Text(label).Style(s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
 				})
 			}
 		})
@@ -195,7 +197,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 				if i < 0 {
 					return
 				}
-				body := ui.Column().Style(s.Grow(1), s.MinWidth(0))
+				body := ui.Column().Role(ui.RoleTabPanel).Style(s.Grow(1), s.MinWidth(0))
 				if p.Vertical {
 					body.Style(s.PaddingStart(12))
 				} else {

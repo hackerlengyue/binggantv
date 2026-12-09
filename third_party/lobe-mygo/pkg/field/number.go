@@ -29,19 +29,33 @@ type InputNumberProps struct {
 	Variant InputVariant
 	// Size sets the height (24, 32 or 40), padding and font size, as Input's.
 	Size theme.Size
+	// ReadOnly keeps the value from being edited while true; the text can still be selected and copied.
+	ReadOnly bool
+	// ReadOnlyWhen supplies the read-only state in place of ReadOnly, following what it reads.
+	ReadOnlyWhen func() bool
+	// Disabled keeps the field from taking focus or editing its value while true.
+	// Prefer Disabled / DisabledWhen over calling Element.Disabled on the returned
+	// element so the whole field row (including steppers) disables together and a
+	// dynamic disable suppresses blur-commit synchronously.
+	Disabled bool
+	// DisabledWhen supplies the disabled state in place of Disabled, following what it reads.
+	DisabledWhen func() bool
 	// OnChange runs with the committed value after the user edits it: a typed text submitted or
 	// left, an arrow pressed. It does not run for the app's own updates of the value.
 	OnChange func(float64)
 }
 
-// InputNumber edits value as a number: typed text takes effect on Enter or when the field loses
-// the focus, clamped to the bounds, and the arrows at the end, Up and Down step it. It returns the
-// text input.
+// InputNumber edits value as a number: typed text takes effect on Enter, Cmd/Ctrl+Enter or when
+// the field loses the focus, clamped to the bounds, and the arrows at the end, Up and Down step
+// it. It returns the text input.
 func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	step := p.Step
 	if step <= 0 {
 		step = 1
 	}
+	readOnly := boolOr(p.ReadOnly, p.ReadOnlyWhen)
+	disabledProp := boolOr(p.Disabled, p.DisabledWhen)
+	controlsDisabled := func() bool { return readOnly() || disabledProp() }
 	format := func(v float64) string {
 		if p.Precision > 0 {
 			return strconv.FormatFloat(v, 'f', p.Precision, 64)
@@ -61,7 +75,6 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	c := ui.Current()
 	draft := ui.NewSignal(format(value.Peek()))
 	dirty := false
-	skipBlurCommit := false
 
 	parseDraft := func(fallback float64) float64 {
 		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
@@ -70,6 +83,9 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		return fallback
 	}
 	commit := func() {
+		if readOnly() || disabledProp() {
+			return
+		}
 		if !dirty {
 			draft.Set(format(value.Peek()))
 			return
@@ -84,7 +100,9 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		}
 	}
 	stepBy := func(delta float64) {
-		skipBlurCommit = false
+		if readOnly() || disabledProp() {
+			return
+		}
 		prev := value.Peek()
 		base := prev
 		if dirty {
@@ -100,31 +118,59 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	}
 
 	var in *ui.TextInputElement
-	onStepPressEnd := func() {
-		// If the pointer released outside the stepper button (so OnClick did not run), commit
-		// any pending draft edit after the blur that happened on pointer down.
-		c.Post(func() {
-			skipBlurCommit = false
-			if dirty && in != nil && !in.Focused() {
-				commit()
-			}
-		})
+	stepFromControl := func(delta float64) {
+		if disabledProp() || readOnly() {
+			return
+		}
+		if !in.Focused() {
+			in.Focus()
+		}
+		if !in.Focused() || !c.FocusTakesText() || readOnly() || disabledProp() {
+			return
+		}
+		stepBy(delta)
 	}
 	root := fieldRow(p.Size)
+	if p.Disabled || p.DisabledWhen != nil {
+		root.Disabled(disabledProp)
+	}
 	root.Children(func() {
 		in = ui.TextInputBase(draft)
 		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		in.ReadOnly(readOnly)
 		in.FocusRing(false)
 		in.OnChange(func() { dirty = true })
 		in.OnSubmit(commit)
-		in.OnShortcut(0, ui.KeyUp, func() { stepBy(step) })
-		in.OnShortcut(0, ui.KeyDown, func() { stepBy(-step) })
+		in.OnKey(func(ev ui.KeyEvent) bool {
+			if in.Composing() {
+				// Prevent Cmd/Ctrl+Enter from leaking to an enclosing submit shortcut
+				// (which could move focus and blur-commit a half-composed draft).
+				if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
+					return true
+				}
+				return false
+			}
+			if !in.Focused() || !c.FocusTakesText() || readOnly() || disabledProp() {
+				return false
+			}
+			switch {
+			case ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd && !ev.Repeat:
+				// Commit pending numeric edits before an enclosing Cmd/Ctrl+Enter
+				// shortcut (such as modal submission) reads value, then let the
+				// shortcut run.
+				commit()
+				return false
+			case ev.Mods == 0 && ev.Key == ui.KeyUp:
+				stepBy(step)
+				return true
+			case ev.Mods == 0 && ev.Key == ui.KeyDown:
+				stepBy(-step)
+				return true
+			}
+			return false
+		})
 		in.OnFocus(func(has bool) {
 			if !has {
-				if skipBlurCommit {
-					skipBlurCommit = false
-					return
-				}
 				commit()
 			}
 		})
@@ -134,9 +180,14 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 			return
 		}
 		ui.Column().Style(s.NoShrink(true), s.MarginEnd(-6)).Children(func() {
-			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(step) })
-			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(-step) })
+			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", controlsDisabled, func() { stepFromControl(step) })
+			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", controlsDisabled, func() { stepFromControl(-step) })
 		})
+	})
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 && !in.FocusWithin() {
+			in.Focus()
+		}
 	})
 	// Follow programmatic updates whenever the user does not have an uncommitted draft edit.
 	ui.Watch(value.Get, func(v, _ float64) {
@@ -147,7 +198,7 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	return in.Element
 }
 
-func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown, onPressEnd, step func()) {
+func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, disabled func() bool, step func()) {
 	w, h, icon, radius := float32(20), float32(13), float32(12), float32(4)
 	switch size {
 	case theme.Small:
@@ -156,17 +207,9 @@ func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown,
 		w, h, icon = 22, 15, 13
 	}
 	b := ui.ButtonBase()
+	b.KeepFocus()
+	b.Disabled(disabled)
 	b.Label(l10n.Bind(labelKey))
-	b.ObserveInput(func(ev ui.InputEvent) {
-		if ev.Kind == ui.InputPointerDown && ev.Button == 0 && onPressDown != nil {
-			onPressDown()
-		}
-	})
-	b.OnPointer(func(ev ui.PointerEvent) {
-		if (ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel) && ev.Button == 0 && onPressEnd != nil {
-			onPressEnd()
-		}
-	})
 	b.Style(
 		s.Width(w),
 		s.Height(h),
@@ -174,6 +217,7 @@ func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown,
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorDefault)),
 		optionTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			return s.Of(

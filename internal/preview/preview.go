@@ -1221,16 +1221,27 @@ type Manager struct {
 	// metaProbed records keys whose live capture already ran in this session so
 	// streams that legitimately expose no video dimensions are not re-probed in
 	// a loop after a disk-cached thumbnail is warmed or re-warmed.
-	metaProbed           map[string]struct{}
-	inFlight             map[string]*thumbJob
-	failedAt             map[string]time.Time
-	latencies            map[string]LatencyEntry
-	latInFlight          map[string]*latencyProbeJob
-	latPending           []*latencyProbeJob
-	latDispatching       bool
-	activeRun            map[*thumbJob]context.CancelFunc
-	gen                  uint64
-	probeRev             atomic.Uint64
+	metaProbed     map[string]struct{}
+	inFlight       map[string]*thumbJob
+	failedAt       map[string]time.Time
+	latencies      map[string]LatencyEntry
+	latInFlight    map[string]*latencyProbeJob
+	latPending     []*latencyProbeJob
+	latDispatching bool
+	// latSlotWake is called (never under m.mu) once after a latency slot frees
+	// while latSlotWakePending says an automatic request was dropped for lack
+	// of one. A canceled probe reports no completion of its own, so without
+	// this wake a row rejected for slot saturation would never learn a slot
+	// opened; the wake makes the mounted rows retry.
+	latSlotWake        func()
+	latSlotWakePending bool
+	activeRun          map[*thumbJob]context.CancelFunc
+	gen                uint64
+	probeRev           atomic.Uint64
+	// clearRev bumps once for every ClearCache, so mounted cards can reset
+	// their settled thumbnail/latency state and probe again without waiting
+	// for a network or settings change.
+	clearRev             atomic.Uint64
 	runCtx               context.Context
 	runCancel            context.CancelFunc
 	latencySem           chan struct{}
@@ -2306,6 +2317,36 @@ func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) 
 		latBusy = true
 	}
 	return thumbBusy, latBusy
+}
+
+// IsThumbnailCooling reports whether key recently failed thumbnail capture and
+// is inside its failure cooldown window (and not currently in flight or warming).
+func (m *Manager) IsThumbnailCooling(key string) bool {
+	if key == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inFlight[key] != nil {
+		return false
+	}
+	if _, warming := m.warmups[key]; warming {
+		return false
+	}
+	failedAt, cooling := m.failedAt[key]
+	return cooling && time.Since(failedAt) < thumbnailFailCooldown
+}
+
+// IsThumbnailWarming reports whether a background disk-cache promotion is
+// currently scheduled or running for key.
+func (m *Manager) IsThumbnailWarming(key string) bool {
+	if key == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, warming := m.warmups[key]
+	return warming
 }
 
 // LatencyPending reports whether a probe for key is queued or running, even
@@ -6645,6 +6686,14 @@ func (m *Manager) ProbeRev() uint64 {
 	return m.probeRev.Load()
 }
 
+// ClearRev returns a monotonic revision bumped by every ClearCache call.
+func (m *Manager) ClearRev() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.clearRev.Load()
+}
+
 // SetLatency records a latency probe entry in the cache.
 func (m *Manager) SetLatency(key string, entry LatencyEntry) {
 	if m == nil || key == "" {
@@ -6737,13 +6786,18 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	}
 	if !force {
 		if len(m.latPending) > 0 {
+			m.noteLatencySlotDroppedLocked()
 			m.mu.Unlock()
 			return false
 		}
 		select {
 		case sem <- struct{}{}:
 		default:
-			// Automatic probes can retry on the next render pass.
+			// Automatic probes may retry on the next render pass. Arm one
+			// coalesced slot-freed wake so a row whose request found every slot
+			// busy is told to retry when a probe (possibly a canceled one that
+			// never reports completion) releases its slot.
+			m.noteLatencySlotDroppedLocked()
 			m.mu.Unlock()
 			return false
 		}
@@ -6768,6 +6822,48 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	}
 	m.mu.Unlock()
 	return true
+}
+
+// SetLatencySlotWake installs the callback fired when a latency probe releases
+// its slot while an automatic request had been rejected for lack of one. Rows
+// mounted on a saturated manager call this once, then request again when the
+// wake arrives; the newest callback wins. It is safe to call from the UI
+// thread and never runs under Manager.mu.
+func (m *Manager) SetLatencySlotWake(fn func()) {
+	m.mu.Lock()
+	m.latSlotWake = fn
+	m.mu.Unlock()
+}
+
+// noteLatencySlotDroppedLocked coalesces the wake owed to automatic requests
+// rejected while every latency slot was busy. The caller holds m.mu.
+func (m *Manager) noteLatencySlotDroppedLocked() {
+	m.latSlotWakePending = true
+}
+
+// takeLatencySlotWakeLocked consumes the coalesced slot-freed wake. The caller
+// holds m.mu and calls it only after the semaphore receive that frees the slot,
+// so a request that observed saturation is always covered: its drop set the
+// pending flag under the same lock the release path takes after its receive.
+func (m *Manager) takeLatencySlotWakeLocked() func() {
+	if !m.latSlotWakePending || m.latSlotWake == nil {
+		return nil
+	}
+	m.latSlotWakePending = false
+	return m.latSlotWake
+}
+
+// fireLatencySlotWake runs the slot-freed wake installed by SetLatencySlotWake,
+// if one is owed. It takes m.mu itself and always invokes the callback with no
+// lock held: the wake ends in UI code that re-enters the manager, and
+// ClearCache's cancellation path must never observe a lock cycle.
+func (m *Manager) fireLatencySlotWake() {
+	m.mu.Lock()
+	wake := m.takeLatencySlotWakeLocked()
+	m.mu.Unlock()
+	if wake != nil {
+		wake()
+	}
 }
 
 // PruneCanceledLatency removes manual jobs whose owners have canceled them,
@@ -6832,6 +6928,9 @@ func (m *Manager) dispatchLatency(sem chan struct{}) {
 			<-sem
 		}
 		m.mu.Unlock()
+		if !launched {
+			m.fireLatencySlotWake()
+		}
 	}
 }
 
@@ -6853,6 +6952,10 @@ func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{
 			}
 			m.mu.Unlock()
 			<-sem
+			// The slot is free now: wake rows whose automatic request found it
+			// busy. A canceled probe reports no completion of its own, so this
+			// is the only notification those rows get.
+			m.fireLatencySlotWake()
 		}()
 		if ctx.Err() != nil || mgrCtx.Err() != nil {
 			return
@@ -7270,6 +7373,7 @@ func (m *Manager) ClearCache() error {
 	clear(m.latencies)
 	clear(m.diskKeys)
 	m.probeRev.Add(1)
+	m.clearRev.Add(1)
 	cacheDir := m.cacheDir
 	afterGen := m.testAfterClearGen
 	m.mu.Unlock()
@@ -7459,6 +7563,9 @@ func (m *Manager) ClearCache() error {
 	clear(m.latencies)
 	clear(m.diskKeys)
 	m.probeRev.Add(1)
+	// Latency entries stored while the disk phase ran were cleared again
+	// above, so wake settled cards once more.
+	m.clearRev.Add(1)
 	if diskIncomplete {
 		// A managed file survived the clear (or the directory could not be
 		// listed). The emptied mirror no longer proves anything about the disk,

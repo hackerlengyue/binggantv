@@ -166,6 +166,7 @@ func (b *DynamicProxyBridge) Start() (string, error) {
 // handler goroutines are independent of later changes to those variables.
 func (b *DynamicProxyBridge) snapshotTunables() {
 	b.proxyBridgeTunables = snapshotProxyBridgeTunables()
+	b.initLoopbackTunables(b.requestHeaderTimeout)
 	b.dialer.Timeout = b.dialTimeout
 	config := b.proxyTLSConfig.Clone()
 	if config.MinVersion == 0 {
@@ -227,12 +228,23 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	targetURL.Host = target
 	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
 	defer cancel()
+	stopDialWatch := proxyBridgeWatchClientDial(
+		client,
+		clientLimiter,
+		int64(clientReader.Buffered()),
+		req.ContentLength,
+		!connect && req.ContentLength > 0,
+		cancel,
+	)
+	defer stopDialWatch()
 	probeReq := &http.Request{Method: req.Method, URL: &targetURL, Host: target}
 	var proxy *url.URL
 	if b.routeFunc != nil {
 		proxy, err = b.routeFunc(probeReq.WithContext(ctx))
 		if err != nil {
-			writeProxyBadGateway(client)
+			if !stopDialWatch() {
+				writeProxyBadGateway(client)
+			}
 			return
 		}
 	}
@@ -262,6 +274,9 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	}
 	upstream, viaHTTPProxy, err := b.dialRoute(ctx, dial, target, proxy)
 	if err != nil {
+		if stopDialWatch() {
+			return
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || proxyBridgeIsTimeout(err) {
 			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
 		} else {
@@ -269,13 +284,20 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		}
 		return
 	}
+	closeTarget := upstream
+	if raw != nil {
+		closeTarget = raw
+	}
 	upstreamLimiter := newProxyBridgeHeaderLimiter(upstream, b.headerLimit)
 	upstreamReader := bufio.NewReader(upstreamLimiter)
 	if connect && viaHTTPProxy {
-		stopWatch := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+		stopWatch := context.AfterFunc(ctx, func() { _ = closeTarget.Close() })
 		err = connectThroughProxy(upstream, upstreamReader, target, proxy)
 		stopWatch()
 		if err != nil {
+			if stopDialWatch() {
+				return
+			}
 			if ctx.Err() != nil || proxyBridgeIsTimeout(err) {
 				proxyBridgeWriteStatus(client, "504 Gateway Timeout")
 			} else {
@@ -283,6 +305,9 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 			}
 			return
 		}
+	}
+	if stopDialWatch() {
+		return
 	}
 	// From here the tunnel or the body may live arbitrarily long.
 	_ = raw.SetDeadline(time.Time{})
@@ -361,7 +386,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	}
 
 	// The request is fully read, so from now on the client's read side only reports disconnects.
-	stopWatching := proxyBridgeWatchClient(client, upstream)
+	stopWatching := proxyBridgeWatchClient(client, closeTarget)
 	defer stopWatching()
 
 	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
@@ -394,7 +419,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		// The client did not pick the upstream proxy and holds no credentials for it, so a
 		// relayed 407 would only make it prompt or retry for a proxy it never configured.
 		// Close upstream BEFORE closing resp.Body so a stalled chunked 407 body cannot hang.
-		_ = upstream.Close()
+		proxyBridgeCloseConn(upstream)
 		_ = resp.Body.Close()
 		stopWatching()
 		writeProxyBadGateway(client)
@@ -403,7 +428,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	// Request upgrades are stripped before forwarding, so there is no
 	// negotiated protocol to switch to on the downstream connection.
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		_ = upstream.Close()
+		proxyBridgeCloseConn(upstream)
 		_ = resp.Body.Close()
 		stopWatching()
 		writeProxyBadGateway(client)
@@ -432,7 +457,8 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	_ = resp.Write(respWriter)
 	_ = upstream.SetReadDeadline(time.Time{})
 	_ = client.SetWriteDeadline(time.Time{})
-	_ = upstream.Close()
+	stopWatching()
+	proxyBridgeCloseConn(upstream)
 	_ = resp.Body.Close()
 }
 
@@ -541,7 +567,7 @@ func connectThroughProxy(upstream net.Conn, reader *bufio.Reader, target string,
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = upstream.Close()
+		proxyBridgeCloseConn(upstream)
 		_ = resp.Body.Close()
 		return fmt.Errorf("upstream proxy rejected CONNECT: %s", resp.Status)
 	}
@@ -795,6 +821,110 @@ func (w *proxyBridgeDeadlineWriter) Write(p []byte) (int, error) {
 	return w.Conn.Write(p)
 }
 
+// proxyBridgeWatchClientDial monitors client while the bridge resolves, dials, or
+// handshakes upstream. Any non-EOF read error (such as TCP RST) or an early EOF before
+// a declared Content-Length body arrives cancels ctx immediately; a clean half-close
+// (SHUT_WR / io.EOF after a complete request) is preserved, and any body or optimistic
+// tunnel bytes read during the dial are replayed onto limiter in order when stopped.
+func proxyBridgeWatchClientDial(
+	client net.Conn,
+	limiter *proxyBridgeHeaderLimiter,
+	initialBuffered int64,
+	contentLength int64,
+	requireFullBody bool,
+	cancel context.CancelFunc,
+) func() bool {
+	const maxStagedBytes = 64 << 10
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	var (
+		staged  []byte
+		aborted atomic.Bool
+	)
+	go func() {
+		defer close(exited)
+		var scratch [4096]byte
+		for len(staged) < maxStagedBytes {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			want := min(len(scratch), maxStagedBytes-len(staged))
+			n, err := client.Read(scratch[:want])
+			if n > 0 {
+				staged = append(staged, scratch[:n]...)
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				if requireFullBody && initialBuffered+int64(len(staged)) < contentLength {
+					aborted.Store(true)
+					cancel()
+				}
+				return
+			}
+			if proxyBridgeIsTimeout(err) {
+				_ = client.SetReadDeadline(time.Time{})
+				continue
+			}
+			aborted.Store(true)
+			cancel()
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if proxyBridgeWatchPeerCloseAfterStage(client, done, initialBuffered+int64(len(staged)), contentLength, requireFullBody) {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			aborted.Store(true)
+			cancel()
+		}
+	}()
+	var stopOnce sync.Once
+	return func() bool {
+		stopOnce.Do(func() {
+			close(done)
+			_ = client.SetReadDeadline(time.Unix(1, 0))
+			<-exited
+			_ = client.SetReadDeadline(time.Time{})
+			if len(staged) > 0 && limiter != nil {
+				limiter.r = io.MultiReader(bytes.NewReader(staged), limiter.r)
+			}
+		})
+		return aborted.Load()
+	}
+}
+
+// proxyBridgeCloseConn closes an upstream socket without letting (*tls.Conn).Close
+// block on a TLS close_notify write over a full or unresponsive TCP window (stdlib's
+// crypto/tls.Conn.closeNotify overwrites any caller SetWriteDeadline with 5s). Closing
+// the underlying transport NetConn first makes close_notify fail immediately while
+// still marking the tls.Conn closed.
+func proxyBridgeCloseConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		if raw := tlsConn.NetConn(); raw != nil {
+			_ = raw.Close()
+		}
+	}
+	_ = conn.Close()
+}
+
 // proxyBridgeWatchClient closes upstream as soon as the local client goes away while the
 // bridge waits on it. The returned function stops the watcher and waits for it to exit.
 func proxyBridgeWatchClient(client, upstream net.Conn) func() {
@@ -892,6 +1022,10 @@ func proxyBridgeWriteStatus(client net.Conn, status string) {
 	if err := proxyBridgeWriteShort(client, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
 		return
 	}
+	proxyBridgeCloseWriteAndDrain(client)
+}
+
+func proxyBridgeCloseWriteAndDrain(client net.Conn) {
 	if half, ok := client.(proxyBridgeHalfCloser); ok {
 		_ = half.CloseWrite()
 		// Drain a small bounded amount of unread client bytes with a brief deadline so the

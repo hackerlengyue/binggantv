@@ -168,12 +168,13 @@ func AgentAvatar(p AgentAvatarProps) ui.Element {
 	if p.NoTilt {
 		lean = 0
 	}
+	tokens := theme.TokensReader()
 	root := ui.Box().Style(s.Width(size), s.Height(size), s.NoShrink(true))
 	if p.Name != "" {
 		root.Role(ui.RoleImage).Label(p.Name)
 	}
-	return root.Draw(func(pt *ui.Painter, r ui.Rect) {
-		tk := theme.TokensFor(pt.Theme())
+	root.Draw(func(pt *ui.Painter, r ui.Rect) {
+		tk := tokens.Peek()
 		body := p.CustomColor
 		if !body.IsSet() {
 			body = agentColor(tk, colorKey)
@@ -185,4 +186,9 @@ func AgentAvatar(p AgentAvatarProps) ui.Element {
 		}
 		d.paint(pt, r, pt.Now())
 	})
+	ui.Effect(func() {
+		_ = tokens.Get()
+		root.Repaint()
+	})
+	return root
 }

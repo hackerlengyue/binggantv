@@ -93,3 +93,30 @@ func TestRadioDisabledCannotBeChosen(t *testing.T) {
 		t.Errorf("disabled radio %+v, want it disabled", info)
 	}
 }
+
+func TestRadioDisabledCursorAndCheckedContrast(t *testing.T) {
+	tk := theme.Light()
+	size := ui.NewSignal("l")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		RadioGroup(RadioGroupProps{}, func() {
+			Radio(size, "m", "Medium", RadioProps{})
+			Radio(size, "l", "Large", RadioProps{Disabled: true})
+		})
+	}), 400, 100)
+	info, ok := tt.AccessByRole(ui.RoleRadio, "Large")
+	if !ok {
+		t.Fatal("no Large radio")
+	}
+	tt.MoveTo(ui.Point{X: info.Bounds.X + 8, Y: info.Bounds.Y + info.Bounds.H/2})
+	tt.Frame()
+	if got := tt.Cursor(); got != s.CursorNotAllowed {
+		t.Errorf("disabled radio cursor = %v, want CursorNotAllowed", got)
+	}
+	l, _ := tt.Find("Large")
+	cx, cy := l.X-8-8, l.Y+l.H/2
+	ring := testkit.PixelAt(tt, 400, cx+5.5, cy)
+	wantRing := testkit.Over(tk.BgLayout, tk.Primary.Alpha(0.5))
+	if !testkit.Near(ring, wantRing) {
+		t.Errorf("disabled checked radio ring = %+v, want single-dimmed Primary %+v", ring, wantRing)
+	}
+}

@@ -226,3 +226,84 @@ func TestPopoverAndTooltipCoexistInEitherOrder(t *testing.T) {
 		t.Fatal("Popover registered before Tooltip did not open on Space")
 	}
 }
+
+func TestPopoverSpaceTogglesOnReleaseAndBlurCancels(t *testing.T) {
+	open := ui.NewSignal(false)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Row().Style(s.Gap(12)).Children(func() {
+			anchor := ui.ButtonBase().Style(s.Width(80), s.Height(32)).Label("Share")
+			Popover(anchor, open, PopoverProps{}, func(panel ui.Element) { ui.Text("Invite people") })
+			ui.ButtonBase().Style(s.Width(80), s.Height(32)).Label("Other")
+		})
+	}), 400, 300)
+
+	tt.Key(0, ui.KeyTab)
+	tt.KeyPress(0, ui.KeySpace)
+	tt.Frame()
+	if open.Peek() {
+		t.Fatal("KeySpace toggled popover on KeyPress, want KeyRelease")
+	}
+	tt.KeyRelease(0, ui.KeySpace)
+	tt.Advance(time.Second)
+	if !open.Peek() {
+		t.Fatal("KeySpace release did not open popover")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+
+	// Blur while Space is held must cancel pending Space release toggle.
+	tt.KeyPress(0, ui.KeySpace)
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	tt.KeyRelease(0, ui.KeySpace)
+	tt.Advance(time.Second)
+	if open.Peek() {
+		t.Fatal("KeySpace release after blur falsely toggled popover")
+	}
+}
+
+func TestPopoverKeyboardActivationPreservesAnchorOnClickBeforeAndAfter(t *testing.T) {
+	for _, key := range []struct {
+		name string
+		code ui.Key
+	}{
+		{name: "Enter", code: ui.KeyEnter},
+		{name: "Space", code: ui.KeySpace},
+	} {
+		t.Run(key.name, func(t *testing.T) {
+			openBefore := ui.NewSignal(false)
+			openAfter := ui.NewSignal(false)
+			clicksBefore, clicksAfter := 0, 0
+			tt := testkit.NewTester(t, testkit.Centered(func() {
+				ui.Row().Style(s.Gap(16)).Children(func() {
+					a := ui.ButtonBase().Style(s.Padding(6, 12)).OnClick(func() { clicksBefore++ }).Children(func() {
+						ui.Text("Before")
+					})
+					Popover(a, openBefore, PopoverProps{}, func(panel ui.Element) { ui.Text("PopBefore") })
+
+					b := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() {
+						ui.Text("After")
+					})
+					Popover(b, openAfter, PopoverProps{}, func(panel ui.Element) { ui.Text("PopAfter") })
+					b.OnClick(func() { clicksAfter++ })
+				})
+			}), 400, 300)
+
+			tt.Key(0, ui.KeyTab)
+			tt.Key(0, key.code)
+			tt.Advance(time.Second)
+			if clicksBefore != 1 || !openBefore.Peek() {
+				t.Fatalf("before (%s): clicks=%d open=%v, want 1 and true", key.name, clicksBefore, openBefore.Peek())
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+
+			tt.Key(0, ui.KeyTab)
+			tt.Key(0, key.code)
+			tt.Advance(time.Second)
+			if clicksAfter != 1 || !openAfter.Peek() {
+				t.Fatalf("after (%s): clicks=%d open=%v, want 1 and true", key.name, clicksAfter, openAfter.Peek())
+			}
+		})
+	}
+}

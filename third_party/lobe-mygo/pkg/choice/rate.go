@@ -80,11 +80,11 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 		s.Align(s.Center),
 		s.NoShrink(true),
 		s.AlignSelf(s.Start),
+		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 	)
 	if p.Disabled {
-		root.Disabled(true).Style(s.Cursor(s.CursorNotAllowed), s.Opacity(0.5))
-	} else {
-		root.Style(s.Cursor(s.CursorPointer))
+		root.Disabled(true)
 	}
 	root.Range(0, float64(count), func() float64 { return value.Get() }).Step(step)
 

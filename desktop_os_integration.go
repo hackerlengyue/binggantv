@@ -1195,6 +1195,15 @@ func uniqueDroppedFiles(paths []string) []droppedFile {
 	return filterDroppedFiles(context.Background(), paths, os.Stat)
 }
 
+func isRejectedDropPath(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return true
+	}
+	// Check before Clean, which can collapse the leading double slash.
+	sharePath := stripWindowsExtendedPrefix(path)
+	return strings.HasPrefix(sharePath, `\\`) || strings.HasPrefix(filepath.ToSlash(sharePath), "//")
+}
+
 func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (os.FileInfo, error)) []droppedFile {
 	seen := make(map[string]struct{}, len(paths))
 	var files []droppedFile
@@ -1202,12 +1211,7 @@ func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (
 		if ctx.Err() != nil {
 			return nil
 		}
-		if strings.TrimSpace(path) == "" {
-			continue
-		}
-		// Check before Clean, which can collapse the leading double slash.
-		sharePath := stripWindowsExtendedPrefix(path)
-		if strings.HasPrefix(sharePath, `\\`) || strings.HasPrefix(filepath.ToSlash(sharePath), "//") {
+		if isRejectedDropPath(path) {
 			continue
 		}
 		path = filepath.Clean(path)
@@ -1232,8 +1236,9 @@ func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (
 }
 
 type dropPlaybackSnapshot struct {
-	intentGen uint64
-	loadReqID uint64
+	intentGen  uint64
+	loadReqID  uint64
+	storeEpoch uint64
 }
 
 func (a *app) isVideoDropFresh(snap dropPlaybackSnapshot) bool {
@@ -1243,30 +1248,73 @@ func (a *app) isVideoDropFresh(snap dropPlaybackSnapshot) bool {
 	return a.playbackIntentGen.Load() == snap.intentGen && a.player.loadReqID == snap.loadReqID
 }
 
+func hasNonEmptyDropPath(paths []string) bool {
+	for _, path := range paths {
+		if strings.TrimSpace(path) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func unsupportedDropNotice(lang string, scope windowScope) string {
+	if scope == winScopePlayer {
+		return i18n.T(lang, "拖入导入失败：") +
+			i18n.T(lang, "本地视频") + " / " +
+			i18n.T(lang, "M3U 播放列表") + " / " +
+			i18n.T(lang, "字幕文件 (SRT / WebVTT / ASS)")
+	}
+	return i18n.T(lang, "拖入导入失败：") +
+		i18n.T(lang, "M3U 播放列表") + " / " +
+		i18n.T(lang, "本地视频")
+}
+
 func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, route func(context.Context, []droppedFile, dropPlaybackSnapshot)) {
+	if !hasNonEmptyDropPath(paths) {
+		return
+	}
 	// A later media drop owns playback even while its own metadata is pending.
+	// Reject UNC/network-share and empty paths before advancing playbackIntentGen
+	// so a rejected drop never cancels pending video playback.
 	hasVideo := false
 	hasPlaylist := false
 	for _, path := range paths {
-		switch classifyDroppedFile(path) {
+		if isRejectedDropPath(path) {
+			continue
+		}
+		switch classifyDroppedFile(filepath.Clean(path)) {
 		case droppedFileVideo:
 			hasVideo = true
 		case droppedFilePlaylist:
 			hasPlaylist = true
 		}
 	}
-	if hasVideo || (hasPlaylist && scope != winScopeQuick && m.app.launchFileCancel != nil) {
+	if hasVideo || (hasPlaylist && m.app.launchFileCancel != nil) {
 		m.app.noteLaunchIntent()
 	}
 	snap := dropPlaybackSnapshot{
-		intentGen: m.app.playbackIntentGen.Load(),
-		loadReqID: m.app.player.loadReqID,
+		intentGen:  m.app.playbackIntentGen.Load(),
+		loadReqID:  m.app.player.loadReqID,
+		storeEpoch: m.app.storeEpoch.Load(),
 	}
 	ctx := m.dropContext(scope)
 	apply := func(files []droppedFile) {
-		if ctx.Err() == nil && !m.app.isShuttingDown() {
-			route(ctx, files, snap)
+		if ctx.Err() != nil || m.app.isShuttingDown() {
+			return
 		}
+		if m.app.storeRestorePending.Load() || m.app.storeEpoch.Load() != snap.storeEpoch {
+			filtered := make([]droppedFile, 0, len(files))
+			for _, f := range files {
+				if f.kind != droppedFilePlaylist {
+					filtered = append(filtered, f)
+				}
+			}
+			if len(filtered) == 0 {
+				return
+			}
+			files = filtered
+		}
+		route(ctx, files, snap)
 	}
 	if !m.app.hasDispatcher() {
 		apply(uniqueDroppedFiles(paths))
@@ -1277,7 +1325,7 @@ func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, rout
 	paths = slices.Clone(paths)
 	runFileMetadata(ctx, func() {
 		files := filterDroppedFiles(ctx, paths, os.Stat)
-		if len(files) != 0 && ctx.Err() == nil {
+		if ctx.Err() == nil {
 			m.app.dispatchUI(0, func() { apply(files) })
 		}
 	})
@@ -1305,11 +1353,18 @@ func buildDroppedLocalVideoChannel(path string, language ...string) (model.Chann
 }
 
 func importDroppedPlaylist(a *app, path string, winGen uint64) {
+	importDroppedPlaylistForEpoch(a, path, winGen, a.storeEpoch.Load())
+}
+
+func importDroppedPlaylistForEpoch(a *app, path string, winGen uint64, expectedEpoch uint64) {
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+		return
+	}
 	if droppedPlaylistImporter != nil {
 		droppedPlaylistImporter(a, path, winGen)
 		return
 	}
-	a.importDroppedFileAsync(path, winGen)
+	a.importDroppedFileForEpochAsync(path, winGen, expectedEpoch)
 }
 
 func openDroppedLocalVideo(a *app, ch model.Channel, playlist []model.Channel, idx int) {
@@ -1354,16 +1409,22 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []droppedFile, winGen uint64, snap dropPlaybackSnapshot) {
 	var recent []string
 	var videos []model.Channel
+	playlists := 0
 	for _, file := range files {
 		switch file.kind {
 		case droppedFilePlaylist:
-			importDroppedPlaylist(m.app, file.path, winGen)
+			playlists++
+			importDroppedPlaylistForEpoch(m.app, file.path, winGen, snap.storeEpoch)
 		case droppedFileVideo:
 			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
 				recent = append(recent, cleanPath)
 				videos = append(videos, ch)
 			}
 		}
+	}
+	if playlists == 0 && len(videos) == 0 {
+		m.app.setNoticeFor(winScopeMain, unsupportedDropNotice(m.app.settings.language, winScopeMain), true)
+		return
 	}
 	if len(videos) > 0 {
 		if m.app.isVideoDropFresh(snap) {
@@ -1407,6 +1468,10 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 			playlists = append(playlists, file.path)
 		}
 	}
+	if len(videos) == 0 && len(subtitles) == 0 && len(playlists) == 0 {
+		m.app.setNoticeFor(winScopePlayer, unsupportedDropNotice(m.app.settings.language, winScopePlayer), true)
+		return
+	}
 	// A subtitle-only drop still belongs to the playback request it landed on.
 	canLoadSubtitle := m.app.player.loadReqID == snap.loadReqID && m.app.player.sessionActive && m.app.player.channel != nil
 	if len(videos) > 0 {
@@ -1425,18 +1490,21 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 	if len(subtitles) > 0 && canLoadSubtitle {
 		loadDroppedSubtitle(m.app, subtitles[0], m.app.player.loadReqID)
 	}
-	if len(playlists) > 0 {
+	if len(playlists) > 0 && !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
 		openDroppedMainWindow(m)
-		winGen := m.app.currentMainWinGen()
-		for _, p := range playlists {
-			importDroppedPlaylist(m.app, p, winGen)
+		if !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
+			winGen := m.app.currentMainWinGen()
+			for _, p := range playlists {
+				importDroppedPlaylistForEpoch(m.app, p, winGen, snap.storeEpoch)
+			}
 		}
 	}
 	m.app.recordRecentFiles(ctx, recent, winScopePlayer)
 }
 
-// handleQuickPlayWindowFileDrop routes local video files dropped onto the
-// Quick Play window straight into the player.
+// handleQuickPlayWindowFileDrop routes files dropped onto the Quick Play
+// window: local videos open in the player and playlists open the Main window
+// and import asynchronously.
 func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
 		return
@@ -1445,22 +1513,40 @@ func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 }
 
 func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
-	var recent []string
-	var videos []model.Channel
+	var (
+		recent    []string
+		videos    []model.Channel
+		playlists []string
+	)
 	for _, file := range files {
-		if file.kind != droppedFileVideo {
-			continue
+		switch file.kind {
+		case droppedFileVideo:
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
+				recent = append(recent, cleanPath)
+				videos = append(videos, ch)
+			}
+		case droppedFilePlaylist:
+			playlists = append(playlists, file.path)
 		}
-		if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
-			recent = append(recent, cleanPath)
-			videos = append(videos, ch)
-		}
+	}
+	if len(videos) == 0 && len(playlists) == 0 {
+		m.app.setNoticeFor(winScopeQuick, unsupportedDropNotice(m.app.settings.language, winScopeQuick), true)
+		return
 	}
 	if len(videos) > 0 {
 		if m.app.isVideoDropFresh(snap) {
 			openDroppedLocalVideo(m.app, videos[0], videos, 0)
 		} else {
 			recent = nil
+		}
+	}
+	if len(playlists) > 0 && !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
+		openDroppedMainWindow(m)
+		if !m.app.storeRestorePending.Load() && m.app.storeEpoch.Load() == snap.storeEpoch {
+			winGen := m.app.currentMainWinGen()
+			for _, p := range playlists {
+				importDroppedPlaylistForEpoch(m.app, p, winGen, snap.storeEpoch)
+			}
 		}
 	}
 	m.app.recordRecentFiles(ctx, recent, winScopeQuick)

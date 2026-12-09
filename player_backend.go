@@ -126,6 +126,8 @@ func appleOpenRequestFromBackend(req player.BackendOpenRequest) appleplayer.Open
 		LoopFile:              req.LoopFile,
 		ABLoopA:               req.ABLoopA,
 		ABLoopB:               req.ABLoopB,
+		LiveStream:            req.LiveStream,
+		LowMemoryProfile:      req.LowMemoryProfile,
 	}
 	if len(req.Headers) > 0 {
 		out.Headers = make(map[string]string, len(req.Headers))

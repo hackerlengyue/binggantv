@@ -240,7 +240,15 @@ func applyLiveAudioDelay(surf nativePlayerSurface, offsetMs int, homePodMode boo
 	if homePodMode {
 		effectiveMs -= player.HomePodAudioDelayCompensationMs
 	}
-	if surf == nil || strings.EqualFold(strings.TrimSpace(surf.Snapshot().ActiveEngine), player.EngineAVPlayer) {
+	if surf == nil {
+		return false, effectiveMs
+	}
+	activeEngine := strings.TrimSpace(surf.Snapshot().ActiveEngine)
+	if surf.BackendKind() == backendKindAppleplayer {
+		if effectiveMs != 0 && !strings.EqualFold(activeEngine, player.EngineKSPlayer) {
+			return false, effectiveMs
+		}
+	} else if strings.EqualFold(activeEngine, player.EngineAVPlayer) {
 		return false, effectiveMs
 	}
 	surf.SetAudioDelayMs(effectiveMs)

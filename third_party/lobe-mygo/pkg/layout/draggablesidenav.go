@@ -345,6 +345,7 @@ func sideNavHandle(p DraggableSideNavProps, expanded *ui.Signal[bool], rootHover
 		}
 		return l10n.TextOf(c, "sideNavExpand")
 	})
+	b.Expanded(expanded.Get)
 	b.OnHover(handleHover.Set)
 	b.OnClick(func() { expanded.Set(!expanded.Peek()) })
 
@@ -354,6 +355,7 @@ func sideNavHandle(p DraggableSideNavProps, expanded *ui.Signal[bool], rootHover
 		}
 		return 0
 	}, sideNavFade)
+	b.PassThrough(func() bool { return visible.Get() == 0 && !b.FocusVisible() })
 	b.Style(s.Opacity(visible.Get))
 
 	turn := ui.AnimateTo(func() float32 {
@@ -368,6 +370,6 @@ func sideNavHandle(p DraggableSideNavProps, expanded *ui.Signal[bool], rootHover
 		icon = lucide.ChevronRight()
 	}
 	b.Children(func() {
-		ui.Icon(icon).Style(s.FontSize(16), s.Rotate(turn.Get))
+		ui.Icon(icon).IgnoreInput(true).Style(s.FontSize(16), s.Rotate(turn.Get))
 	})
 }

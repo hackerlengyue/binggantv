@@ -174,6 +174,70 @@ func TestListCollapseMovesRowsAlongTheWay(t *testing.T) {
 	}
 }
 
+func TestListCurrentItemTruncatedTooltipAndRTLActions(t *testing.T) {
+	longLabel := "Extremely Long Navigation Item Label That Should Truncate"
+	active := ui.NewSignal("a")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(160), s.Padding(8)).Children(func() {
+			List(ListProps{
+				Active: active.Get,
+				Items: []ListItem{
+					{
+						Key:        "a",
+						Label:      longLabel,
+						ShowAction: true,
+						Avatar: func() {
+							ui.Box().Label("lead").Style(s.Width(16), s.Height(16))
+						},
+						Actions: func() {
+							ui.ButtonBase().Label("Act").Style(s.Width(20), s.Height(20))
+						},
+					},
+					{Key: "b", Label: "Second"},
+				},
+			})
+		})
+	}, 200, 140)
+
+	// Active row exposes aria-current="true" (CurrentItem).
+	if info, ok := tt.AccessByRole(ui.RoleButton, longLabel); !ok || info.Current != ui.CurrentItem {
+		t.Errorf("active row Current = %v (ok=%v), want CurrentItem", info.Current, ok)
+	}
+	active.Set("b")
+	tt.Frame()
+	if info, ok := tt.AccessByRole(ui.RoleButton, longLabel); !ok || info.Current != ui.CurrentNone {
+		t.Errorf("inactive row Current = %v (ok=%v), want CurrentNone", info.Current, ok)
+	}
+	if info, ok := tt.AccessByRole(ui.RoleButton, "Second"); !ok || info.Current != ui.CurrentItem {
+		t.Errorf("newly active row Current = %v (ok=%v), want CurrentItem", info.Current, ok)
+	}
+
+	// Truncated label shows tooltip on hover.
+	lbl, ok := tt.Find(longLabel)
+	if !ok {
+		t.Fatal("longLabel not found")
+	}
+	tt.MoveTo(lbl.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); !ok {
+		t.Errorf("expected TooltipTruncated tooltip for list item label")
+	}
+
+	// In RTL, Actions sit at the inline-end (left) edge and do not overlap the leading avatar (right).
+	tt.SetDirection(ui.RightToLeft)
+	tt.Frame()
+	lead, ok1 := tt.Find("lead")
+	act, ok2 := tt.Find("Act")
+	if !ok1 || !ok2 {
+		t.Fatalf("lead (%v) or Act (%v) not found in RTL", ok1, ok2)
+	}
+	if act.X+act.W > lead.X {
+		t.Errorf("RTL actions %+v overlap or sit to the right of leading avatar %+v", act, lead)
+	}
+}
+
 func abs32(v float32) float32 {
 	if v < 0 {
 		return -v

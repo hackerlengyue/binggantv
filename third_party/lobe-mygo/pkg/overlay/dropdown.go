@@ -195,7 +195,7 @@ func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) 
 		}
 	})
 	item.Children(func() {
-		ui.Row().Style(s.Grow(1)).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 			ui.Show(func() bool { return icon.Get() != nil }, func() {
 				ui.DynamicOn(icon.Get, func(svg *ui.SVG) {
 					if svg == nil {
@@ -217,7 +217,7 @@ func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) 
 					)
 				})
 			})
-			ui.Text(label).Style(s.Grow(1), s.SingleLine(true))
+			ui.Text(label).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			ui.Show(func() bool { return extra.Get() != "" }, func() {
 				ui.Text(extra).Style(
 					s.Font("monospace"),

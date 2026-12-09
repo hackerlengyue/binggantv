@@ -384,8 +384,8 @@ func TestStalkerRawPageByteAccountingAndSharedMediaBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchPaginatedMediaRaw page 1: %v", err)
 	}
-	if len(raw) != 1 || pageCalls.Load() != 1 {
-		t.Fatalf("byte budget did not bound pagination: items=%d requests=%d", len(raw), pageCalls.Load())
+	if len(raw.items) != 1 || pageCalls.Load() != 1 || !raw.incomplete {
+		t.Fatalf("byte budget did not bound pagination: items=%d requests=%d incomplete=%v", len(raw.items), pageCalls.Load(), raw.incomplete)
 	}
 	// The same budget is cumulative across related requests (e.g. nested season
 	// queries): an exhausted budget must issue no further request.
@@ -393,8 +393,8 @@ func TestStalkerRawPageByteAccountingAndSharedMediaBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchPaginatedMediaRaw second call: %v", err)
 	}
-	if len(rawAgain) != 0 || pageCalls.Load() != 1 {
-		t.Fatalf("shared budget was reset between requests: items=%d requests=%d", len(rawAgain), pageCalls.Load())
+	if len(rawAgain.items) != 0 || pageCalls.Load() != 1 || !rawAgain.incomplete {
+		t.Fatalf("shared budget was reset between requests: items=%d requests=%d incomplete=%v", len(rawAgain.items), pageCalls.Load(), rawAgain.incomplete)
 	}
 }
 
@@ -934,4 +934,324 @@ func TestStalkerCatalogRejectsBlankPagesAndAcceptsValidEmptyJSON(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStalkerEmptyPageBeforeAdvertisedTotalMarksIncomplete(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-early-empty"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_categories":
+			_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Movies"}]}`))
+		case "get_ordered_list":
+			switch {
+			case q.Get("type") == "vod":
+				if q.Get("p") == "1" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[{"id":"101","name":"Only Movie","category_id":"1","cmd":"ffmpeg http://127.0.0.1/v/101.mp4"}]}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[]}}`))
+			case q.Get("type") == "series" && q.Get("movie_id") == "":
+				if q.Get("p") == "1" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[{"id":"201","name":"Only Series","category_id":"1"}]}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[]}}`))
+			case q.Get("type") == "series" && q.Get("season_id") == "":
+				if q.Get("p") == "1" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":2,"data":[{"id":"s1","name":"Season 1","season_number":1,"is_season":true},{"id":"s2","name":"Season 2","season_number":2,"is_season":true}]}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":2,"data":[]}}`))
+			case q.Get("season_id") == "s1":
+				_, _ = w.Write([]byte(`{"js":{"total_items":1,"max_page_items":2,"data":[{"id":"e1","name":"Ep 1","series_number":"1","cmd":"ffmpeg http://127.0.0.1/s1/e1.mp4"}]}}`))
+			case q.Get("season_id") == "s2":
+				if q.Get("p") == "1" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[{"id":"e2","name":"Ep 1","series_number":"1","cmd":"ffmpeg http://127.0.0.1/s2/e1.mp4"}]}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":1,"data":[]}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &model.Config{
+		ID:        "stalker-early-empty",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: srv.URL + "/c",
+		Password:  "00:1A:79:11:22:33",
+	}
+
+	vodRes, err := FetchStalkerVOD(t.Context(), srv.Client(), cfg)
+	if err != nil {
+		t.Fatalf("FetchStalkerVOD error: %v", err)
+	}
+	if !vodRes.Incomplete || vodRes.TotalCount != 3 || len(vodRes.Items) != 1 {
+		t.Fatalf("FetchStalkerVOD Incomplete=%v TotalCount=%d len(Items)=%d, want true, 3, 1", vodRes.Incomplete, vodRes.TotalCount, len(vodRes.Items))
+	}
+
+	seriesRes, err := FetchStalkerSeries(t.Context(), srv.Client(), cfg)
+	if err != nil {
+		t.Fatalf("FetchStalkerSeries error: %v", err)
+	}
+	if !seriesRes.Incomplete || seriesRes.TotalCount != 3 || len(seriesRes.Items) != 1 {
+		t.Fatalf("FetchStalkerSeries Incomplete=%v TotalCount=%d len(Items)=%d, want true, 3, 1", seriesRes.Incomplete, seriesRes.TotalCount, len(seriesRes.Items))
+	}
+
+	infoRes, err := FetchStalkerSeriesInfo(t.Context(), srv.Client(), cfg, SeriesItem{SeriesID: "201", Name: "Only Series"})
+	if err != nil {
+		t.Fatalf("FetchStalkerSeriesInfo error: %v", err)
+	}
+	if !infoRes.Incomplete || infoRes.SeasonsIncomplete || len(infoRes.Seasons) != 2 {
+		t.Fatalf("FetchStalkerSeriesInfo Incomplete=%v SeasonsIncomplete=%v len(Seasons)=%d, want true, false, 2",
+			infoRes.Incomplete, infoRes.SeasonsIncomplete, len(infoRes.Seasons))
+	}
+	if infoRes.Seasons[0].Incomplete || len(infoRes.Seasons[0].Episodes) != 1 {
+		t.Fatalf("Season 1 Incomplete=%v len(Episodes)=%d, want false, 1", infoRes.Seasons[0].Incomplete, len(infoRes.Seasons[0].Episodes))
+	}
+	if !infoRes.Seasons[1].Incomplete || infoRes.Seasons[1].TotalCount != 3 || len(infoRes.Seasons[1].Episodes) != 1 {
+		t.Fatalf("Season 2 Incomplete=%v TotalCount=%d len(Episodes)=%d, want true, 3, 1",
+			infoRes.Seasons[1].Incomplete, infoRes.Seasons[1].TotalCount, len(infoRes.Seasons[1].Episodes))
+	}
+}
+
+func TestStalkerShortPageBeforeAdvertisedTotalPreservesPartialResults(t *testing.T) {
+	t.Run("short_page_1_stops_before_blank_page_2", func(t *testing.T) {
+		var page2Hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("action") {
+			case "handshake":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-short-page"}}`))
+			case "get_profile":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_categories":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Movies"}]}`))
+			case "get_ordered_list":
+				if q.Get("p") != "1" {
+					page2Hits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case q.Get("type") == "vod":
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":2,"data":[{"id":"101","name":"Short VOD","category_id":"1","cmd":"ffmpeg http://127.0.0.1/v/101.mp4"}]}}`))
+				case q.Get("type") == "series" && q.Get("movie_id") == "":
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":2,"data":[{"id":"201","name":"Short Series","category_id":"1"}]}}`))
+				case q.Get("type") == "series" && q.Get("season_id") == "":
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":2,"data":[{"id":"s1","name":"Season 1","season_number":1,"is_season":true}]}}`))
+				case q.Get("season_id") == "s1":
+					_, _ = w.Write([]byte(`{"js":{"total_items":3,"max_page_items":2,"data":[{"id":"e1","name":"Ep 1","series_number":"1","cmd":"ffmpeg http://127.0.0.1/s1/e1.mp4"}]}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &model.Config{
+			ID:        "stalker-short-page-1",
+			Type:      model.ConfigTypeStalker,
+			RemoteURL: srv.URL + "/c",
+			Password:  "00:1A:79:11:22:33",
+		}
+
+		vodRes, err := FetchStalkerVOD(t.Context(), srv.Client(), cfg)
+		if err != nil {
+			t.Fatalf("FetchStalkerVOD error: %v", err)
+		}
+		if !vodRes.Incomplete || vodRes.TotalCount != 3 || len(vodRes.Items) != 1 {
+			t.Fatalf("FetchStalkerVOD Incomplete=%v TotalCount=%d len(Items)=%d, want true, 3, 1",
+				vodRes.Incomplete, vodRes.TotalCount, len(vodRes.Items))
+		}
+
+		seriesRes, err := FetchStalkerSeries(t.Context(), srv.Client(), cfg)
+		if err != nil {
+			t.Fatalf("FetchStalkerSeries error: %v", err)
+		}
+		if !seriesRes.Incomplete || seriesRes.TotalCount != 3 || len(seriesRes.Items) != 1 {
+			t.Fatalf("FetchStalkerSeries Incomplete=%v TotalCount=%d len(Items)=%d, want true, 3, 1",
+				seriesRes.Incomplete, seriesRes.TotalCount, len(seriesRes.Items))
+		}
+
+		infoRes, err := FetchStalkerSeriesInfo(t.Context(), srv.Client(), cfg, SeriesItem{SeriesID: "201", Name: "Short Series"})
+		if err != nil {
+			t.Fatalf("FetchStalkerSeriesInfo error: %v", err)
+		}
+		if !infoRes.Incomplete || !infoRes.SeasonsIncomplete || infoRes.TotalCount != 3 || len(infoRes.Seasons) != 1 {
+			t.Fatalf("FetchStalkerSeriesInfo Incomplete=%v SeasonsIncomplete=%v TotalCount=%d len(Seasons)=%d, want true, true, 3, 1",
+				infoRes.Incomplete, infoRes.SeasonsIncomplete, infoRes.TotalCount, len(infoRes.Seasons))
+		}
+		if !infoRes.Seasons[0].Incomplete || infoRes.Seasons[0].TotalCount != 3 || len(infoRes.Seasons[0].Episodes) != 1 {
+			t.Fatalf("Season 1 Incomplete=%v TotalCount=%d len(Episodes)=%d, want true, 3, 1",
+				infoRes.Seasons[0].Incomplete, infoRes.Seasons[0].TotalCount, len(infoRes.Seasons[0].Episodes))
+		}
+		if got := page2Hits.Load(); got != 0 {
+			t.Fatalf("page > 1 requested %d times after short page 1, want 0", got)
+		}
+	})
+
+	t.Run("full_page_1_then_short_page_2_stops_before_blank_page_3", func(t *testing.T) {
+		var page3Hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("action") {
+			case "handshake":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-short-page2"}}`))
+			case "get_profile":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_categories":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Movies"}]}`))
+			case "get_ordered_list":
+				switch q.Get("p") {
+				case "1":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"js":{"total_items":4,"max_page_items":2,"data":[
+						{"id":"101","name":"M1","category_id":"1","cmd":"ffmpeg http://127.0.0.1/v/101.mp4"},
+						{"id":"102","name":"M2","category_id":"1","cmd":"ffmpeg http://127.0.0.1/v/102.mp4"}
+					]}}`))
+				case "2":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"js":{"total_items":4,"max_page_items":2,"data":[
+						{"id":"103","name":"M3","category_id":"1","cmd":"ffmpeg http://127.0.0.1/v/103.mp4"}
+					]}}`))
+				default:
+					page3Hits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &model.Config{
+			ID:        "stalker-short-page-2",
+			Type:      model.ConfigTypeStalker,
+			RemoteURL: srv.URL + "/c",
+			Password:  "00:1A:79:11:22:33",
+		}
+		vodRes, err := FetchStalkerVOD(t.Context(), srv.Client(), cfg)
+		if err != nil {
+			t.Fatalf("FetchStalkerVOD error: %v", err)
+		}
+		if !vodRes.Incomplete || vodRes.TotalCount != 4 || len(vodRes.Items) != 3 {
+			t.Fatalf("FetchStalkerVOD Incomplete=%v TotalCount=%d len(Items)=%d, want true, 4, 3",
+				vodRes.Incomplete, vodRes.TotalCount, len(vodRes.Items))
+		}
+		if got := page3Hits.Load(); got != 0 {
+			t.Fatalf("page > 2 requested %d times after short page 2, want 0", got)
+		}
+	})
+}
+
+func TestStalkerNestedEpisodeFailureDistinguishesSeasonFromSeasonListTruncation(t *testing.T) {
+	t.Run("known_season_with_embedded_episode_marks_season_incomplete_only", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-embed-fail"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				if q.Get("season_id") == "" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":10,"data":[
+						{"id":"s1-embed","name":"Season 1","season_number":1,"cmd":"ffmpeg http://127.0.0.1/s1/ep.mp4","series":[1]},
+						{"id":"s1-more","name":"Season 1","season_number":1,"is_season":true}
+					]}}`))
+					return
+				}
+				http.Error(w, "upstream failure", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &model.Config{
+			ID:        "stalker-embed-nested-fail",
+			Type:      model.ConfigTypeStalker,
+			RemoteURL: srv.URL + "/c",
+			Password:  "00:1A:79:11:22:33",
+		}
+		infoRes, err := FetchStalkerSeriesInfo(t.Context(), srv.Client(), cfg, SeriesItem{SeriesID: "500", Name: "Hybrid Season Show"})
+		if err != nil {
+			t.Fatalf("FetchStalkerSeriesInfo error: %v", err)
+		}
+		if !infoRes.Incomplete || infoRes.SeasonsIncomplete {
+			t.Fatalf("Incomplete=%v SeasonsIncomplete=%v, want Incomplete=true SeasonsIncomplete=false",
+				infoRes.Incomplete, infoRes.SeasonsIncomplete)
+		}
+		if len(infoRes.Seasons) != 1 || !infoRes.Seasons[0].Incomplete || len(infoRes.Seasons[0].Episodes) != 1 {
+			t.Fatalf("Seasons=%+v, want 1 season with Incomplete=true and 1 embedded episode", infoRes.Seasons)
+		}
+	})
+
+	t.Run("known_season_with_zero_embedded_episodes_marks_seasons_incomplete_when_omitted", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-dropped-season"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				switch q.Get("season_id") {
+				case "":
+					_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":10,"data":[
+						{"id":"s1","name":"Season 1","season_number":1,"is_season":true},
+						{"id":"s2","name":"Season 2","season_number":2,"is_season":true}
+					]}}`))
+				case "s1":
+					_, _ = w.Write([]byte(`{"js":{"total_items":1,"max_page_items":10,"data":[
+						{"id":"e1","name":"S1E1","series_number":"1","cmd":"ffmpeg http://127.0.0.1/s1/e1.mp4"}
+					]}}`))
+				default:
+					http.Error(w, "season 2 broken", http.StatusInternalServerError)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &model.Config{
+			ID:        "stalker-zero-embed-nested-fail",
+			Type:      model.ConfigTypeStalker,
+			RemoteURL: srv.URL + "/c",
+			Password:  "00:1A:79:11:22:33",
+		}
+		infoRes, err := FetchStalkerSeriesInfo(t.Context(), srv.Client(), cfg, SeriesItem{SeriesID: "501", Name: "Dropped Season Show"})
+		if err != nil {
+			t.Fatalf("FetchStalkerSeriesInfo error: %v", err)
+		}
+		if !infoRes.Incomplete || !infoRes.SeasonsIncomplete {
+			t.Fatalf("Incomplete=%v SeasonsIncomplete=%v, want Incomplete=true SeasonsIncomplete=true",
+				infoRes.Incomplete, infoRes.SeasonsIncomplete)
+		}
+		if len(infoRes.Seasons) != 1 || infoRes.Seasons[0].SeasonNumber != 1 || infoRes.Seasons[0].Incomplete {
+			t.Fatalf("Seasons=%+v, want only complete Season 1 retained", infoRes.Seasons)
+		}
+	})
 }

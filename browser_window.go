@@ -284,6 +284,7 @@ type browserWindowState struct {
 	uaPopoverOpen    bool
 	darwinDefaultUA  string
 	windowsDefaultUA string
+	defaultUA        string
 
 	prefsLoaded     bool
 	prefsLoading    bool
@@ -1517,8 +1518,14 @@ func (st *browserWindowState) recordBrowserDrainUA(req browserDrainRequest, ua s
 	defer st.mu.Unlock()
 	if st.browserDrainCurrentLocked(req) {
 		req.tab.userAgent = ua
+		trimmed := strings.TrimSpace(ua)
 		if windows && st.windowsDefaultUA == "" {
-			st.windowsDefaultUA = strings.TrimSpace(ua)
+			st.windowsDefaultUA = trimmed
+		}
+		if st.defaultUA == "" && trimmed != "" {
+			if eff, _ := st.effectiveTabUALocked(req.tab); eff == "" {
+				st.defaultUA = trimmed
+			}
 		}
 	}
 }
@@ -2549,6 +2556,8 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 			tab.userAgent = ua
 		}
 		st.mu.Unlock()
+	} else if effectivePreset == browser.UAPresetDefault {
+		st.cacheDefaultUA(tab, wv, gen)
 	}
 	a.bindBrowserWebView(st, tab, wv, gen)
 	if runtime.GOOS == "windows" {
@@ -4317,6 +4326,9 @@ func (st *browserWindowState) applyNativeBrowserUA(ua, defaultSuffix string, set
 			if st.darwinDefaultUA == "" {
 				st.darwinDefaultUA = ua
 			}
+			if st.defaultUA == "" && ua != "" {
+				st.defaultUA = ua
+			}
 			ua = st.darwinDefaultUA
 			st.mu.Unlock()
 		}
@@ -4341,6 +4353,44 @@ func (st *browserWindowState) captureWindowsDefaultUA(tab *browserTab, wv *mygo.
 	if st.windowsDefaultUA == "" && tab.uaGen == uaGen && st.viewCurrentLocked(tab, wv, viewGen) {
 		st.windowsDefaultUA = ua
 	}
+	if st.defaultUA == "" && ua != "" && tab.uaGen == uaGen && st.viewCurrentLocked(tab, wv, viewGen) {
+		st.defaultUA = ua
+	}
+}
+
+// cacheDefaultUA snapshots the WebView's factory default User-Agent once per
+// browserWindowState when no custom UA override is active, so reactive UI
+// closures never invoke synchronous native Page().UserAgent() queries on every
+// uaRev tick.
+func (st *browserWindowState) cacheDefaultUA(tab *browserTab, wv *mygo.WebView, viewGen uint64) {
+	if st == nil || !browserViewIsLive(wv) {
+		return
+	}
+	st.mu.Lock()
+	if st.defaultUA != "" {
+		st.mu.Unlock()
+		return
+	}
+	if tab != nil {
+		if ua, _ := st.effectiveTabUALocked(tab); ua != "" {
+			st.mu.Unlock()
+			return
+		}
+		if viewGen != 0 && !st.viewCurrentLocked(tab, wv, viewGen) {
+			st.mu.Unlock()
+			return
+		}
+	}
+	st.mu.Unlock()
+	ua := strings.TrimSpace(browserUserAgentOf(wv))
+	if ua == "" {
+		return
+	}
+	st.mu.Lock()
+	if st.defaultUA == "" {
+		st.defaultUA = ua
+	}
+	st.mu.Unlock()
 }
 
 func (st *browserWindowState) windowsBrowserUA(requested string) (ua string, recreate bool) {
@@ -4528,16 +4578,27 @@ func (a *app) browserToggleUAPopover(st *browserWindowState, tab *browserTab) {
 	st.mu.Lock()
 	opening := !st.uaPopoverOpen
 	st.uaPopoverOpen = opening
+	var bw *mygo.Window
+	var wv *mygo.WebView
+	var viewGen uint64
 	if opening {
 		st.historyClearConfirm = false
 		st.resetBrowserUADraftLocked(tab)
+		bw = st.hostWin
+		if st.defaultUA == "" && tab != nil {
+			wv, viewGen = tab.webView, tab.viewGen
+		}
 	}
 	st.mu.Unlock()
+	if opening && wv != nil {
+		st.cacheDefaultUA(tab, wv, viewGen)
+	}
 	if rt := st.mountedUI(); rt != nil {
 		rt.setUASession(st)
 	}
 	st.publishBrowser(changeBrowserPage)
 	if opening {
+		browserSurfaceFocus(bw)
 		a.retryBrowserPrefs(st)
 	}
 }
@@ -5033,10 +5094,16 @@ func (a *app) browserToggleHistoryDrawer(st *browserWindowState) {
 	if st == nil {
 		return
 	}
+	st.mu.Lock()
 	opening := !st.showHistory
-	st.setShowHistory(opening)
 	if opening {
 		st.historyFocusPending = true
+	}
+	bw := st.hostWin
+	st.mu.Unlock()
+	st.setShowHistory(opening)
+	if opening {
+		browserSurfaceFocus(bw)
 		a.retryBrowserPrefs(st)
 		a.ensureBrowserHistory(st)
 	}
@@ -5052,6 +5119,7 @@ func (a *app) browserChannelFromStream(stream browser.SniffedStream) model.Chann
 
 func browserChannelForStream(stream browser.SniffedStream, tr func(string) string) model.Channel {
 	referer, audio := stream.PlaybackContext()
+	origin := stream.PlaybackOrigin()
 	ch := model.Channel{
 		model.KeyName:          browserStreamName(stream, tr),
 		model.KeyURL:           stream.URL,
@@ -5065,6 +5133,13 @@ func browserChannelForStream(stream browser.SniffedStream, tr func(string) strin
 	}
 	if referer != "" {
 		ch[model.KeyHTTPReferrer] = referer
+	}
+	if origin != "" {
+		if existing := strings.TrimSpace(ch[model.KeyHTTPHeader]); existing != "" {
+			ch[model.KeyHTTPHeader] = existing + "\nOrigin: " + origin
+		} else {
+			ch[model.KeyHTTPHeader] = "Origin: " + origin
+		}
 	}
 	if stream.MediaID != "" {
 		ch[model.KeyMediaID] = stream.MediaID
@@ -5081,6 +5156,9 @@ func browserChannelForStream(stream browser.SniffedStream, tr func(string) strin
 	}
 	if audio != "" {
 		ch[model.KeyIsFusion], ch[model.KeyFusionVideo], ch[model.KeyFusionAudio] = "1", stream.URL, audio
+		if origin != "" {
+			ch["http-audio-origin"] = origin
+		}
 	}
 	ch.EnsureKey()
 	return ch
@@ -8168,25 +8246,26 @@ func (rt *browserUI) renderToolbarFor(id string) {
 				TitleText: tr("主页"), ActiveWhen: onStartPage,
 			}, staticBool(false)).OnClick(func() { rt.app.browserNavigateHome(st, tab) })
 
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(0, 4)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Padding(0, 4)).Children(func() {
 				in := field.Input(tabUI.address, field.InputProps{
 					Variant: field.InputOutlined, Size: theme.Middle,
 					PlaceholderText: tr("输入网址或搜索内容"), Prefix: lucide.Search(),
 				})
 				in.Label(tr("地址栏"))
-				in.Style(s.Width(s.Fill))
+				in.Style(s.Width(s.Fill), s.Padding(0, 22, 0, 0))
 				rt.addressEl = in
 				st.mu.Lock()
 				addressFocused := st.addressFocus == tab.id
-				if addressFocused {
-					st.addressFocus = ""
-				}
 				st.mu.Unlock()
 				if addressFocused {
 					in.AutoFocus()
 					in.SetTextSelection(0, math.MaxInt)
 				}
+				focusFromPointer := false
+				selectAllOnRelease := false
 				in.OnChange(func() {
+					focusFromPointer = false
+					selectAllOnRelease = false
 					st.mu.Lock()
 					tab.addressInput = tabUI.address.Peek()
 					st.mu.Unlock()
@@ -8199,8 +8278,43 @@ func (rt *browserUI) renderToolbarFor(id string) {
 						st.addressFocus = ""
 					}
 					st.mu.Unlock()
+					if focused {
+						// Only arm click-select-all when focus arrived via a pointer press
+						// on an unfocused address bar (not via Cmd+L, Tab, or AutoFocus).
+						focusFromPointer = !in.FocusVisible()
+						selectAllOnRelease = false
+						if tabUI.address.Peek() != "" {
+							in.SetTextSelection(0, math.MaxInt)
+						}
+					} else {
+						focusFromPointer = false
+						selectAllOnRelease = false
+					}
+				})
+				in.OnPointer(func(ev ui.PointerEvent) {
+					switch ev.Kind {
+					case ui.PointerPress:
+						if ev.Button == 0 && ev.Clicks == 1 && focusFromPointer {
+							selectAllOnRelease = true
+						} else {
+							selectAllOnRelease = false
+						}
+						focusFromPointer = false
+					case ui.PointerRelease:
+						if ev.Button == 0 && selectAllOnRelease {
+							selectAllOnRelease = false
+							if start, end := in.TextSelection(); start == end && tabUI.address.Peek() != "" {
+								in.SetTextSelection(0, math.MaxInt)
+							}
+						}
+					case ui.PointerCancel:
+						focusFromPointer = false
+						selectAllOnRelease = false
+					}
 				})
 				in.OnSubmit(func() {
+					focusFromPointer = false
+					selectAllOnRelease = false
 					st.mu.Lock()
 					tab.addressInput = tabUI.address.Peek()
 					st.mu.Unlock()
@@ -8208,6 +8322,8 @@ func (rt *browserUI) renderToolbarFor(id string) {
 					rt.blurBrowserAddress(tab)
 				})
 				in.OnShortcut(0, ui.KeyEscape, func() {
+					focusFromPointer = false
+					selectAllOnRelease = false
 					if ui.Current().ShortcutRepeated() || rt.app.browserEscape(st) {
 						return
 					}
@@ -8216,6 +8332,38 @@ func (rt *browserUI) renderToolbarFor(id string) {
 					st.mu.Unlock()
 					setSignal(tabUI.address, tab.url)
 					rt.blurBrowserAddress(tab)
+				})
+				ui.Show(func() bool { return in.Focused() && tabUI.address.Get() != "" }, func() {
+					clearBtn := ui.ButtonBase().Key("bw-address-clear")
+					clearBtn.TabStop(false).KeepFocus()
+					clearBtn.Label(tr("清空"))
+					clearBtn.Style(
+						s.Position(s.Absolute), s.Right(12), s.Top(0), s.Bottom(0),
+						s.Width(20), s.Align(s.Center), s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(
+								s.TextColor(tk.TextTertiary),
+								s.Hover(s.TextColor(tk.TextSecondary)),
+							)
+						}),
+					)
+					clearBtn.OnClick(func() {
+						focusFromPointer = false
+						selectAllOnRelease = false
+						if !in.FocusWithin() {
+							in.Focus()
+						}
+						if in.Focused() {
+							in.ReplaceText(0, math.MaxInt, "")
+						} else {
+							setSignal(tabUI.address, "")
+						}
+						st.mu.Lock()
+						tab.addressInput = ""
+						st.mu.Unlock()
+					})
+					clearBtn.Children(func() { ui.Icon(lucide.CircleX()).Style(s.FontSize(14)) })
 				})
 			})
 
@@ -8623,7 +8771,7 @@ func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
 			bg, border := browserCardSurface(tk, hovered.Get(), pressed.Get())
 			return s.Of(s.Background(bg), s.BorderColor(border))
 		}),
-	).Label(preset.Name)
+	).Label(rt.tr(preset.Name))
 	tile.OnHover(func(in bool) { hovered.Set(in) })
 	tile.OnPress(func(down bool) { pressed.Set(down) })
 	tile.Children(func() {
@@ -8649,7 +8797,7 @@ func (rt *browserUI) renderPresetTile(preset browser.PresetSite) {
 				})
 			}
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Text(preset.Name).Style(s.FontSize(14), s.FontWeight(600), s.SingleLine(true),
+				ui.Text(rt.tr(preset.Name)).Style(s.FontSize(14), s.FontWeight(600), s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
 				ui.Text(browserHostOf(preset.URL)).Style(s.FontSize(11.5), s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
@@ -8928,11 +9076,6 @@ func (rt *browserUI) renderHistoryDrawer() {
 				st.historyQuery = historyQuery.Peek()
 				st.mu.Unlock()
 				rt.refreshHistoryItems()
-			})
-			search.OnShortcut(0, ui.KeyEscape, func() {
-				if !ui.Current().ShortcutRepeated() {
-					rt.app.browserEscapeOrStop(st)
-				}
 			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -9634,19 +9777,18 @@ func (rt *browserUI) effectiveUAString() string {
 		st.mu.Unlock()
 		return ua
 	}
-	darwinDefault := st.darwinDefaultUA
-	var wv *mygo.WebView
-	if tab != nil {
-		wv = tab.webView
+	cached := st.defaultUA
+	if cached == "" && runtime.GOOS == "darwin" {
+		cached = st.darwinDefaultUA
+	}
+	if cached == "" && runtime.GOOS == "windows" {
+		cached = st.windowsDefaultUA
+	}
+	if cached == "" && tab != nil {
+		cached = strings.TrimSpace(tab.userAgent)
 	}
 	st.mu.Unlock()
-	if wv != nil && !wv.IsDestroyed() {
-		ua = browserUserAgentOf(wv)
-	}
-	if ua == "" && runtime.GOOS == "darwin" {
-		ua = darwinDefault
-	}
-	return ua
+	return cached
 }
 
 func (rt *browserUI) renderUAPopoverBody() {
@@ -9827,6 +9969,7 @@ func (rt *browserUI) renderUAOption(opt browser.UAPresetSpec, draftPreset func()
 			st.uaDraftPreset = browser.UAPresetCustom
 			st.uaDraftErr = ""
 			st.mu.Unlock()
+			browserSurfaceFocus(st.hostWindow())
 			return
 		}
 		_ = rt.app.browserApplyUserAgent(st, tab, opt.ID, "", rt.uaDraftTabOnly.Peek())

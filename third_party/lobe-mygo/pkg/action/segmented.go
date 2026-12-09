@@ -70,7 +70,6 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 		s.Padding(segmentInset),
 		s.Gap(segmentGap),
 		s.Align(s.Center),
-		s.NoShrink(true),
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			attrs := []s.Attr{s.Radius(tk.BorderRadiusLG), s.BorderWidth(1)}
 			if p.Variant == SegmentedOutlined {
@@ -82,13 +81,26 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 		}),
 	)
 	if p.Block {
-		track.Style(s.AlignSelf(s.Stretch))
+		track.Style(
+			s.NoShrink(false),
+			s.Width(s.Fill),
+			s.MinWidth(0),
+			s.MaxWidth(s.Percent(100)),
+			s.Shrink(1),
+			s.Overflow(s.Clip),
+		)
+	} else {
+		track.Style(s.NoShrink(true))
 	}
 
 	slides := ui.AnimateTo(func() float32 {
 		return float32(segmentIndex(selected, len(options)))
 	}, segmentSlide)
 
+	segPadding := padding
+	if p.Block {
+		segPadding = min(padding, 4)
+	}
 	sizes := make([]ui.Reader[ui.Size], len(options))
 	track.Children(func() {
 		for i, option := range options {
@@ -97,12 +109,13 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 			seg := parts.Segment()
 			seg.Style(
 				s.Height(height),
-				s.PaddingX(padding),
+				s.PaddingX(segPadding),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.FontSize(fontSize),
 				s.FontWeight(s.Medium),
 				s.Cursor(s.CursorPointer),
+				s.Disabled(s.Cursor(s.CursorNotAllowed)),
 				ui.Animate(&ui.Transition{Animation: segmentPress, Colors: true, Pose: true}),
 				theme.Style(func(tk *theme.Tokens) s.Attr {
 					return s.Of(
@@ -115,15 +128,16 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 				}),
 			)
 			if p.Block {
-				seg.Style(s.Grow(1), s.Basis(0))
+				seg.Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.Clip))
 			}
+			seg.TooltipTruncated()
 			sizes[i] = seg.Size()
 			seg.Children(func() {
 				if p.LabelAt != nil {
-					ui.Text(func() string { return p.LabelAt(idx) }).Style(s.SingleLine(true))
+					ui.Text(func() string { return p.LabelAt(idx) }).Style(s.SingleLine(true), s.MinWidth(0))
 					return
 				}
-				ui.Text(opt).Style(s.SingleLine(true))
+				ui.Text(opt).Style(s.SingleLine(true), s.MinWidth(0))
 			})
 		}
 		if len(options) > 0 {

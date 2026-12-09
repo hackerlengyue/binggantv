@@ -272,10 +272,14 @@ func progressText(p ProgressProps, pct float32) string {
 }
 
 func progressCircle(pct func() float32, shown *ui.Animated, fill func(*theme.Tokens) s.Color, p ProgressProps) ui.Element {
-	c := ui.Current()
+	// The tokens of the theme around the circle, read live: a theme.Scope's as its status and
+	// accent colors change, or the window's. The reader resolves the scope exactly even in a
+	// window not drawn active, where TokensFor cannot tell the scope's dimmed copy from the
+	// window's.
+	tokens := theme.TokensReader()
 	d := map[theme.Size]float32{theme.Small: 20, theme.Middle: 40, theme.Large: 72}[p.Size]
 	stroke := map[theme.Size]float32{theme.Small: 2, theme.Middle: 3, theme.Large: 4}[p.Size]
-	color := ui.NewMemo(func() s.Color { return fill(theme.TokensOf(c)) })
+	color := ui.NewMemo(func() s.Color { return fill(tokens.Get()) })
 	buildCircle := func() ui.Element {
 		root := ui.Row().Role(ui.RoleProgress).Range(0, 100, func() float64 {
 			return float64(pct())
@@ -290,7 +294,7 @@ func progressCircle(pct func() float32, shown *ui.Animated, fill func(*theme.Tok
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
 		)
 		root.Draw(func(pt *ui.Painter, r ui.Rect) {
-			tk := theme.TokensFor(pt.Theme())
+			tk := tokens.Peek()
 			frac := shown.Peek() / 100
 			cx, cy, rad := r.X+r.W/2, r.Y+r.H/2, d/2-stroke
 			var ring ui.Path

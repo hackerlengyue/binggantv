@@ -7,6 +7,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -170,5 +171,66 @@ func TestTextAreaGrowsWithLines(t *testing.T) {
 	}
 	if after.Bounds.H <= before {
 		t.Errorf("textarea stayed %v tall after four lines (was %v)", after.Bounds.H, before)
+	}
+}
+
+func TestInputOuterChromeFocusesInput(t *testing.T) {
+	value := ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Gap(8)).Children(func() {
+			Input(value, InputProps{
+				Prefix: lucide.Search(),
+				Suffix: lucide.Check(),
+			}).Label("Name")
+			ui.Button("Elsewhere")
+		})
+	}, inputWidth, 160)
+
+	info, ok := tt.AccessByRole(ui.RoleTextField, "Name")
+	if !ok {
+		t.Fatal("no text field named Name")
+	}
+	cy := info.Bounds.Y + info.Bounds.H/2
+
+	// Clicking the prefix icon area to the left of the text field focuses the input.
+	tt.ClickAt(ui.Point{X: info.Bounds.X - 12, Y: cy})
+	tt.Frame()
+	if !tt.Focused("Name") {
+		t.Fatal("clicking Input prefix icon did not focus the text input")
+	}
+
+	// Move focus away, then click the suffix/right padding area.
+	if err := tt.Click("Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.Focused("Name") {
+		t.Fatal("Elsewhere did not take focus away")
+	}
+	tt.ClickAt(ui.Point{X: info.Bounds.X + info.Bounds.W + 12, Y: cy})
+	tt.Frame()
+	if !tt.Focused("Name") {
+		t.Fatal("clicking Input suffix/padding area did not focus the text input")
+	}
+}
+
+func TestInputOuterChromeRespectsDisabled(t *testing.T) {
+	value := ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Input(value, InputProps{Prefix: lucide.Search()}).Label("Name").Disabled(true)
+		})
+	}, inputWidth, 140)
+
+	info, ok := tt.AccessByRole(ui.RoleTextField, "Name")
+	if !ok {
+		t.Fatal("no text field named Name")
+	}
+	tt.ClickAt(ui.Point{X: info.Bounds.X - 12, Y: info.Bounds.Y + info.Bounds.H/2})
+	tt.Frame()
+	if tt.Focused("Name") {
+		t.Fatal("clicking outer chrome focused a disabled Input")
 	}
 }

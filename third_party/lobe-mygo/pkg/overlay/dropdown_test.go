@@ -189,3 +189,37 @@ func TestDropdownMenuRightToLeftMirrorsItsRows(t *testing.T) {
 		t.Errorf("extra at %+v (shown %v), want flush with the row's end %v", extra, ok, dup.Bounds.X+12)
 	}
 }
+
+func TestDropdownMenuTruncatedLabelDoesNotInterceptEscape(t *testing.T) {
+	longLabel := "Extremely Long Dropdown Menu Action Label That Overflows Narrow Panel"
+	open := ui.NewSignal(true)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			DropdownMenu(open, DropdownMenuProps{
+				Items: []MenuItem{{Key: "long", Label: longLabel}},
+			}, func(tr ui.Element) {
+				tr.Style(s.Padding(6, 12)).Children(func() { ui.Text("Menu") })
+			})
+		})
+	}), 160, 200)
+	tt.Advance(time.Second)
+	r, ok := tt.Find(longLabel)
+	if !ok {
+		t.Fatalf("longLabel not found; texts %q", tt.Texts())
+	}
+	tt.MoveTo(r.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); ok {
+		t.Errorf("unexpected tooltip on clipped dropdown item; access=%+v", tt.AccessAll())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if open.Peek() {
+		t.Fatalf("single Escape while hovering clipped dropdown item did not close menu; texts=%q", tt.Texts())
+	}
+	if tt.HasText(longLabel) {
+		t.Fatalf("dropdown item still visible after single Escape; texts=%q", tt.Texts())
+	}
+}

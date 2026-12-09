@@ -973,3 +973,83 @@ func TestSubtitleTrackOptionsTogglesVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestSWTonemapMonitorContinuousPersistence(t *testing.T) {
+	base := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+
+	t.Run("working graph with slow filter startup survives rapid PQ burst", func(t *testing.T) {
+		var mon swTonemapMonitor
+		for i := 0; i < 10; i++ {
+			now := base.Add(time.Duration(i*40) * time.Millisecond)
+			pos := float64(i) * 0.04
+			if mon.observe(now, true, "pq", pos, true) {
+				t.Fatalf("poll %d at %dms (pos=%.2f) falsely tripped unsupported during startup burst", i+1, i*40, pos)
+			}
+		}
+		if mon.rawHDRPolls != 10 {
+			t.Fatalf("rawHDRPolls = %d, want 10", mon.rawHDRPolls)
+		}
+		// Filtered SDR output arrives -> resets timer without disabling monitoring.
+		if mon.observe(base.Add(450*time.Millisecond), true, "bt.1886", 0.45, true) {
+			t.Fatal("SDR output gamma tripped unsupported")
+		}
+		if mon.rawHDRPolls != 0 || !mon.rawHDRSince.IsZero() {
+			t.Fatalf("expected SDR output to reset monitor, got polls=%d since=%v", mon.rawHDRPolls, mon.rawHDRSince)
+		}
+	})
+
+	t.Run("SDR to HLG broken graph detects raw HLG after draining SDR frames", func(t *testing.T) {
+		var mon swTonemapMonitor
+		// 3 polls while old SDR frame is still draining during SDR -> HLG transition.
+		for i := 0; i < 3; i++ {
+			now := base.Add(time.Duration(i*50) * time.Millisecond)
+			if mon.observe(now, true, "bt.1886", 4.0+float64(i)*0.05, true) {
+				t.Fatalf("draining SDR poll %d tripped unsupported", i+1)
+			}
+		}
+		// Raw HLG arrives and persists past the pos+elapsed grace window.
+		start := base.Add(200 * time.Millisecond)
+		if mon.observe(start, true, "hlg", 4.20, true) {
+			t.Fatal("first raw HLG poll tripped unsupported too early")
+		}
+		if mon.observe(start.Add(300*time.Millisecond), true, "hlg", 4.50, true) {
+			t.Fatal("raw HLG at 300ms tripped unsupported too early")
+		}
+		if mon.observe(start.Add(550*time.Millisecond), true, "hlg", 4.75, true) {
+			t.Fatal("raw HLG before 600ms elapsed tripped unsupported too early")
+		}
+		if !mon.observe(start.Add(750*time.Millisecond), true, "hlg", 4.95, true) {
+			t.Fatal("raw HLG persisting 750ms with +0.75s playback did not trip unsupported")
+		}
+	})
+
+	t.Run("wall clock fallback triggers without time-pos", func(t *testing.T) {
+		var mon swTonemapMonitor
+		if mon.observe(base, true, "pq", 0, false) {
+			t.Fatal("first poll without time-pos tripped unsupported")
+		}
+		if mon.observe(base.Add(1400*time.Millisecond), true, "pq", 0, false) {
+			t.Fatal("poll before 1500ms wall-clock grace tripped unsupported")
+		}
+		if !mon.observe(base.Add(1500*time.Millisecond), true, "pq", 0, false) {
+			t.Fatal("poll at 1500ms wall-clock grace did not trip unsupported")
+		}
+	})
+
+	t.Run("pause resets raw HDR timer", func(t *testing.T) {
+		var mon swTonemapMonitor
+		if mon.observe(base, true, "pq", 1.0, true) {
+			t.Fatal("first poll tripped unsupported")
+		}
+		if mon.observe(base.Add(500*time.Millisecond), false, "pq", 1.0, true) {
+			t.Fatal("paused poll tripped unsupported")
+		}
+		if !mon.rawHDRSince.IsZero() || mon.rawHDRPolls != 0 {
+			t.Fatalf("paused poll did not reset monitor: polls=%d since=%v", mon.rawHDRPolls, mon.rawHDRSince)
+		}
+		// Resuming 5 seconds later starts a fresh grace window.
+		if mon.observe(base.Add(5*time.Second), true, "pq", 1.0, true) {
+			t.Fatal("first poll after resume tripped unsupported")
+		}
+	})
+}

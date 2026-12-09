@@ -18,6 +18,8 @@ type SliderProps struct {
 	Step float64
 	// Disabled grays the slider out and keeps it from moving.
 	Disabled bool
+	// DisabledWhen, when non-nil, dynamically disables the slider in place of Disabled.
+	DisabledWhen func() bool
 }
 
 const (
@@ -41,14 +43,18 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	} else {
 		sl = ui.SliderBase(value, lo, hi)
 	}
+	tokens := theme.TokensReader()
 	sl.Style(
 		s.Height(20),
 		s.PaddingX(thumbW/2),
 		s.Width(s.Fill),
 		s.Cursor(s.CursorPointer),
-	)
-	if p.Disabled {
-		sl.Disabled(true).Style(s.Cursor(s.CursorNotAllowed))
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
+	).DimDisabled(false)
+	if p.DisabledWhen != nil {
+		sl.Disabled(p.DisabledWhen)
+	} else if p.Disabled {
+		sl.Disabled(true)
 	}
 	var dir *ui.Signal[bool]
 	sl.Children(func() { dir = rtl.Track() })
@@ -56,8 +62,14 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	hovered, pressed := ui.NewSignal(false), ui.NewSignal(false)
 	sl.OnHover(hovered.Set)
 	sl.OnPress(pressed.Set)
+	disabledProp := func() bool {
+		if p.DisabledWhen != nil {
+			return p.DisabledWhen()
+		}
+		return p.Disabled
+	}
 	ring := ui.AnimateTo(func() float32 {
-		if !p.Disabled && (hovered.Get() || pressed.Get()) {
+		if !disabledProp() && (hovered.Get() || pressed.Get()) {
 			return 1
 		}
 		return 0
@@ -69,6 +81,7 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 		value.Get()
 		ring.Get()
 		dir.Get()
+		_ = tokens.Get()
 		sl.Repaint()
 	})
 
@@ -80,9 +93,10 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	}
 
 	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
-		tk := theme.TokensFor(pt.Theme())
+		tk := tokens.Peek()
+		disabled := pt.Disabled()
 		fill := tk.Primary
-		if p.Disabled {
+		if disabled {
 			fill = tk.TextQuaternary
 		}
 		track, ringColor, gap := tk.FillSecondary, tk.PrimaryBorder, tk.BgContainer
@@ -103,7 +117,7 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 			pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: x - x0, H: 4}, fill, 2)
 		}
 		thumb := ui.Rect{X: x - thumbW/2, Y: cy - thumbH/2, W: thumbW, H: thumbH}
-		if ring := ring.Peek(); ring > 0 {
+		if ring := ring.Peek(); ring > 0 && !disabled {
 			o := 2 * ring
 			pt.Fill(ui.Rect{X: thumb.X - o, Y: thumb.Y - o, W: thumb.W + 2*o, H: thumb.H + 2*o}, ringColor, thumbW/2+o)
 		} else {

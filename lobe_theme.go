@@ -29,21 +29,97 @@ const kankanWindowsTraditionalChineseFont = "Segoe UI, Microsoft YaHei UI, Micro
 
 // kankanLobeTheme configures Lobe MyGo's authentic light and dark design tokens once for the app lifetime.
 // A second Config is registered for Windows Traditional Chinese, where the font fallback must differ.
+// Derived theme pairs are cached once via theme.DeriveTheme so theme.Scope preserves full Lobe
+// token provenance and live Light <-> Dark reactivity without per-frame allocations.
+type kankanDerivedThemePair struct {
+	light *ui.Theme
+	dark  *ui.Theme
+}
+
+func (p kankanDerivedThemePair) theme(dark bool) *ui.Theme {
+	if dark {
+		return p.dark
+	}
+	return p.light
+}
+
 var (
-	kankanLobeTheme          = buildKankanLobeTheme("")
-	kankanLobeThemeWinZhHant = buildKankanLobeTheme(kankanWindowsTraditionalChineseFont)
+	kankanLobeTheme                         = buildKankanLobeTheme("")
+	kankanLobeThemeWinZhHant                = buildKankanLobeTheme(kankanWindowsTraditionalChineseFont)
+	kankanSidebarLobeTheme                  = buildKankanSidebarThemePair(kankanLobeTheme)
+	kankanSidebarLobeThemeWinZhHant         = buildKankanSidebarThemePair(kankanLobeThemeWinZhHant)
+	kankanTransparentSelectionTheme         = buildKankanTransparentSelectionThemePair(kankanLobeTheme)
+	kankanTransparentSelectionThemeWinZhHant = buildKankanTransparentSelectionThemePair(kankanLobeThemeWinZhHant)
 )
+
+func buildKankanSidebarThemePair(base *theme.Config) kankanDerivedThemePair {
+	derive := func(dark bool) *ui.Theme {
+		return theme.DeriveTheme(base.Theme(dark), func(th *ui.Theme, tk *theme.Tokens) {
+			th.Accent = tk.Fill
+			th.AccentHover = tk.Fill
+			th.AccentPressed = tk.Fill
+			th.AccentText = tk.TextHeading
+			th.InactiveAccent = tk.FillSecondary
+			th.SurfacePressed = tk.FillSecondary
+		})
+	}
+	return kankanDerivedThemePair{
+		light: derive(false),
+		dark:  derive(true),
+	}
+}
+
+func kankanSidebarThemeFor(base *ui.Theme) *ui.Theme {
+	pair := kankanSidebarLobeTheme
+	if base != nil && base.Font == kankanWindowsTraditionalChineseFont {
+		pair = kankanSidebarLobeThemeWinZhHant
+	}
+	return pair.theme(base != nil && base.Dark)
+}
+
+func mutateTransparentSelectionTheme(th *ui.Theme, _ *theme.Tokens) {
+	th.Accent = s.Transparent
+	th.InactiveAccent = s.RGBA(1, 0, 0, 0)
+	th.SurfaceHover = s.Transparent
+	th.SurfacePressed = s.Transparent
+	th.Border = s.Transparent
+}
+
+func buildKankanTransparentSelectionThemePair(base *theme.Config) kankanDerivedThemePair {
+	return kankanDerivedThemePair{
+		light: theme.DeriveTheme(base.Theme(false), mutateTransparentSelectionTheme),
+		dark:  theme.DeriveTheme(base.Theme(true), mutateTransparentSelectionTheme),
+	}
+}
+
+func kankanTransparentSelectionThemeFor(base *ui.Theme) *ui.Theme {
+	if base == nil {
+		return nil
+	}
+	switch base {
+	case kankanLobeTheme.Theme(false):
+		return kankanTransparentSelectionTheme.light
+	case kankanLobeTheme.Theme(true):
+		return kankanTransparentSelectionTheme.dark
+	case kankanLobeThemeWinZhHant.Theme(false):
+		return kankanTransparentSelectionThemeWinZhHant.light
+	case kankanLobeThemeWinZhHant.Theme(true):
+		return kankanTransparentSelectionThemeWinZhHant.dark
+	default:
+		return theme.DeriveTheme(base, mutateTransparentSelectionTheme)
+	}
+}
 
 func buildKankanLobeTheme(font string) *theme.Config {
 	light := *theme.Light()
 	dark := *theme.Dark()
 	cfg := theme.NewConfig(light, dark)
 	// Override the default yellow selection tint in place (preserving *ui.Theme
-	// pointer identity for theme.TokensOf) so text selection remains legible in
+	// pointer identity for theme.TokensFor) so text selection remains legible in
 	// both light and dark modes.
 	cfg.Theme(false).Selection = light.Info.Alpha(0.24)
 	cfg.Theme(true).Selection = dark.Info.Alpha(0.38)
-	// Set the font on the registered *ui.Theme itself, so theme.TokensOf keeps
+	// Set the font on the registered *ui.Theme itself, so theme.TokensFor keeps
 	// resolving this Config's tokens by pointer identity.
 	if font != "" {
 		cfg.Theme(false).Font = font
@@ -211,11 +287,6 @@ func applyAPTVTheme(w *windowSignals, forceDark bool) {
 	}, func(dir ui.Direction, _ ui.Direction) {
 		c.Root().Direction(dir)
 	})
-}
-
-// lobeTokens returns the Lobe tokens of the window's current theme.
-func lobeTokens() *theme.Tokens {
-	return theme.Of()
 }
 
 // lobeLangDirection resolves the reading direction of a UI language setting: a
@@ -395,18 +466,27 @@ func lobeToolbarSearch(query *ui.Signal[string], placeholder, label, clearLabel,
 			in.Placeholder(placeholder)
 			in.Label(label)
 			in.FocusRing(false)
+			c := ui.Current()
+			in.OnKey(func(ev ui.KeyEvent) bool {
+				if ev.Key == ui.KeyEscape && ev.Mods == 0 && !in.Composing() && query.Peek() != "" && in.Focused() && c.FocusTakesText() {
+					query.Set("")
+					in.SetChanged()
+					return true
+				}
+				return false
+			})
 			in.Style(
 				s.Grow(1),
 				s.MinWidth(0),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.PlaceholderColor(tk.TextPlaceholder) }),
 			)
-			c := ui.Current()
 			resolvedClearLabel := clearLabel
 			if resolvedClearLabel == nil {
 				resolvedClearLabel = func() string { return i18n.T(c.Locale(), "清除") }
 			}
 			ui.Show(func() bool { return query.Get() != "" }, func() {
 				clear := ui.ButtonBase()
+				clear.TabStop(false).KeepFocus()
 				clear.Label(resolvedClearLabel)
 				clear.Style(
 					s.Width(16),
@@ -441,6 +521,11 @@ func lobeToolbarSearch(query *ui.Signal[string], placeholder, label, clearLabel,
 					})
 				})
 			})
+		})
+		root.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && in != nil && !in.FocusWithin() {
+				in.Focus()
+			}
 		})
 		if registerShortcut && shortKey != nil {
 			ui.DynamicOn(func() string { return shortKey() }, func(keys string) {
@@ -560,12 +645,13 @@ func lobeNumberInputSized(value *ui.Signal[float64], minVal, maxVal, step float6
 	var in ui.Element
 	lobeFieldColumn(width, disabled).Children(func() {
 		in = field.InputNumber(value, field.InputNumberProps{
-			Min:      minVal,
-			Max:      maxVal,
-			Step:     step,
-			Variant:  field.InputOutlined,
-			Size:     theme.Middle,
-			OnChange: onChange,
+			Min:          minVal,
+			Max:          maxVal,
+			Step:         step,
+			Variant:      field.InputOutlined,
+			Size:         theme.Middle,
+			DisabledWhen: disabled,
+			OnChange:     onChange,
 		})
 	})
 	if in.Valid() && disabled != nil {

@@ -57,6 +57,7 @@ func FetchStalkerVOD(ctx context.Context, client *http.Client, cfg *model.Config
 	if err != nil {
 		return nil, err
 	}
+	defer sc.guardedCache.closeIdle()
 	res, err := sc.FetchVOD(ctx)
 	if err == nil {
 		sc.SyncConfigMeta(cfg)
@@ -72,6 +73,7 @@ func FetchStalkerSeries(ctx context.Context, client *http.Client, cfg *model.Con
 	if err != nil {
 		return nil, err
 	}
+	defer sc.guardedCache.closeIdle()
 	res, err := sc.FetchSeries(ctx)
 	if err == nil {
 		sc.SyncConfigMeta(cfg)
@@ -87,6 +89,7 @@ func FetchStalkerSeriesInfo(ctx context.Context, client *http.Client, cfg *model
 	if err != nil {
 		return nil, err
 	}
+	defer sc.guardedCache.closeIdle()
 	res, err := sc.FetchSeriesInfo(ctx, item)
 	if err == nil {
 		sc.SyncConfigMeta(cfg)
@@ -121,6 +124,7 @@ func (s *StalkerClient) CreateLinkForMedia(ctx context.Context, cmd, mediaType, 
 		return "", &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "Stalker 请求已取消", Err: err}
 	}
 	defer s.releaseOp()
+	defer s.guardedCache.closeIdle()
 
 	requestLink := func(endpoint, reqType string) (string, error) {
 		query := fmt.Sprintf("?action=create_link&type=%s&cmd=%s&JsHttpRequest=1-xml", reqType, url.QueryEscape(cmd))
@@ -550,11 +554,17 @@ func (b *stalkerMediaBudget) exhausted() bool {
 	return b.entriesLeft <= 0 || b.bytesLeft <= 0
 }
 
+type stalkerPaginatedMedia struct {
+	items      []stdjson.RawMessage
+	incomplete bool
+	totalCount int
+}
+
 // fetchPaginatedMediaRaw pages through a Stalker ordered list. Every page draws
 // from budget, which callers may share across related requests (series details
 // fetch both the season list and each nested season); a nil budget starts a
 // fresh per-call allowance.
-func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget) ([]stdjson.RawMessage, error) {
+func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget) (stalkerPaginatedMedia, error) {
 	catalogCtx := context.WithValue(ctx, stalkerCatalogContextKey{}, true)
 	if budget == nil {
 		budget = newStalkerMediaBudget()
@@ -570,6 +580,7 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 	var total, pageSize int64
 	var repeatedPages int
 	restarted := false
+	completed := false
 
 	for pageNum := 1; pageNum <= maxPages; pageNum++ {
 		if budget.exhausted() {
@@ -610,7 +621,7 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 		if ctx.Err() != nil {
 			// A canceled/deadline-bound context must surface as such instead of
 			// restarting pagination on whatever session the retry left behind.
-			return nil, ctx.Err()
+			return stalkerPaginatedMedia{}, ctx.Err()
 		}
 		if pageNum > 1 && s.sessionGen != beforeGen {
 			// The page request renegotiated the session mid-pagination, so the
@@ -620,7 +631,7 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 			// (for example [101, 202]); discard the partial result and page the
 			// recovered session from the start, once.
 			if restarted {
-				return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表在会话重建后仍不完整"}
+				return stalkerPaginatedMedia{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表在会话重建后仍不完整"}
 			}
 			restarted = true
 			all = nil
@@ -631,7 +642,7 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return stalkerPaginatedMedia{}, err
 		}
 
 		addedOnPage := 0
@@ -666,14 +677,27 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 		}
 
 		if total > 0 && int64(len(all)) >= total {
+			completed = true
 			break
 		}
-		if page.entries == 0 || repeatedPages > maxRepeatedPages ||
-			(total == 0 && pageSize > 0 && int64(page.entries) < pageSize) {
+		if page.entries == 0 || (pageSize > 0 && int64(page.entries) < pageSize) {
+			completed = total == 0 || int64(len(all)) >= total
+			break
+		}
+		if repeatedPages > maxRepeatedPages {
+			completed = total == 0 || int64(len(all)) >= total
 			break
 		}
 	}
-	return all, nil
+	var totalCount int
+	if total > 0 && total <= int64(int(^uint(0)>>1)) {
+		totalCount = int(total)
+	}
+	return stalkerPaginatedMedia{
+		items:      all,
+		incomplete: !completed,
+		totalCount: totalCount,
+	}, nil
 }
 
 func extractJSONObjectTextField(r *bytes.Reader, dec *jsontext.Decoder, raw []byte, field string) string {
@@ -780,44 +804,44 @@ func decodeStalkerMediaItem(r *bytes.Reader, dec *jsontext.Decoder, raw []byte) 
 
 // fetchStalkerMediaCatalog handles the shared Stalker session setup, category fetch,
 // paginated raw-item fetch, and post-renegotiation category reload for VOD and Series.
-func (s *StalkerClient) fetchStalkerMediaCatalog(ctx context.Context, mediaType, failDetail string) (portalURL, mac string, catMap map[string]string, catOrder []string, rawItems []stdjson.RawMessage, err error) {
+func (s *StalkerClient) fetchStalkerMediaCatalog(ctx context.Context, mediaType, failDetail string) (portalURL, mac string, catMap map[string]string, catOrder []string, paged stalkerPaginatedMedia, err error) {
 	portalURL = strings.TrimSpace(s.PortalURL)
 	mac = normalizeMAC(s.MAC)
 	if mac == "" {
-		return "", "", nil, nil, nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
+		return "", "", nil, nil, stalkerPaginatedMedia{}, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
 	}
 	if _, err := s.ensureSession(ctx); err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+			return "", "", nil, nil, stalkerPaginatedMedia{}, downloadError("stalker", "", err)
 		}
-		return "", "", nil, nil, nil, err
+		return "", "", nil, nil, stalkerPaginatedMedia{}, err
 	}
 
 	catMap, catOrder, err = s.fetchStalkerCategories(ctx, mediaType)
 	if err != nil {
-		return "", "", nil, nil, nil, downloadError("stalker", "", err)
+		return "", "", nil, nil, stalkerPaginatedMedia{}, downloadError("stalker", "", err)
 	}
 	catalogGen := s.sessionGen
-	rawItems, err = s.fetchPaginatedMediaRaw(ctx, "?type="+mediaType+"&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
+	paged, err = s.fetchPaginatedMediaRaw(ctx, "?type="+mediaType+"&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+			return "", "", nil, nil, stalkerPaginatedMedia{}, downloadError("stalker", "", err)
 		}
 		var sourceErr *model.SourceError
 		if errors.As(err, &sourceErr) {
-			return "", "", nil, nil, nil, sourceErr
+			return "", "", nil, nil, stalkerPaginatedMedia{}, sourceErr
 		}
-		return "", "", nil, nil, nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: failDetail, Err: scrubURLError(err)}
+		return "", "", nil, nil, stalkerPaginatedMedia{}, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: failDetail, Err: scrubURLError(err)}
 	}
 	if s.sessionGen != catalogGen {
 		// The item pages detected a stale seeded session and renegotiated it, so
 		// reload the categories before grouping items under the previous session's names.
 		catMap, catOrder, err = s.fetchStalkerCategories(ctx, mediaType)
 		if err != nil {
-			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+			return "", "", nil, nil, stalkerPaginatedMedia{}, downloadError("stalker", "", err)
 		}
 	}
-	return portalURL, mac, catMap, catOrder, rawItems, nil
+	return portalURL, mac, catMap, catOrder, paged, nil
 }
 
 // FetchVOD fetches VOD categories and movies from a Stalker / Ministra portal.
@@ -828,11 +852,13 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		return nil, downloadError("stalker", "Stalker 请求已取消", err)
 	}
 	defer s.releaseOp()
+	defer s.guardedCache.closeIdle()
 
-	portalURL, mac, catMap, catOrder, rawItems, err := s.fetchStalkerMediaCatalog(ctx, "vod", "获取 Stalker 点播列表失败")
+	portalURL, mac, catMap, catOrder, paged, err := s.fetchStalkerMediaCatalog(ctx, "vod", "获取 Stalker 点播列表失败")
 	if err != nil {
 		return nil, err
 	}
+	rawItems := paged.items
 
 	items := make([]model.Channel, 0, len(rawItems))
 	usedCats := make(map[string]struct{})
@@ -897,6 +923,8 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 	return &MediaCatalogResult{
 		Items:      items,
 		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
+		Incomplete: paged.incomplete,
+		TotalCount: paged.totalCount,
 	}, nil
 }
 
@@ -908,11 +936,13 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 		return nil, downloadError("stalker", "Stalker 请求已取消", err)
 	}
 	defer s.releaseOp()
+	defer s.guardedCache.closeIdle()
 
-	portalURL, mac, catMap, catOrder, rawItems, err := s.fetchStalkerMediaCatalog(ctx, "series", "获取 Stalker 剧集列表失败")
+	portalURL, mac, catMap, catOrder, paged, err := s.fetchStalkerMediaCatalog(ctx, "series", "获取 Stalker 剧集列表失败")
 	if err != nil {
 		return nil, err
 	}
+	rawItems := paged.items
 
 	items := make([]SeriesItem, 0, len(rawItems))
 	usedCats := make(map[string]struct{})
@@ -954,6 +984,8 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 	return &SeriesCatalogResult{
 		Items:      items,
 		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
+		Incomplete: paged.incomplete,
+		TotalCount: paged.totalCount,
 	}, nil
 }
 
@@ -976,6 +1008,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		return nil, downloadError("stalker", "Stalker 请求已取消", err)
 	}
 	defer s.releaseOp()
+	defer s.guardedCache.closeIdle()
 
 	portalURL := strings.TrimSpace(s.PortalURL)
 	if portalURL == "" {
@@ -996,7 +1029,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	seasonQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s", url.QueryEscape(seriesID))
-	rawTop, err := s.fetchPaginatedMediaRaw(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget)
+	topPaged, err := s.fetchPaginatedMediaRaw(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
 			return nil, downloadError("stalker", "", err)
@@ -1007,6 +1040,10 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		}
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集详情失败", Err: scrubURLError(err)}
 	}
+	rawTop := topPaged.items
+	seriesIncomplete := topPaged.incomplete
+	seasonsIncomplete := topPaged.incomplete
+	seriesTotalCount := topPaged.totalCount
 
 	item.Name = model.LimitVODMetadata(item.Name)
 	buildEpisode := func(seasonNum, epNum int, epID, title, cmd, seriesArg, cover, plot string, durationMin int64) SeriesEpisode {
@@ -1103,6 +1140,8 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	nestedFetches := 0
+	sawSeasonNode := false
+	flatSeasons := make(map[int]*SeriesSeason)
 	var firstSeasonErr error
 	for idx, raw := range rawTop {
 		node := ojson.ParseBytes(raw)
@@ -1119,6 +1158,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		// Pattern A1: Season object carries an embedded `series: [1, 2, 3, ...]` episode array.
 		seriesArr := node.Get("series")
 		if hasStalkerEpisodeList(seriesArr) {
+			sawSeasonNode = true
 			seasonNum := parseStalkerSeasonNumber(node, idx+1)
 			season := ensureSeason(seasonNum, nodeName, nodeCover)
 			cmd := firstNonEmptyXtream(nodeCmd, item.StalkerCmd)
@@ -1140,13 +1180,27 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 
 		// Pattern A2: Season container requiring a nested `season_id` fetch.
 		isSeason := isTruthyStalkerFlag(node.Get("is_season")) || (nodeCmd == "" && nodeID != "")
-		if isSeason && nodeID != "" && nestedFetches < maxStalkerSeriesSeasons && !budget.exhausted() {
+		if isSeason && nodeID != "" {
+			sawSeasonNode = true
+			if nestedFetches >= maxStalkerSeriesSeasons || budget.exhausted() {
+				seasonNum := parseStalkerSeasonNumber(node, idx+1)
+				if seasonNum <= 0 {
+					seasonNum = 1
+				}
+				if existing, ok := seasonsMap[seasonNum]; ok && len(existing.Episodes) > 0 {
+					existing.Incomplete = true
+				} else {
+					seasonsIncomplete = true
+				}
+				seriesIncomplete = true
+				continue
+			}
 			nestedFetches++
 			seasonNum := parseStalkerSeasonNumber(node, idx+1)
 			season := ensureSeason(seasonNum, nodeName, nodeCover)
 			epQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s&season_id=%s",
 				url.QueryEscape(seriesID), url.QueryEscape(nodeID))
-			rawEps, epErr := s.fetchPaginatedMediaRaw(ctx, epQuery, min(s.mediaPageLimit(), 10), budget)
+			epPaged, epErr := s.fetchPaginatedMediaRaw(ctx, epQuery, min(s.mediaPageLimit(), 10), budget)
 			if epErr != nil {
 				if ctx.Err() != nil || isDownloadTimeout(epErr) || errors.Is(epErr, context.Canceled) {
 					if ctx.Err() != nil {
@@ -1157,9 +1211,18 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 				if firstSeasonErr == nil {
 					firstSeasonErr = epErr
 				}
+				season.Incomplete = true
+				seriesIncomplete = true
 				continue
 			}
-			for epIdx, rawEp := range rawEps {
+			if epPaged.incomplete {
+				season.Incomplete = true
+				seriesIncomplete = true
+			}
+			if epPaged.totalCount > season.TotalCount {
+				season.TotalCount = epPaged.totalCount
+			}
+			for epIdx, rawEp := range epPaged.items {
 				epNode := ojson.ParseBytes(rawEp)
 				epCmd := firstNonEmptyXtream(xtreamText(epNode.Get("cmd")), nodeCmd, item.StalkerCmd)
 				if epCmd == "" {
@@ -1209,6 +1272,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		if nodeCmd != "" {
 			seasonNum := parseStalkerSeasonNumber(node, 1)
 			season := ensureSeason(seasonNum, "", nodeCover)
+			flatSeasons[season.SeasonNumber] = season
 			epNum := parseStalkerEpisodeNumber(node, len(season.Episodes)+1)
 			epStr := xtreamText(node.Get("series_number"))
 			if epStr == "" {
@@ -1223,12 +1287,26 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	if err := ctx.Err(); err != nil {
 		return nil, downloadError("stalker", "Stalker 请求已取消", err)
 	}
+	if topPaged.incomplete && len(flatSeasons) > 0 {
+		for _, flatSeason := range flatSeasons {
+			flatSeason.Incomplete = true
+		}
+		if !sawSeasonNode {
+			seasonsIncomplete = false
+		}
+	}
 	seasonNums := make([]int, 0, len(seasonsMap))
 	for num, sObj := range seasonsMap {
 		if len(sObj.Episodes) == 0 {
+			if sObj.Incomplete {
+				seasonsIncomplete = true
+			}
 			continue
 		}
 		seasonNums = append(seasonNums, num)
+	}
+	if seriesIncomplete && len(seasonNums) == 0 {
+		seasonsIncomplete = true
 	}
 	if len(seasonNums) == 0 && firstSeasonErr != nil {
 		var sourceErr *model.SourceError
@@ -1255,8 +1333,11 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	return &SeriesInfoResult{
-		Series:  item,
-		Seasons: seasons,
+		Series:            item,
+		Seasons:           seasons,
+		Incomplete:        seriesIncomplete,
+		SeasonsIncomplete: seasonsIncomplete,
+		TotalCount:        seriesTotalCount,
 	}, nil
 }
 

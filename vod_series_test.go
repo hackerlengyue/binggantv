@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
@@ -2374,6 +2375,360 @@ func BenchmarkPersistRefreshedStalkerSession(b *testing.B) {
 		a.persistRefreshedStalkerSession(cfg.ID, snap, map[string]string{
 			"endpoint": "http://portal.example.test/stalker_portal/server/load.php",
 			"token":    nextTok,
+		})
+	}
+}
+
+func TestVODCatalogIncompleteHintAndTooltipTruncated(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "vod-ui", Title: "VOD UI", Type: model.ConfigTypeStalker}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeTab = "home"
+	a.activeConfigID = cfg.ID
+	a.vodSeries().activeTab = homeModeVOD
+
+	longTitle := "Extremely Long Movie Title That Definitely Overflows The 172px Poster Card Width"
+	shortTitle := "Short"
+	entry := a.vodCacheEntryFor(cfg)
+	entry.loaded = true
+	entry.incomplete = true
+	entry.totalCount = 500
+	entry.items = []model.Channel{
+		{model.KeyName: longTitle, model.KeyURL: "https://example.test/m1.mp4", model.KeyGroupTitle: "Movies", model.KeyEntryID: "m1"},
+		{model.KeyName: shortTitle, model.KeyURL: "https://example.test/m2.mp4", model.KeyGroupTitle: "Movies", model.KeyEntryID: "m2"},
+	}
+	entry.cats = []string{"Movies"}
+
+	tt := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		w.settings.values = ui.NewSignal(a.settings)
+		mode := ui.NewSignal(homeModeVOD)
+		cards := ui.NewSignal[uint64](0)
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			a.mountVODSeriesModeBar(w, cfg, mode)
+			a.mountVODCatalogPage(w, cfg, cards)
+		})
+	}), 920, 720)
+	tt.Frame()
+
+	wantHint := "仅展示前 2 项（服务器返回内容过多，已截断）"
+	if !tt.HasText(wantHint) {
+		t.Fatalf("expected partial-results hint %q in VOD mode bar, got: %v", wantHint, tt.Texts())
+	}
+
+	countExact := func(target string) int {
+		n := 0
+		for _, txt := range tt.Texts() {
+			if txt == target {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Hovering clipped VOD card title (bottom 22px of the 256px card) shows full text in tooltip.
+	longBefore := countExact(longTitle)
+	longRect, ok := tt.Find(longTitle)
+	if !ok {
+		t.Fatalf("long VOD title not found in rendered texts: %v", tt.Texts())
+	}
+	tt.MoveTo(ui.Point{X: longRect.X + longRect.W/2, Y: longRect.Y + longRect.H - 11})
+	tt.Advance(time.Second)
+	if got := countExact(longTitle); got != longBefore+1 {
+		t.Fatalf("truncated VOD title exact count = %d on hover, want %d (added tooltip): %q", got, longBefore+1, tt.Texts())
+	}
+
+	// Hovering short non-clipped VOD card title does not show a tooltip.
+	shortBefore := countExact(shortTitle)
+	shortRect, ok := tt.Find(shortTitle)
+	if !ok {
+		t.Fatalf("short VOD title not found in rendered texts: %v", tt.Texts())
+	}
+	tt.MoveTo(ui.Point{X: shortRect.X + shortRect.W/2, Y: shortRect.Y + shortRect.H - 11})
+	tt.Advance(time.Second)
+	if got := countExact(shortTitle); got != shortBefore {
+		t.Fatalf("non-truncated VOD title exact count = %d on hover, want %d (no tooltip): %q", got, shortBefore, tt.Texts())
+	}
+}
+
+func TestSeriesModalIncompleteHintAndClippedEpisodeEscapeCloses(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "series-ui", Title: "Series UI", Type: model.ConfigTypeStalker}
+	a.setConfigs([]*model.Config{cfg})
+	st := a.vodSeries()
+	st.modalOpen, st.modalCfgID = true, cfg.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "s-1", Name: "Long Running Show"}
+
+	longEpTitle := "Extremely Long Episode Title That Definitely Overflows The Series Modal Episode Row Width Without Question"
+	longEpPlot := "Extremely Long Episode Plot Summary That Definitely Overflows The Series Modal Episode Row Width Without Question"
+	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+	entry.loaded = true
+	entry.info = &source.SeriesInfoResult{
+		Series:     st.modalSeries,
+		Incomplete: true,
+		Seasons: []source.SeriesSeason{{
+			SeasonNumber: 1,
+			Name:         "Season 1",
+			Incomplete:   true,
+			TotalCount:   22,
+			Episodes: []source.SeriesEpisode{{
+				ID:         "ep1",
+				Season:     1,
+				EpisodeNum: 1,
+				Title:      longEpTitle,
+				Plot:       longEpPlot,
+				Channel:    model.Channel{model.KeyName: longEpTitle, model.KeyURL: "https://example.test/ep1.mp4"},
+			}},
+		}},
+	}
+
+	tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 540, 720)
+	tt.Frame()
+
+	wantHint := "仅展示前 1 项（服务器返回内容过多，已截断）"
+	if !tt.HasText(wantHint) {
+		t.Fatalf("expected partial-results hint %q in series modal, got: %v", wantHint, tt.Texts())
+	}
+
+	countExact := func(target string) int {
+		n := 0
+		for _, txt := range tt.Texts() {
+			if txt == target {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Hovering clipped episode plot past tooltip delay does not show a tooltip.
+	plotBefore := countExact(longEpPlot)
+	plotRect, ok := tt.Find(longEpPlot)
+	if !ok {
+		t.Fatalf("long episode plot not found: %v", tt.Texts())
+	}
+	tt.MoveTo(plotRect.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	if got := countExact(longEpPlot); got != plotBefore {
+		t.Fatalf("truncated episode plot exact count = %d on hover, want %d (no tooltip): %q", got, plotBefore, tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); ok {
+		t.Fatalf("unexpected tooltip on clipped episode plot; access=%+v", tt.AccessAll())
+	}
+
+	// Hovering clipped episode title past tooltip delay does not show a tooltip,
+	// and a single Escape press immediately closes the Series modal.
+	epBefore := countExact(longEpTitle)
+	epRect, ok := tt.Find(longEpTitle)
+	if !ok {
+		t.Fatalf("long episode title not found: %v", tt.Texts())
+	}
+	tt.MoveTo(epRect.Center())
+	tt.Advance(time.Second)
+	tt.Frame()
+	if got := countExact(longEpTitle); got != epBefore {
+		t.Fatalf("truncated episode title exact count = %d on hover, want %d (no tooltip): %q", got, epBefore, tt.Texts())
+	}
+	if _, ok := tt.AccessByRole(ui.RoleTooltip, ""); ok {
+		t.Fatalf("unexpected tooltip on clipped episode title; access=%+v", tt.AccessAll())
+	}
+
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if st.modalOpen {
+		t.Fatalf("single Escape while hovering clipped episode title did not close series modal; texts=%q", tt.Texts())
+	}
+	if tt.HasText(longEpTitle) {
+		t.Fatalf("series modal content still visible after single Escape; texts=%q", tt.Texts())
+	}
+}
+
+func TestSeriesModalPerSeasonAndSeasonListTruncation(t *testing.T) {
+	hasTruncationPrefix := func(texts []string) bool {
+		for _, txt := range texts {
+			if strings.Contains(txt, "服务器返回内容过多，已截断") {
+				return true
+			}
+		}
+		return false
+	}
+
+	makeEp := func(season, num int, title string) source.SeriesEpisode {
+		return source.SeriesEpisode{
+			ID:         fmt.Sprintf("s%de%d", season, num),
+			Season:     season,
+			EpisodeNum: num,
+			Title:      title,
+			Channel:    model.Channel{model.KeyName: title, model.KeyURL: fmt.Sprintf("https://example.test/s%de%d.mp4", season, num)},
+		}
+	}
+
+	t.Run("only_season_2_truncated_does_not_warn_on_season_1", func(t *testing.T) {
+		a := newApp()
+		defer a.shutdown()
+		cfg := &model.Config{ID: "series-s2-trunc", Title: "Series S2 Trunc", Type: model.ConfigTypeStalker}
+		a.setConfigs([]*model.Config{cfg})
+		st := a.vodSeries()
+		st.modalOpen, st.modalCfgID = true, cfg.ID
+		st.modalSeries = source.SeriesItem{SeriesID: "s-per-season", Name: "Per Season Show"}
+
+		entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+		entry.loaded = true
+		entry.info = &source.SeriesInfoResult{
+			Series:     st.modalSeries,
+			Incomplete: true, // set series-wide because Season 2 is truncated
+			Seasons: []source.SeriesSeason{
+				{
+					SeasonNumber: 1,
+					Name:         "Season 1",
+					Incomplete:   false,
+					TotalCount:   3,
+					Episodes: []source.SeriesEpisode{
+						makeEp(1, 1, "S1 Pilot"),
+						makeEp(1, 2, "S1 Second"),
+						makeEp(1, 3, "S1 Finale"),
+					},
+				},
+				{
+					SeasonNumber: 2,
+					Name:         "Season 2",
+					Incomplete:   true,
+					TotalCount:   10,
+					Episodes: []source.SeriesEpisode{
+						makeEp(2, 1, "S2 Ep 1"),
+						makeEp(2, 2, "S2 Ep 2"),
+						makeEp(2, 3, "S2 Ep 3"),
+						makeEp(2, 4, "S2 Ep 4"),
+					},
+				},
+			},
+		}
+
+		tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 680, 720)
+		tt.Frame()
+
+		if hasTruncationPrefix(tt.Texts()) {
+			t.Fatalf("untruncated Season 1 should not display truncation warning, got texts=%q", tt.Texts())
+		}
+		if !tt.HasText("S1 Finale") {
+			t.Fatalf("expected Season 1 episodes rendered, got texts=%q", tt.Texts())
+		}
+
+		if err := tt.Click("Season 2"); err != nil {
+			t.Fatalf("click Season 2: %v", err)
+		}
+		tt.Frame()
+
+		wantS2Hint := "仅展示前 4 项（服务器返回内容过多，已截断）"
+		if !tt.HasText(wantS2Hint) {
+			t.Fatalf("expected Season 2 episode truncation hint %q, got texts=%q", wantS2Hint, tt.Texts())
+		}
+		if tt.HasText("仅展示前 2 项（服务器返回内容过多，已截断）") {
+			t.Fatalf("Season 2 must count Season 2 episodes (4), not seasons (2), got texts=%q", tt.Texts())
+		}
+
+		if err := tt.Click("Season 1"); err != nil {
+			t.Fatalf("click Season 1: %v", err)
+		}
+		tt.Frame()
+		if hasTruncationPrefix(tt.Texts()) {
+			t.Fatalf("switching back to untruncated Season 1 must clear episode truncation warning, got texts=%q", tt.Texts())
+		}
+	})
+
+	t.Run("season_list_truncation_distinguished_from_episode_truncation", func(t *testing.T) {
+		a := newApp()
+		defer a.shutdown()
+		cfg := &model.Config{ID: "series-list-trunc", Title: "Series List Trunc", Type: model.ConfigTypeStalker}
+		a.setConfigs([]*model.Config{cfg})
+		st := a.vodSeries()
+		st.modalOpen, st.modalCfgID = true, cfg.ID
+		st.modalSeries = source.SeriesItem{SeriesID: "s-both", Name: "Many Seasons Show"}
+
+		entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+		entry.loaded = true
+		entry.info = &source.SeriesInfoResult{
+			Series:            st.modalSeries,
+			Incomplete:        true,
+			SeasonsIncomplete: true,
+			TotalCount:        5,
+			Seasons: []source.SeriesSeason{
+				{
+					SeasonNumber: 1,
+					Name:         "Season 1",
+					Incomplete:   false,
+					Episodes:     []source.SeriesEpisode{makeEp(1, 1, "S1 Complete 1"), makeEp(1, 2, "S1 Complete 2"), makeEp(1, 3, "S1 Complete 3")},
+				},
+				{
+					SeasonNumber: 2,
+					Name:         "Season 2",
+					Incomplete:   true,
+					TotalCount:   10,
+					Episodes:     []source.SeriesEpisode{makeEp(2, 1, "S2 Partial 1"), makeEp(2, 2, "S2 Partial 2"), makeEp(2, 3, "S2 Partial 3"), makeEp(2, 4, "S2 Partial 4")},
+				},
+			},
+		}
+
+		tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 680, 720)
+		tt.Frame()
+
+		wantSeasonsHint := "仅展示前 2 项（服务器返回内容过多，已截断）"
+		wantS2EpsHint := "仅展示前 4 项（服务器返回内容过多，已截断）"
+		if !tt.HasText(wantSeasonsHint) {
+			t.Fatalf("expected season-list truncation hint %q, got texts=%q", wantSeasonsHint, tt.Texts())
+		}
+		if tt.HasText(wantS2EpsHint) {
+			t.Fatalf("Season 1 should not show Season 2 episode truncation hint, got texts=%q", tt.Texts())
+		}
+
+		if err := tt.Click("Season 2"); err != nil {
+			t.Fatalf("click Season 2: %v", err)
+		}
+		tt.Frame()
+		if !tt.HasText(wantSeasonsHint) || !tt.HasText(wantS2EpsHint) {
+			t.Fatalf("Season 2 should show both season-list hint %q and episode hint %q, got texts=%q", wantSeasonsHint, wantS2EpsHint, tt.Texts())
+		}
+	})
+}
+
+func TestSeriesModalZeroPlayableSeasonsRendersTruncationWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		seasons []source.SeriesSeason
+	}{
+		{name: "nil_seasons", seasons: nil},
+		{name: "season_with_zero_playable_episodes", seasons: []source.SeriesSeason{{SeasonNumber: 1, Name: "Season 1", Incomplete: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			defer a.shutdown()
+			cfg := &model.Config{ID: "series-zero-" + tc.name, Title: "Series Zero", Type: model.ConfigTypeStalker}
+			a.setConfigs([]*model.Config{cfg})
+			st := a.vodSeries()
+			st.modalOpen, st.modalCfgID = true, cfg.ID
+			st.modalSeries = source.SeriesItem{SeriesID: "s-zero", Name: "Truncated Empty Show"}
+
+			entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+			entry.loaded = true
+			entry.info = &source.SeriesInfoResult{
+				Series:     st.modalSeries,
+				Incomplete: true,
+				TotalCount: 3,
+				Seasons:    tc.seasons,
+			}
+
+			tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 680, 720)
+			tt.Frame()
+
+			wantHint := "仅展示前 0 项（服务器返回内容过多，已截断）"
+			if !tt.HasText(wantHint) {
+				t.Fatalf("expected truncation warning %q even with 0 playable seasons, got texts=%q", wantHint, tt.Texts())
+			}
+			if !tt.HasText("暂无可播放剧集") {
+				t.Fatalf("expected empty playable episodes message alongside truncation warning, got texts=%q", tt.Texts())
+			}
 		})
 	}
 }

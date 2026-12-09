@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
+	"binggantv/internal/source"
 	"binggantv/internal/store"
 )
 
@@ -1980,4 +1982,358 @@ func BenchmarkChannelProbeCacheKeyForURL(b *testing.B) {
 			benchProbeKeySink = remoteLogoSysProxyScope()
 		}
 	})
+}
+
+func TestMergeConfigPickerEscapeClearsThenCloses(t *testing.T) {
+	cases := []struct {
+		name   string
+		render func(a *app)
+	}{
+		{
+			name:   "fallback-sheet",
+			render: func(a *app) { a.renderAddConfigModal() },
+		},
+		{
+			name:   "independent-window",
+			render: func(a *app) { a.configFormWindowView() },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.configs = []*model.Config{
+				{ID: "src-1", Title: "CCTV 源", Type: model.ConfigTypeLocal},
+				{ID: "src-2", Title: "卫视频道", Type: model.ConfigTypeLocal},
+			}
+			a.addModalOpen = true
+			a.addTabIndex = 3
+
+			tt := newUITester(t, func() {
+				tc.render(a)
+			}, 760, 560)
+			tt.Frame()
+
+			if err := tt.Click("选择要聚合的配置（按选择顺序优先）"); err != nil {
+				t.Fatalf("%s: click merge source search bar: %v", tc.name, err)
+			}
+			tt.Type("CCTV")
+			tt.Frame()
+
+			if a.mergeSearchQuery != "CCTV" {
+				t.Fatalf("%s: mergeSearchQuery = %q, want %q", tc.name, a.mergeSearchQuery, "CCTV")
+			}
+			if !a.addModalOpen {
+				t.Fatalf("%s: modal closed unexpectedly while typing", tc.name)
+			}
+
+			// First Escape clears the non-empty query without closing the modal.
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			if a.mergeSearchQuery != "" {
+				t.Fatalf("%s: first Escape left mergeSearchQuery = %q, want empty", tc.name, a.mergeSearchQuery)
+			}
+			if !a.addModalOpen {
+				t.Fatalf("%s: first Escape closed modal instead of clearing query", tc.name)
+			}
+
+			// Second Escape with an empty query bubbles up and closes the modal.
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			if a.addModalOpen {
+				t.Fatalf("%s: second Escape failed to close modal while search bar was empty", tc.name)
+			}
+		})
+	}
+}
+
+func TestAddConfigBusyGuardsEscapeAndBackdrop(t *testing.T) {
+	t.Run("independent-window-escape", func(t *testing.T) {
+		a := newApp()
+		a.addModalOpen = true
+		a.addModalBusy = true
+		a.addTabIndex = 0
+
+		tt := newUITester(t, func() {
+			a.configFormWindowView()
+		}, 760, 560)
+		tt.Frame()
+
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		if !a.addModalOpen || !a.addModalBusy {
+			t.Fatalf("Escape dismissed busy Add Config window: open=%v busy=%v", a.addModalOpen, a.addModalBusy)
+		}
+
+		// Explicit Cancel button still cancels and closes while busy.
+		if err := tt.Click("取消"); err != nil {
+			t.Fatalf("Cancel button click failed: %v", err)
+		}
+		tt.Frame()
+		if a.addModalOpen || a.addModalBusy {
+			t.Fatalf("Cancel button did not close busy Add Config window: open=%v busy=%v", a.addModalOpen, a.addModalBusy)
+		}
+
+		// Once reopened and idle, Escape closes cleanly.
+		a.addModalOpen = true
+		a.addModalBusy = false
+		a.publishUI(changeModal)
+		tt.Frame()
+
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		if a.addModalOpen {
+			t.Fatal("Escape did not close idle Add Config window")
+		}
+	})
+
+	t.Run("fallback-sheet-escape-and-backdrop", func(t *testing.T) {
+		a := newApp()
+		a.addModalOpen = true
+		a.addModalBusy = true
+		a.addTabIndex = 0
+		a.formAdvancedOpen = true
+
+		tt := newUITester(t, func() {
+			a.renderAddConfigModal()
+		}, 800, 440)
+		tt.Frame()
+
+		// Scroll the busy fallback sheet and verify a scrolled control moved.
+		findY := func(label string) float32 {
+			r, ok := tt.Find(label)
+			if !ok {
+				t.Fatalf("find %q failed", label)
+			}
+			return r.Y
+		}
+		yBeforeScroll := findY("订阅地址 *")
+		for range 8 {
+			tt.Scroll(ui.Point{X: 400, Y: 220}, 0, -120)
+			tt.Frame()
+		}
+		yAfterScroll := findY("订阅地址 *")
+		if yAfterScroll >= yBeforeScroll {
+			// Fall back to positive delta if platform scroll convention is inverted.
+			for range 12 {
+				tt.Scroll(ui.Point{X: 400, Y: 220}, 0, 120)
+				tt.Frame()
+			}
+			yAfterScroll = findY("订阅地址 *")
+		}
+		if yAfterScroll == yBeforeScroll {
+			t.Fatalf("failed to scroll busy fallback Add Config sheet: y stayed %v", yBeforeScroll)
+		}
+
+		// Escape must not dismiss or reset scroll while busy.
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		if !a.addModalOpen || !a.addModalBusy {
+			t.Fatalf("Escape dismissed busy fallback Add Config sheet: open=%v busy=%v", a.addModalOpen, a.addModalBusy)
+		}
+		if !tt.HasText("取消") {
+			t.Fatal("busy fallback Add Config sheet disappeared after Escape")
+		}
+		if got := findY("订阅地址 *"); got != yAfterScroll {
+			t.Fatalf("Escape reset busy fallback Add Config sheet scroll: y=%v, want %v (before=%v)", got, yAfterScroll, yBeforeScroll)
+		}
+
+		// Clicking the backdrop outside the modal must not dismiss or reset scroll while busy.
+		tt.ClickAt(ui.Point{X: 8, Y: 8})
+		tt.Frame()
+		if !a.addModalOpen || !a.addModalBusy {
+			t.Fatalf("backdrop click dismissed busy fallback Add Config sheet: open=%v busy=%v", a.addModalOpen, a.addModalBusy)
+		}
+		if !tt.HasText("取消") {
+			t.Fatal("busy fallback Add Config sheet disappeared after backdrop click")
+		}
+		if got := findY("订阅地址 *"); got != yAfterScroll {
+			t.Fatalf("backdrop click reset busy fallback Add Config sheet scroll: y=%v, want %v (before=%v)", got, yAfterScroll, yBeforeScroll)
+		}
+
+		// Once idle, backdrop click dismisses cleanly.
+		a.addModalBusy = false
+		a.publishUI(changeModal)
+		tt.Frame()
+
+		tt.ClickAt(ui.Point{X: 8, Y: 8})
+		tt.Frame()
+		if a.addModalOpen {
+			t.Fatal("backdrop click did not dismiss idle fallback Add Config sheet")
+		}
+	})
+}
+
+func TestEditChannelBusyDisablesHeadersAndCatchup(t *testing.T) {
+	a := newApp()
+	a.editChModalOpen = true
+	a.editChCfgID = "cfg-1"
+	a.editChName = "CCTV-1"
+	a.editChURL = "http://example.com/live.m3u8"
+	a.editChHeaders = "X-Initial: 1"
+	a.editChCatchup = "default"
+
+	editGen := a.editChannelModalGen()
+	if !a.beginModalWrite(modalWriteEditChannel, editGen) {
+		t.Fatal("failed to mark edit channel write in flight")
+	}
+	t.Cleanup(func() {
+		a.endModalWrite(modalWriteEditChannel, editGen)
+	})
+
+	tt := newUITester(t, func() {
+		a.renderEditChannelModal()
+	}, 760, 720)
+	tt.Frame()
+
+	// Scroll the 310px modal body down so both custom headers and catchup select are in view.
+	for range 4 {
+		tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 140)
+		tt.Frame()
+	}
+
+	// While edit save is in flight, both custom headers and catchup select must be disabled.
+	_ = tt.Click("自定义请求头 (每行 Key: Value)")
+	tt.Type("\nX-Mutated: 2")
+	tt.Frame()
+	if a.editChHeaders != "X-Initial: 1" {
+		t.Fatalf("editChHeaders mutated while busy: got %q, want %q", a.editChHeaders, "X-Initial: 1")
+	}
+
+	_ = tt.Click("default")
+	tt.Frame()
+	if tt.HasText("append") {
+		t.Fatal("catchup select opened dropdown while edit channel save was busy")
+	}
+	if a.editChCatchup != "default" {
+		t.Fatalf("editChCatchup mutated while busy: got %q, want %q", a.editChCatchup, "default")
+	}
+
+	// Once the write completes, headers and catchup become interactive again.
+	a.endModalWrite(modalWriteEditChannel, editGen)
+	a.publishUI(changeModal)
+	tt.Frame()
+
+	if err := tt.Click("自定义请求头 (每行 Key: Value)"); err != nil {
+		t.Fatalf("click custom headers after busy cleared: %v", err)
+	}
+	tt.Type("2")
+	tt.Frame()
+	if a.editChHeaders == "X-Initial: 1" {
+		t.Fatal("editChHeaders remained disabled after edit channel save finished")
+	}
+	if err := tt.Click("default"); err != nil {
+		t.Fatalf("click catchup select after busy cleared: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("append") {
+		t.Fatal("catchup select did not open dropdown after edit channel save finished")
+	}
+	if err := tt.Click("append"); err != nil {
+		t.Fatalf("select catchup option after busy cleared: %v", err)
+	}
+	tt.Frame()
+	if a.editChCatchup != "append" {
+		t.Fatalf("editChCatchup = %q, want %q after selecting option", a.editChCatchup, "append")
+	}
+}
+
+func TestLocalizationWiringSniffDetailAndBatchHLSError(t *testing.T) {
+	// 1. SniffOutcomeRejected detail is translated via i18n.TranslateSniffDetail.
+	a := newApp()
+	a.settings.language = "en"
+	a.formURL = "http://example.com/live"
+	a.applyRemoteLinkOutcome(a.formURL, source.SniffOutcome{
+		Kind:       source.SniffOutcomeRejected,
+		StatusCode: 404,
+		Detail:     "服务器返回异常状态码 HTTP 404",
+	}, "Failed: ")
+	if got, want := a.formError, "Failed: Server returned unexpected status code HTTP 404"; got != want {
+		t.Fatalf("applyRemoteLinkOutcome formError = %q, want %q", got, want)
+	}
+
+	// 2. Batch add HLS single-stream error uses localized catalog string.
+	aBatch := newApp()
+	aBatch.settings.language = "en"
+	localCfg := &model.Config{ID: "local-1", Title: "Local", Type: model.ConfigTypeLocal}
+	aBatch.configs = []*model.Config{localCfg}
+	aBatch.configsByID = map[string]*model.Config{"local-1": localCfg}
+	aBatch.channelModalOpen = true
+	aBatch.channelModalCfgID = "local-1"
+	aBatch.chFormBatchText = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n"
+	aBatch.submitBatchChannelsAsync()
+	if got, want := aBatch.channelFormError, "Input is a single HLS stream, not a channel list"; got != want {
+		t.Fatalf("submitBatchChannelsAsync HLS error = %q, want %q", got, want)
+	}
+}
+
+func TestCommitAddModalPreparedConfigAutoActivatesOnlyWhenNoActiveConfig(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "kankan.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	jobs := make(chan func(), 16)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	drain := func() {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for len(jobs) == 0 {
+			select {
+			case fn := <-jobs:
+				fn()
+				return
+			case <-deadline:
+				t.Fatal("timed out waiting for commit completion")
+			}
+		}
+		for len(jobs) > 0 {
+			(<-jobs)()
+		}
+	}
+
+	// 1. With no active config, adding the first config activates it immediately.
+	first := &model.Config{
+		ID:       "cfg-first",
+		Title:    "First Sub",
+		Type:     model.ConfigTypeRemote,
+		Channels: []model.Channel{{model.KeyName: "Ch 1", model.KeyURL: "http://127.0.0.1/1.ts"}},
+	}
+	prep1, err := store.PrepareConfigSaveNormalized(first)
+	if err != nil {
+		t.Fatalf("PrepareConfigSaveNormalized(first): %v", err)
+	}
+	seq1 := a.beginAddConfigSubmit()
+	a.commitAddModalPreparedConfig(a.storeEpoch.Load(), a.addModalGen, seq1, prep1, nil, false, "", func(saved *model.Config) string {
+		return "added " + saved.Title
+	})
+	drain()
+	a.waitStoreWrites(2 * time.Second)
+	if a.activeConfigID != "cfg-first" {
+		t.Fatalf("after first config add: activeConfigID = %q, want %q", a.activeConfigID, "cfg-first")
+	}
+
+	// 2. With an active config already selected, adding a second config preserves it.
+	second := &model.Config{
+		ID:       "cfg-second",
+		Title:    "Second Sub",
+		Type:     model.ConfigTypeRemote,
+		Channels: []model.Channel{{model.KeyName: "Ch 2", model.KeyURL: "http://127.0.0.1/2.ts"}},
+	}
+	prep2, err := store.PrepareConfigSaveNormalized(second)
+	if err != nil {
+		t.Fatalf("PrepareConfigSaveNormalized(second): %v", err)
+	}
+	seq2 := a.beginAddConfigSubmit()
+	a.commitAddModalPreparedConfig(a.storeEpoch.Load(), a.addModalGen, seq2, prep2, nil, false, "", func(saved *model.Config) string {
+		return "added " + saved.Title
+	})
+	drain()
+	a.waitStoreWrites(2 * time.Second)
+	if a.activeConfigID != "cfg-first" {
+		t.Fatalf("after second config add: activeConfigID = %q, want preserved %q", a.activeConfigID, "cfg-first")
+	}
 }

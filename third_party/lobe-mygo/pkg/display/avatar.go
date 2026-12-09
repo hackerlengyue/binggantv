@@ -79,6 +79,7 @@ func Avatar(avatar string, p AvatarProps) ui.Element {
 		return s.Background(bg)
 	}))
 
+	active := ui.Current().WindowActive()
 	root.Children(func() {
 		switch {
 		case p.Image != nil:
@@ -105,7 +106,7 @@ func Avatar(avatar string, p AvatarProps) ui.Element {
 					if !bg.IsSet() && !emoji {
 						bg = tk.Border
 					}
-					return s.TextColor(readable(bg))
+					return s.TextColor(readable(bg, tk, active.Get()))
 				}),
 			)
 		default:
@@ -120,7 +121,36 @@ func isEmoji(s string) bool {
 	return r >= 0x1F000 || unicode.Is(unicode.So, r)
 }
 
-func readable(bg s.Color) s.Color {
+func resolveAvatarColor(bg s.Color, tk *theme.Tokens, active bool) s.Color {
+	if !bg.Themed() {
+		return bg
+	}
+	th := tk.Theme()
+	if !active && th.InactiveAccent.IsSet() {
+		a := th.Resolve(th.InactiveAccent)
+		sel := a
+		sel.A = th.Resolve(th.Selection).A
+		th.Accent, th.AccentHover, th.AccentPressed = a, a, a
+		th.Selection = sel
+	}
+	return th.Resolve(bg)
+}
+
+func readable(bg s.Color, tk *theme.Tokens, active bool) s.Color {
+	// A symbolic background (Palette, LightDark) has no color in its fields
+	// until the theme resolves it, including inactive-window accent dimming.
+	bg = resolveAvatarColor(bg, tk, active)
+	if bg.A == 0 {
+		bg = tk.BgLayout
+	} else if bg.A < 255 {
+		a := float32(bg.A) / 255
+		inv := 1 - a
+		bg = s.RGB(
+			uint8(float32(bg.R)*a+float32(tk.BgLayout.R)*inv+0.5),
+			uint8(float32(bg.G)*a+float32(tk.BgLayout.G)*inv+0.5),
+			uint8(float32(bg.B)*a+float32(tk.BgLayout.B)*inv+0.5),
+		)
+	}
 	if luminance(bg) > 0.4 {
 		return s.RGB(0, 0, 0)
 	}

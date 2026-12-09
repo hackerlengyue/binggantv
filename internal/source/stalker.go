@@ -58,6 +58,19 @@ type StalkerClient struct {
 	// detected even when the new endpoint issues the same token string.
 	sessionGen    uint64
 	maxMediaPages int
+	guardedCache  guardedClientCache
+}
+
+// CloseIdleConnections releases any idle connections held by the client's
+// cached dial-guarded HTTP transport and underlying HTTP client.
+func (s *StalkerClient) CloseIdleConnections() {
+	if s == nil {
+		return
+	}
+	s.guardedCache.closeIdle()
+	if s.Client != nil {
+		s.Client.CloseIdleConnections()
+	}
 }
 
 func (s *StalkerClient) opGate() chan struct{} {
@@ -91,6 +104,7 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 		return nil, downloadError("stalker", "Stalker 请求已取消", err)
 	}
 	defer s.releaseOp()
+	defer s.guardedCache.closeIdle()
 	portalURL := strings.TrimSpace(s.PortalURL)
 	mac := normalizeMAC(s.MAC)
 	if mac == "" {
@@ -1268,7 +1282,6 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 // header. Session negotiation uses it to try provisional tokens without
 // mutating the active session.
 func (s *StalkerClient) openRequestWithToken(ctx context.Context, targetURL, token string) (*http.Response, error) {
-	client := s.Client
 	catalog := ctx != nil && ctx.Value(stalkerCatalogContextKey{}) == true
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -1286,6 +1299,7 @@ func (s *StalkerClient) openRequestWithToken(ctx context.Context, targetURL, tok
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
+	client := s.guardedCache.clientFor(s.Client, req.URL.Hostname())
 	resp, err := doSourceRequest(client, req, catalog)
 	if err != nil {
 		// Portal URLs carry ?token=; scrub it before the error reaches SourceError text.

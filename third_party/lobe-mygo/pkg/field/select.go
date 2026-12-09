@@ -119,7 +119,7 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 							return s.TextColor(tk.TextSecondary)
 						}))
 					}
-					ui.Text(current.Label).Style(s.SingleLine(true))
+					ui.Text(current.Label).Style(s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
 				default:
 					ui.Text(func() string {
 						if p.PlaceholderText != nil {
@@ -153,7 +153,6 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 			s.Padding(4),
 			s.MaxHeight(256),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgElevated) }),
-			s.MinWidth(func() float32 { return tr.Bounds().W }),
 			motion.Popup().Attr(),
 		)
 		theme.Elevate(panel, theme.BoxShadowSecondary)
@@ -202,7 +201,7 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 				selectOption(sel, selected, o)
 			}
 		})
-	})
+	}, ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 4, MatchWidth: true})
 	return tr
 }
 
@@ -234,7 +233,7 @@ func selectOption(sel *ui.SelectParts[string], selected *ui.Signal[string], o Se
 				return s.TextColor(tk.TextSecondary)
 			}))
 		}
-		ui.Text(o.Label).Style(s.Grow(1), s.SingleLine(true))
+		ui.Text(o.Label).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 		ui.Icon(lucide.Check()).Style(
 			s.FontSize(14),
 			s.Margin(0, 0, 0, 8),

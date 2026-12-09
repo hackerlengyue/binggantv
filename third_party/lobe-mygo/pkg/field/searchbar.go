@@ -1,6 +1,7 @@
 package field
 
 import (
+	"math"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -53,6 +54,7 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 		)
 		c := ui.Current()
 		in = ui.TextInputBase(query)
+		in.Search()
 		in.Placeholder(func() string {
 			if p.PlaceholderText != nil {
 				return p.PlaceholderText()
@@ -63,6 +65,13 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 			return l10n.TextOf(c, "searchPlaceholder")
 		})
 		in.FocusRing(false)
+		in.OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Key == ui.KeyEscape && ev.Mods == 0 && !in.Composing() && query.Peek() != "" && in.Focused() && c.FocusTakesText() {
+				in.ReplaceText(0, math.MaxInt, "")
+				return true
+			}
+			return false
+		})
 		// Install a no-op OnSubmit when OnSearch is set so Enter is consumed by the input
 		// (not leaked to enclosing Enter shortcuts), while invoking OnSearch via chained OnKey
 		// so a caller's chained .OnSubmit(...) also runs.
@@ -79,6 +88,7 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
 		ui.Show(func() bool { return query.Get() != "" }, func() {
 			clear := ui.ButtonBase()
+			clear.TabStop(false).KeepFocus()
 			clear.Label(l10n.Bind("clear"))
 			clear.Style(
 				s.Width(16),
@@ -97,10 +107,13 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 				}),
 			)
 			clear.OnClick(func() {
-				query.Set("")
-				// The app cleared the text: tell the input's OnChange that the user edited it.
-				in.SetChanged()
-				in.Focus()
+				if !in.FocusWithin() {
+					in.Focus()
+				}
+				if !in.Focused() || !c.FocusTakesText() {
+					return
+				}
+				in.ReplaceText(0, math.MaxInt, "")
 			})
 			clear.Children(func() { ui.Icon(lucide.CircleX()).Style(s.FontSize(14)) })
 		}, func() {
@@ -115,6 +128,11 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 				}).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 			})
 		})
+	})
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 && !in.FocusWithin() {
+			in.Focus()
+		}
 	})
 	if p.ShortKey != "" {
 		if mods, key, ok := display.HotkeyBinding(p.ShortKey, p.Platform); ok {

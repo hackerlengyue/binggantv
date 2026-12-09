@@ -264,6 +264,149 @@ func TestPlayerRelayChromeRestoredWhenOwnershipEnds(t *testing.T) {
 	}
 }
 
+// TestPlayerFullScreenKeepsNativeChrome proves the HUD never hides the macOS
+// standard buttons while the window is in native fullscreen: AppKit reparents
+// them into the fullscreen title bar and a hidden button there leaves the bar
+// with no close, minimize or exit-fullscreen control.
+func TestPlayerFullScreenKeepsNativeChrome(t *testing.T) {
+	a := newTestAppWithStore(t)
+	surface := &recordingChromeSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer)}
+	a.player.nativeSurf = surface
+	a.player.loadReqID = 1
+	a.player.playing, a.player.nativeActive, a.player.sessionActive = true, true, true
+	a.player.nativeSnap.State = "playing"
+	a.player.fullScreen = true
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("fullscreen HUD did not hide")
+	}
+	if surface.hidden {
+		t.Fatal("fullscreen HUD hid the macOS traffic lights")
+	}
+	a.player.fullScreen = false
+	tt.Frame()
+	if surface.hidden {
+		t.Fatal("fullscreen exit inherited hidden traffic lights")
+	}
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("windowed HUD did not hide after leaving fullscreen")
+	}
+	if !surface.hidden {
+		t.Fatal("windowed idle HUD left the traffic lights visible")
+	}
+	a.player.fullScreen = true
+	tt.Frame()
+	if surface.hidden {
+		t.Fatal("fullscreen entry did not restore the traffic lights")
+	}
+}
+
+// TestPlayerFullScreenKeepsRelayChrome is the same rule for the relay picture,
+// whose window chrome is applied by applyRelayWindowChrome: it must receive
+// full opacity for as long as the window is in native fullscreen, and the HUD
+// state must be applied again once the window is back to windowed.
+func TestPlayerFullScreenKeepsRelayChrome(t *testing.T) {
+	win := new(mygo.Window)
+	// Register before the app so the restore runs after the app's own cleanup,
+	// which publishes the relay chrome again while shutting the session down.
+	previous := applyRelayWindowChrome
+	t.Cleanup(func() { applyRelayWindowChrome = previous })
+	a := newTestAppWithStore(t)
+	a.player.playing, a.player.nativeActive, a.player.sessionActive = true, true, true
+	a.player.loadReqID = 1
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.State = "playing"
+	a.playerWinFn = func() *mygo.Window { return win }
+	opacity := float32(-1)
+	applyRelayWindowChrome = func(window *mygo.Window, alpha float32) bool {
+		if window != win {
+			t.Error("chrome update targeted a different window")
+		}
+		opacity = alpha
+		return true
+	}
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
+	tt.Frame()
+	if opacity != 1 {
+		t.Fatalf("initial traffic-light opacity = %g, want 1", opacity)
+	}
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("windowed HUD did not hide")
+	}
+	if opacity != 0 {
+		t.Fatalf("windowed idle HUD left traffic-light opacity at %g, want 0", opacity)
+	}
+	a.player.fullScreen = true
+	tt.Frame()
+	if opacity != 1 {
+		t.Fatalf("fullscreen entry left traffic-light opacity at %g, want 1", opacity)
+	}
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("fullscreen HUD did not hide")
+	}
+	if opacity != 1 {
+		t.Fatalf("fullscreen idle HUD faded traffic lights to opacity %g, want 1", opacity)
+	}
+	a.player.fullScreen = false
+	tt.Frame()
+	tt.Advance(playerControlsFadeDuration)
+	if opacity != 1 {
+		t.Fatalf("fullscreen exit left traffic-light opacity at %g, want 1", opacity)
+	}
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("HUD did not hide after fullscreen exit")
+	}
+	if opacity != 0 {
+		t.Fatalf("windowed idle HUD after fullscreen exit left opacity at %g, want 0", opacity)
+	}
+}
+
+func TestWindowButtonsThemeRoutesThroughAppearanceHook(t *testing.T) {
+	previousTheme, previousAppearance := windowButtonsThemeApplier, windowButtonsAppearanceApplier
+	t.Cleanup(func() {
+		windowButtonsThemeApplier, windowButtonsAppearanceApplier = previousTheme, previousAppearance
+	})
+	win := new(mygo.Window)
+
+	// The test applier owns the call when set: the darwin appearance hook must
+	// not also run behind it.
+	var themed []mygo.ThemeSource
+	windowButtonsThemeApplier = func(w *mygo.Window, theme mygo.ThemeSource) {
+		if w != win {
+			t.Fatal("theme applied to a different window")
+		}
+		themed = append(themed, theme)
+	}
+	var appearances []mygo.ThemeSource
+	windowButtonsAppearanceApplier = func(w *mygo.Window, theme mygo.ThemeSource) bool {
+		if w != win {
+			t.Fatal("appearance applied to a different window")
+		}
+		appearances = append(appearances, theme)
+		return true
+	}
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
+	if !slices.Equal(themed, []mygo.ThemeSource{mygo.ThemeDark}) || len(appearances) != 0 {
+		t.Fatalf("themed=%v appearances=%v, want only the theme applier", themed, appearances)
+	}
+
+	// Without the test applier the darwin appearance hook carries the theme,
+	// including the system appearance that clears it again.
+	windowButtonsThemeApplier = nil
+	want := []mygo.ThemeSource{mygo.ThemeDark, mygo.ThemeLight, mygo.ThemeSystem}
+	for _, theme := range want {
+		applyWindowButtonsTheme(win, theme)
+	}
+	if !slices.Equal(appearances, want) {
+		t.Fatalf("appearances = %v, want %v", appearances, want)
+	}
+}
+
 func TestPlayerChromePlaybackTransitions(t *testing.T) {
 	a := newTestAppWithStore(t)
 	surface := &recordingChromeSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer)}
@@ -334,12 +477,6 @@ func TestPlayerChromePlaybackTransitions(t *testing.T) {
 		t.Fatal("channel switch inherited hidden chrome")
 	}
 	waitIdle()
-	a.player.fullScreen = true
-	tt.Frame()
-	if surface.hidden {
-		t.Fatal("fullscreen transition inherited hidden chrome")
-	}
-	waitIdle()
 	tt.Key(0, ui.KeyH)
 	if surface.hidden {
 		t.Fatal("H did not reveal idle controls")
@@ -347,6 +484,24 @@ func TestPlayerChromePlaybackTransitions(t *testing.T) {
 	tt.Key(0, ui.KeyH)
 	if !surface.hidden {
 		t.Fatal("H did not hide visible controls")
+	}
+	// Native fullscreen hands the standard buttons to AppKit's fullscreen
+	// title bar, so neither the idle HUD nor H may hide them there.
+	a.player.fullScreen = true
+	tt.Frame()
+	if surface.hidden {
+		t.Fatal("fullscreen transition inherited hidden chrome")
+	}
+	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
+	if !a.playerExtra().chrome.hidden {
+		t.Fatal("fullscreen HUD did not hide")
+	}
+	if surface.hidden {
+		t.Fatal("fullscreen idle HUD hid the native traffic lights")
+	}
+	tt.Key(0, ui.KeyH)
+	if surface.hidden {
+		t.Fatal("H hid the native traffic lights in fullscreen")
 	}
 }
 

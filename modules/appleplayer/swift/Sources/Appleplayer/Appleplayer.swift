@@ -904,6 +904,7 @@ final class ApplePlayerView: NSView, Player {
     private(set) var playerLayer: KSPlayerLayer?
     private let embeddedSubtitles = EmbeddedSubtitleView(frame: .zero)
     private weak var selectedEmbeddedTrack: (any SubtitleInfo)?
+    private(set) var pendingAudioTrackID: Int?
     private var currentOptions: KSOptions?
     private var currentRequest: OpenRequest?
 
@@ -963,6 +964,11 @@ final class ApplePlayerView: NSView, Player {
     private var listeners: [UInt64: @Sendable (PlayerSnapshot) -> Void] = [:]
     private var closed = false
     private var chromeHidden = false
+    /// enteringFullScreen bridges the gap between AppKit's
+    /// willEnterFullScreenNotification (when styleMask still reports windowed)
+    /// and didEnterFullScreenNotification (when .fullScreen is set), so a HUD
+    /// fade triggered mid-transition cannot fade or hide the traffic lights.
+    private var enteringFullScreen = false
     /// chromeGeneration invalidates in-flight traffic-light fade completions
     /// when the HUD is toggled again before the previous fade finished.
     private var chromeGeneration = 0
@@ -1028,6 +1034,7 @@ final class ApplePlayerView: NSView, Player {
         super.viewDidMoveToWindow()
         layoutVideoHost()
         playerLayer?.setPlaybackWindow(window)
+        observeFullScreenTransitions(for: window)
         if let win = window {
             win.backgroundColor = .black
             win.titlebarAppearsTransparent = true
@@ -1060,7 +1067,9 @@ final class ApplePlayerView: NSView, Player {
 
     deinit {
         // The run loop retains the timer; stop it when the Go side drops the
-        // object without calling close.
+        // object without calling close. close() removes the fullscreen
+        // observers too; this covers the object being dropped without it.
+        NotificationCenter.default.removeObserver(self)
         runOnMainThread { [pollTimer, abLoopTimer, embeddedSubtitles] in
             pollTimer?.invalidate()
             abLoopTimer?.invalidate()
@@ -1240,14 +1249,44 @@ final class ApplePlayerView: NSView, Player {
         // MEPlayerItem mutates on its FFmpeg open thread and which holds
         // AVStream pointers that are freed when the item is torn down.
         // Enumerating before readyToPlay can therefore race that mutation or
-        // dereference a freed AVStream*, so wait for the engine to settle.
-        guard !closed, let player = playerLayer?.player, player.isReadyToPlay else { return }
+        // dereference a freed AVStream*, so defer selection until readyToPlay.
+        guard !closed else { return }
+        if let av = playerLayer?.player as? KSAVPlayer {
+            bindAVPlayerTracksReady(av)
+        }
+        guard let player = playerLayer?.player, player.isReadyToPlay else {
+            pendingAudioTrackID = trackID
+            return
+        }
+        if applyAudioTrackSelection(trackID: trackID, on: player, emitSnapshot: true) {
+            pendingAudioTrackID = nil
+        } else {
+            pendingAudioTrackID = trackID
+        }
+    }
+
+    @discardableResult
+    private func applyAudioTrackSelection(
+        trackID: Int,
+        on player: MediaPlayerProtocol,
+        emitSnapshot shouldEmit: Bool
+    ) -> Bool {
         let tracks = player.tracks(mediaType: .audio)
         if let target = tracks.first(where: { Int($0.trackID) == trackID }) {
-            player.select(track: target)
+            if let avPlayer = player as? KSAVPlayer {
+                guard avPlayer.selectTrackIfCurrent(target) else {
+                    return false
+                }
+            } else {
+                player.select(track: target)
+            }
             invalidateTrackCache()
-            emitSnapshot()
+            if shouldEmit {
+                emitSnapshot()
+            }
+            return true
         }
+        return false
     }
 
     func selectSubtitleTrack(trackID: Int) {
@@ -1696,6 +1735,19 @@ final class ApplePlayerView: NSView, Player {
                 win.standardWindowButton(kind)?.isHidden = flag
             }
         }
+        let setAlphaImmediate: (CGFloat) -> Void = { value in
+            // Override any active animator() fade with a zero-duration group so
+            // an in-flight fade-out cannot continue pulling alpha to zero.
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                for kind in buttons {
+                    win.standardWindowButton(kind)?.animator().alphaValue = value
+                }
+            }
+            for kind in buttons {
+                win.standardWindowButton(kind)?.alphaValue = value
+            }
+        }
         let setAlpha: (CGFloat) -> Void = { value in
             for kind in buttons {
                 win.standardWindowButton(kind)?.alphaValue = value
@@ -1705,8 +1757,20 @@ final class ApplePlayerView: NSView, Player {
         chromeGeneration += 1
         let generation = chromeGeneration
 
+        // macOS reparents the standard buttons into the fullscreen title bar
+        // and reveals them itself when the pointer reaches the top edge.
+        // Hiding or fading them with the HUD (including during the entry
+        // transition after willEnterFullScreen, before .fullScreen is set)
+        // would leave that bar blank, with no close, minimize or
+        // exit-fullscreen control, so AppKit owns them throughout fullscreen.
+        if win.styleMask.contains(.fullScreen) || enteringFullScreen {
+            setAlphaImmediate(1)
+            setHidden(false)
+            return
+        }
+
         guard animated else {
-            setAlpha(hidden ? 0 : 1)
+            setAlphaImmediate(hidden ? 0 : 1)
             setHidden(hidden)
             return
         }
@@ -1719,9 +1783,15 @@ final class ApplePlayerView: NSView, Player {
                 }
             } completionHandler: { [weak self] in
                 MainActor.assumeIsolated {
-                    // A fade-in started meanwhile bumped the generation; its
-                    // completion owns the final state.
+                    // A fade-in or fullscreen entry started meanwhile bumped
+                    // the generation or set enteringFullScreen; never hide
+                    // fullscreen traffic lights.
                     guard let self, self.chromeGeneration == generation else { return }
+                    if win.styleMask.contains(.fullScreen) || self.enteringFullScreen {
+                        setAlphaImmediate(1)
+                        setHidden(false)
+                        return
+                    }
                     setHidden(true)
                 }
             }
@@ -1742,6 +1812,71 @@ final class ApplePlayerView: NSView, Player {
                 }
             }
         }
+    }
+
+    /// observeFullScreenTransitions follows the host window's native fullscreen
+    /// transitions. AppKit reparents the standard buttons into the fullscreen
+    /// title bar, and a fade that hid them with the HUD would leave that bar
+    /// with no close, minimize or exit-fullscreen control.
+    private func observeFullScreenTransitions(for win: NSWindow?) {
+        removeFullScreenTransitions()
+        guard let win else { return }
+        let center = NotificationCenter.default
+        center.addObserver(
+            self, selector: #selector(applePlayerWindowWillEnterFullScreen(_:)),
+            name: NSWindow.willEnterFullScreenNotification, object: win)
+        center.addObserver(
+            self, selector: #selector(applePlayerWindowDidEnterFullScreen(_:)),
+            name: NSWindow.didEnterFullScreenNotification, object: win)
+        center.addObserver(
+            self, selector: #selector(applePlayerWindowWillExitFullScreen(_:)),
+            name: NSWindow.willExitFullScreenNotification, object: win)
+        center.addObserver(
+            self, selector: #selector(applePlayerWindowDidExitFullScreen(_:)),
+            name: NSWindow.didExitFullScreenNotification, object: win)
+    }
+
+    @objc private func applePlayerWindowWillEnterFullScreen(_ note: Notification) {
+        guard let win = note.object as? NSWindow, win === window else { return }
+        enteringFullScreen = true
+        settleFullScreenChrome(for: win)
+    }
+
+    @objc private func applePlayerWindowDidEnterFullScreen(_ note: Notification) {
+        guard let win = note.object as? NSWindow, win === window else { return }
+        enteringFullScreen = false
+        settleFullScreenChrome(for: win)
+    }
+
+    @objc private func applePlayerWindowWillExitFullScreen(_ note: Notification) {
+        guard let win = note.object as? NSWindow, win === window else { return }
+        enteringFullScreen = false
+        settleFullScreenChrome(for: win)
+    }
+
+    @objc private func applePlayerWindowDidExitFullScreen(_ note: Notification) {
+        guard let win = note.object as? NSWindow, win === window else { return }
+        enteringFullScreen = false
+        settleFullScreenChrome(for: win)
+    }
+
+    /// settleFullScreenChrome shows the standard buttons as the window enters
+    /// or leaves native fullscreen. The HUD reappears on both transitions, and
+    /// the next setChromeHidden re-hides the buttons if it is still hidden, so
+    /// recording the visible state keeps that later hide from being
+    /// deduplicated away.
+    private func settleFullScreenChrome(for win: NSWindow) {
+        chromeHidden = false
+        applyChromeVisibility(to: win, hidden: false, animated: false)
+    }
+
+    private func removeFullScreenTransitions() {
+        enteringFullScreen = false
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.willEnterFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.didEnterFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.willExitFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
     }
 
     func captureScreenshot(outputPath: String) async throws {
@@ -2230,6 +2365,7 @@ final class ApplePlayerView: NSView, Player {
             applyChromeVisibility(to: win, hidden: false, animated: false)
         }
         chromeHidden = false
+        removeFullScreenTransitions()
         listeners.removeAll()
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
@@ -2270,21 +2406,22 @@ final class ApplePlayerView: NSView, Player {
     }
 
     private func buildOptions(req: OpenRequest, url: URL) -> KSOptions {
-        let options = ApplePlaybackOptions(preferredDPI: req.preferredDPI)
+        let options = ApplePlaybackOptions(preferredDPI: req.preferredDPI, lowMemoryProfile: req.lowMemoryProfile)
         options.automaticWindowResize = false
         options.registerRemoteControll = false
         options.hardwareDecode = req.hardwareDecode
         options.isSecondOpen = req.secondOpen
         if req.secondOpen, !url.isFileURL {
-            // 38+ Mbps 4K HEVC live streams carry ~5 MB/s and 1.5-2.5 s GOPs.
-            // FFmpeg's avformat_find_stream_info exits early as soon as SPS/PPS
-            // and audio parameters are parsed (typically 0.4-1.5 s), so giving
-            // a 16 MB / 3.0 s ceiling avoids mid-GOP 0x0 / 0 fps fallback while
-            // keeping fast streams snappy. Leave AVFMT_FLAG_NOBUFFER off so
-            // probed packets immediately seed the decoder buffer.
-            options.probesize = 16_000_000
-            options.maxAnalyzeDuration = 3_000_000
+            // Fast-start demuxer probe budget for network streams: 1 MB / 0.6 s
+            // and 4-frame fps probing keep avformat_find_stream_info snappy on
+            // standard IPTV/HLS streams. MEPlayerItem automatically retries once
+            // with 16 MB / 3.0 s if any video stream lacks codec parameters.
+            // Leave AVFMT_FLAG_NOBUFFER off so probed packets stay in FFmpeg's
+            // packet_buffer for immediate IDR decode.
+            options.probesize = 1_000_000
+            options.maxAnalyzeDuration = 600_000
             options.nobuffer = false
+            options.formatContextOptions["fpsprobesize"] = 4
             options.formatContextOptions["scan_all_pmts"] = 0
         }
         options.autoDeInterlace = req.autoDeinterlace
@@ -2305,6 +2442,27 @@ final class ApplePlayerView: NSView, Player {
         // Keep KSPlayer's 30 s default max buffer ceiling (resume watermark at 15 s)
         // so 10-second live HLS segments never starve the decoder between fetches.
         options.maxBufferDuration = max(options.preferredForwardBufferDuration * 6.0, 30.0)
+        // Leave AVPlayerItem.preferredForwardBufferDuration at 0 (automatic
+        // AVFoundation ABR read-ahead) by default; under the low-memory profile
+        // cap to 3.0 s (or 1.0 s when secondOpen is also active so split-screen
+        // startup does not hoard 3.0 s upfront).
+        if req.lowMemoryProfile {
+            options.avPlayerForwardBufferDuration = req.secondOpen ? 1.0 : 3.0
+        } else {
+            options.avPlayerForwardBufferDuration = 0
+        }
+        if req.liveStream {
+            options.explicitLiveStream = true
+            options.isLiveStream = true
+        }
+        if req.lowMemoryProfile {
+            options.maxBufferDuration = min(options.maxBufferDuration, 4.0)
+            options.preferredForwardBufferDuration = min(options.preferredForwardBufferDuration, options.maxBufferDuration)
+            let cappedProbesize = min(options.probesize ?? 2_000_000, 2_000_000)
+            options.probesize = cappedProbesize
+            options.formatContextOptions["probesize"] = Int(cappedProbesize)
+            options.decoderOptions["threads"] = "2"
+        }
 
         let headers = KSHTTPHeaderSanitizer.playbackHeaders(req.headers, userAgent: req.userAgent, referer: req.referer)
         if let userAgent = headers["User-Agent"] {
@@ -2519,8 +2677,20 @@ final class ApplePlayerView: NSView, Player {
                     self.emitSnapshot()
                 }
             }
+            bindAVPlayerTracksReady(av)
         } else {
             player.playbackVolume = hardware
+        }
+    }
+
+    private func bindAVPlayerTracksReady(_ av: KSAVPlayer) {
+        guard av.onTracksReady == nil else { return }
+        av.onTracksReady = { [weak self, weak av] in
+            guard let self, let av, (self.playerLayer?.player as? KSAVPlayer) === av else { return }
+            if let pendingID = self.pendingAudioTrackID,
+               self.applyAudioTrackSelection(trackID: pendingID, on: av, emitSnapshot: true) {
+                self.pendingAudioTrackID = nil
+            }
         }
     }
 
@@ -2753,6 +2923,7 @@ final class ApplePlayerView: NSView, Player {
 
     private func teardownLayer(resetState: Bool) {
         selectedEmbeddedTrack = nil
+        pendingAudioTrackID = nil
         embeddedSubtitles.clear()
         embeddedSubtitles.removeFromSuperview()
         desiredPlaying = false
@@ -3268,8 +3439,10 @@ final class ApplePlayerView: NSView, Player {
 
 private final class ApplePlaybackOptions: KSOptions {
     private let prefersLowBitRate: Bool?
+    private let lowMemoryProfile: Bool
 
-    init(preferredDPI: String) {
+    init(preferredDPI: String, lowMemoryProfile: Bool = false) {
+        self.lowMemoryProfile = lowMemoryProfile
         switch preferredDPI.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "流畅优先", "low":
             prefersLowBitRate = true
@@ -3287,7 +3460,10 @@ private final class ApplePlaybackOptions: KSOptions {
     }
 
     override func videoFrameMaxCount(fps: Float, naturalSize: CGSize, isLive: Bool) -> UInt8 {
-        isLive ? 12 : super.videoFrameMaxCount(fps: fps, naturalSize: naturalSize, isLive: isLive)
+        if lowMemoryProfile {
+            return min(4, super.videoFrameMaxCount(fps: fps, naturalSize: naturalSize, isLive: isLive))
+        }
+        return isLive ? 12 : super.videoFrameMaxCount(fps: fps, naturalSize: naturalSize, isLive: isLive)
     }
 
     override func wantedVideo(tracks: [MediaPlayerTrack]) -> Int? {
@@ -3338,6 +3514,10 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "ready"
             invalidateTrackCache()
             applyPlaybackSettings()
+            if let pendingID = pendingAudioTrackID,
+               applyAudioTrackSelection(trackID: pendingID, on: layer.player, emitSnapshot: false) {
+                pendingAudioTrackID = nil
+            }
             // The layer applies a seek deferred during loading after this
             // delegate call returns. Catch it even if ready parked the timer.
             DispatchQueue.main.async { [weak self, weak layer] in

@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
@@ -3513,5 +3517,530 @@ func BenchmarkSettingsNamedProxyBadgeUpdate(b *testing.B) {
 		}
 		a.publishUI(changeSettings)
 		tt.Frame()
+	}
+}
+
+func TestSettingsWindowVibrantRailAndSeam(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settings.appearance = "跟随系统"
+	a.settingsCategoryID = "language"
+
+	tt := newUITester(t, a.settingsWindowView, 900, 620)
+	tt.SetVibrancy(true)
+	tt.Frame()
+
+	// Empty space in the 214-DIP left rail (between nav list and bottom reset row).
+	const railX, railY = 4, 520
+	// Seam at x=214 vs detail pane left padding at x=220 (inside detail body).
+	const seamX, detailX, seamY = 214, 220, 200
+
+	img := tt.Image()
+	if got := img.RGBAAt(railX, railY); got.A != 0 {
+		t.Fatalf("vibrant 跟随系统: expected transparent rail pixel at (%d,%d), got %+v", railX, railY, got)
+	}
+	if seam, detail := img.RGBAAt(seamX, seamY), img.RGBAAt(detailX, seamY); seam != detail {
+		t.Fatalf("vibrant 跟随系统: expected no opaque vertical divider at x=%d; seam=%+v detail=%+v", seamX, seam, detail)
+	}
+
+	// Measure vibrancy toggle binding cost before repeated language switches.
+	measureVibrancyToggleBindings := func() int {
+		before := tt.Stats().Bindings
+		tt.SetVibrancy(false)
+		tt.SetVibrancy(true)
+		return tt.Stats().Bindings - before
+	}
+	baselineBindings := measureVibrancyToggleBindings()
+
+	// Switching to forced light mode makes the rail opaque and reveals the 1-DIP hairline.
+	a.settings.appearance = "浅色"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+	imgLight := tt.Image()
+	if got := imgLight.RGBAAt(railX, railY); got.A != 255 {
+		t.Fatalf("浅色: expected opaque rail pixel at (%d,%d), got %+v", railX, railY, got)
+	}
+	if seam, detail := imgLight.RGBAAt(seamX, seamY), imgLight.RGBAAt(detailX, seamY); seam.A != 255 || seam == detail {
+		t.Fatalf("浅色: expected 1-DIP opaque hairline at x=%d distinct from detail bg; seam=%+v detail=%+v", seamX, seam, detail)
+	}
+
+	// Switching back to 跟随系统 restores translucency and removes the opaque seam.
+	a.settings.appearance = "跟随系统"
+	a.publishUI(changeAppearance)
+	tt.Frame()
+	imgBack := tt.Image()
+	if got := imgBack.RGBAAt(railX, railY); got.A != 0 {
+		t.Fatalf("restored 跟随系统: expected transparent rail pixel at (%d,%d), got %+v", railX, railY, got)
+	}
+	if seam, detail := imgBack.RGBAAt(seamX, seamY), imgBack.RGBAAt(detailX, seamY); seam != detail {
+		t.Fatalf("restored 跟随系统: expected no opaque vertical divider at x=%d; seam=%+v detail=%+v", seamX, seam, detail)
+	}
+
+	// Switching language multiple times must not stack root style layers or break vibrancy.
+	for _, lang := range []string{"English", "简体中文", "English", "简体中文", "English", "简体中文"} {
+		a.settings.language = lang
+		a.publishUI(changeAppearance)
+		tt.Frame()
+	}
+	imgAfterLang := tt.Image()
+	if got := imgAfterLang.RGBAAt(railX, railY); got.A != 0 {
+		t.Fatalf("after language switches: expected transparent rail pixel at (%d,%d), got %+v", railX, railY, got)
+	}
+	if seam, detail := imgAfterLang.RGBAAt(seamX, seamY), imgAfterLang.RGBAAt(detailX, seamY); seam != detail {
+		t.Fatalf("after language switches: expected no opaque vertical divider at x=%d; seam=%+v detail=%+v", seamX, seam, detail)
+	}
+	afterLangBindings := measureVibrancyToggleBindings()
+	if afterLangBindings > baselineBindings {
+		t.Fatalf("root style layers accumulated across language switches: bindings delta grew from %d to %d", baselineBindings, afterLangBindings)
+	}
+	// Structural check: c.Root().Style must live in mountSettings (once per window mount)
+	// and never inside buildSettingsWindow (which rebuilds inside ui.DynamicOn on language flips).
+	if got := countFuncCallPattern(t, "settings_page.go", "mountSettings", "Root", "Style"); got != 1 {
+		t.Fatalf("mountSettings Root().Style call count = %d, want 1", got)
+	}
+	if got := countFuncCallPattern(t, "settings_page.go", "buildSettingsWindow", "Root", "Style"); got != 0 {
+		t.Fatalf("buildSettingsWindow Root().Style call count = %d, want 0 (must not append root layers per language switch)", got)
+	}
+}
+
+// countFuncCallPattern counts calls matching either `<ident>(...)` (when method == "")
+// or `<recv>.<target>().<method>(...)` inside the named function declaration of file.
+func countFuncCallPattern(t *testing.T, file, funcName, target, method string) int {
+	t.Helper()
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", file, err)
+	}
+	var fnBody *ast.BlockStmt
+	for _, decl := range parsed.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == funcName {
+			fnBody = fn.Body
+			break
+		}
+	}
+	if fnBody == nil {
+		t.Fatalf("function %s not found in %s", funcName, file)
+	}
+	count := 0
+	ast.Inspect(fnBody, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if method == "" {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == target {
+				count++
+			}
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != method {
+			return true
+		}
+		innerCall, ok := sel.X.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		innerSel, ok := innerCall.Fun.(*ast.SelectorExpr)
+		if ok && innerSel.Sel.Name == target {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func TestStandaloneModalThemeAndNoDuplicateThemeWatches(t *testing.T) {
+	assertStandaloneModalThemes := func(t *testing.T, name string, view func(*app) func()) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			a := newApp()
+			a.settings.language = "简体中文"
+			a.settings.appearance = "浅色"
+			tt := newUITester(t, view(a), 640, 480)
+			tt.Frame()
+			lightPx := tt.Image().RGBAAt(4, 4)
+			if lightPx.A != 255 {
+				t.Fatalf("%s light: expected opaque root background at (4,4), got %+v", name, lightPx)
+			}
+
+			a.settings.appearance = "深色"
+			a.publishUI(changeAppearance)
+			tt.Frame()
+			darkPx := tt.Image().RGBAAt(4, 4)
+			if darkPx.A != 255 {
+				t.Fatalf("%s dark: expected opaque root background at (4,4), got %+v", name, darkPx)
+			}
+			lightLum := int(lightPx.R) + int(lightPx.G) + int(lightPx.B)
+			darkLum := int(darkPx.R) + int(darkPx.G) + int(darkPx.B)
+			if darkLum >= lightLum {
+				t.Fatalf("%s: expected dark root background to be darker than light; light=%+v dark=%+v", name, lightPx, darkPx)
+			}
+		})
+	}
+
+	assertStandaloneModalThemes(t, "share_link_modal", func(a *app) func() { return a.renderShareLinkModal })
+	assertStandaloneModalThemes(t, "standalone_add_config_modal", func(a *app) func() { return a.renderAddConfigModal })
+	assertStandaloneModalThemes(t, "config_form_window", func(a *app) func() { return a.configFormWindowView })
+
+	t.Run("standalone_roots_explicit_and_no_duplicate_applyAPTVTheme", func(t *testing.T) {
+		if got := countFuncCallPattern(t, "split_window.go", "watchSplitWindowUI", "applyAPTVTheme", ""); got != 0 {
+			t.Fatalf("watchSplitWindowUI applyAPTVTheme call count = %d, want 0 (leaks 2 watches per appearance change)", got)
+		}
+		if got := countFuncCallPattern(t, "split_window.go", "mountSplit", "applyAPTVTheme", ""); got != 1 {
+			t.Fatalf("mountSplit applyAPTVTheme call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "config_modals.go", "initModalFormHost", "applyAPTVTheme", ""); got != 0 {
+			t.Fatalf("initModalFormHost applyAPTVTheme call count = %d, want 0 (doubles watches on mainWin)", got)
+		}
+		if got := countFuncCallPattern(t, "config_modals.go", "standaloneModalWindow", "applyAPTVTheme", ""); got != 1 {
+			t.Fatalf("standaloneModalWindow applyAPTVTheme call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "config_modals.go", "standaloneModalWindow", "Root", "Style"); got != 1 {
+			t.Fatalf("standaloneModalWindow Root().Style call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "config_modals.go", "mountConfigForm", "applyAPTVTheme", ""); got != 1 {
+			t.Fatalf("mountConfigForm applyAPTVTheme call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "config_modals.go", "mountConfigForm", "Root", "Style"); got != 1 {
+			t.Fatalf("mountConfigForm Root().Style call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "share_link_ui.go", "renderShareLinkModal", "applyAPTVTheme", ""); got != 1 {
+			t.Fatalf("renderShareLinkModal applyAPTVTheme call count = %d, want 1", got)
+		}
+		if got := countFuncCallPattern(t, "share_link_ui.go", "renderShareLinkModal", "Root", "Style"); got != 1 {
+			t.Fatalf("renderShareLinkModal Root().Style call count = %d, want 1", got)
+		}
+	})
+
+	t.Run("split_window_no_duplicate_theme_watches", func(t *testing.T) {
+		a := newApp()
+		a.settings.language = "简体中文"
+		a.settings.appearance = "浅色"
+		tt := newUITester(t, a.splitWindowView, 800, 500)
+		tt.Frame()
+
+		toggle := func(appearance string) int {
+			before := tt.Stats().Bindings
+			a.settings.appearance = appearance
+			a.publishUI(changeAppearance)
+			tt.Frame()
+			return tt.Stats().Bindings - before
+		}
+		// Warm up one transition, then verify repeated appearance events stay O(1).
+		_ = toggle("深色")
+		first := toggle("浅色")
+		for i := 0; i < 8; i++ {
+			if i%2 == 0 {
+				_ = toggle("深色")
+			} else {
+				_ = toggle("浅色")
+			}
+		}
+		_ = toggle("深色")
+		later := toggle("浅色")
+		if later > first {
+			t.Fatalf("split window leaked theme watches across appearance changes: first=%d later=%d", first, later)
+		}
+	})
+
+	t.Run("main_window_modal_host_themes_without_leak", func(t *testing.T) {
+		a := newApp()
+		a.settings.language = "简体中文"
+		a.settings.appearance = "浅色"
+		tt := newUITester(t, a.view, 900, 620)
+		tt.Frame()
+
+		toggle := func(appearance string) int {
+			before := tt.Stats().Bindings
+			a.settings.appearance = appearance
+			a.publishUI(changeAppearance)
+			tt.Frame()
+			return tt.Stats().Bindings - before
+		}
+		_ = toggle("深色")
+		first := toggle("浅色")
+		for i := 0; i < 6; i++ {
+			if i%2 == 0 {
+				_ = toggle("深色")
+			} else {
+				_ = toggle("浅色")
+			}
+		}
+		// End on 深色 before sampling later so both first and later measure a real 深色 -> 浅色 flip.
+		_ = toggle("深色")
+		later := toggle("浅色")
+		if later > first {
+			t.Fatalf("main window leaked watches across appearance changes: first=%d later=%d", first, later)
+		}
+	})
+}
+
+func TestBackupRestoreRejectsMutatedFileAfterPreviewTOCTOU(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode store.BackupRestoreMode
+		lang string
+		want string
+	}{
+		{
+			name: "merge_zh",
+			mode: store.BackupRestoreMerge,
+			lang: "简体中文",
+			want: "备份文件在预览后已发生变化，请重新选择",
+		},
+		{
+			name: "replace_en",
+			mode: store.BackupRestoreReplace,
+			lang: "English",
+			want: "The backup file changed after preview; please select it again.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Build a valid preview backup and a distinct tampered backup.
+			previewSrc := newTestAppWithStore(t)
+			if err := previewSrc.saveAndActivateConfig(&model.Config{
+				ID:    "preview-cfg",
+				Title: "Previewed Config",
+				Type:  model.ConfigTypeBlank,
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			backupPath := filepath.Join(t.TempDir(), "backup.json")
+			if err := previewSrc.exportBackupToPath(backupPath); err != nil {
+				t.Fatal(err)
+			}
+			previewBytes, err := os.ReadFile(backupPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tamperedSrc := newTestAppWithStore(t)
+			if err := tamperedSrc.saveAndActivateConfig(&model.Config{
+				ID:    "tampered-cfg",
+				Title: "Tampered Config",
+				Type:  model.ConfigTypeBlank,
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			tamperedPath := filepath.Join(t.TempDir(), "tampered.json")
+			if err := tamperedSrc.exportBackupToPath(tamperedPath); err != nil {
+				t.Fatal(err)
+			}
+			tamperedBytes, err := os.ReadFile(tamperedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Target app holds existing data in SQLite that must remain untouched if backupPath mutates after preview.
+			a := newTestAppWithStore(t)
+			a.settings.language = tc.lang
+			if err := a.saveAndActivateConfig(&model.Config{
+				ID:    "orig-cfg",
+				Title: "Original Untouched Config",
+				Type:  model.ConfigTypeBlank,
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			epochBefore := a.storeEpoch.Load()
+
+			oldDialog := backupOpenDialog
+			t.Cleanup(func() { backupOpenDialog = oldDialog })
+			win := new(mygo.Window)
+			jobs := make(chan func(), 8)
+			a.setWindowHooks(windowHooks{
+				settingsWin: func() *mygo.Window { return win },
+				dispatch:    func(fn func()) { jobs <- fn },
+			})
+			backupOpenDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+				return []string{backupPath}, nil
+			}
+
+			// Step 1: Preview file in picker.
+			a.pickBackupForRestoreAsync(tc.mode)
+			takeUICompletion(t, jobs)()
+			for len(jobs) > 0 {
+				(<-jobs)()
+			}
+			if !a.backupScopeOpen || !a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != sha256.Sum256(previewBytes) {
+				t.Fatalf("picker did not record preview SHA-256 digest: open=%v has=%v", a.backupScopeOpen, a.backupScopeHasSHA256)
+			}
+
+			// Step 2: Mutate the file on disk AFTER preview and BEFORE confirm!
+			if err := os.WriteFile(backupPath, tamperedBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 3: Confirm restore through the Settings UI modal(s).
+			tt := newUITester(t, a.settingsWindowView, 860, 680)
+			tt.Frame()
+			confirmScopeLabel := i18n.T(tc.lang, "继续")
+			if err := tt.Click(confirmScopeLabel); err != nil {
+				t.Fatalf("click %q: %v (texts=%q)", confirmScopeLabel, err, tt.Texts())
+			}
+			tt.Frame()
+			if tc.mode == store.BackupRestoreReplace {
+				replaceConfirm := i18n.T(tc.lang, "确认覆盖还原")
+				if err := tt.Click(replaceConfirm); err != nil {
+					t.Fatalf("click %q: %v (texts=%q)", replaceConfirm, err, tt.Texts())
+				}
+				tt.Frame()
+			}
+			// Pending digest must be cleared from app state once confirmation dispatches the worker.
+			if a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != ([32]byte{}) {
+				t.Fatal("pending backup SHA-256 was not cleared after confirmation")
+			}
+
+			takeUICompletion(t, jobs)()
+			for len(jobs) > 0 {
+				(<-jobs)()
+			}
+
+			if a.backupBusy {
+				t.Fatal("backupBusy remained true after TOCTOU rejection")
+			}
+			if a.storeEpoch.Load() != epochBefore {
+				t.Fatalf("storeEpoch changed from %d to %d despite TOCTOU rejection", epochBefore, a.storeEpoch.Load())
+			}
+			rows, err := a.store.ListConfigSummaries()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].ID != "orig-cfg" {
+				t.Fatalf("SQLite was modified despite TOCTOU mismatch: rows=%+v", rows)
+			}
+			if len(a.pendingToasts) == 0 || !strings.Contains(a.pendingToasts[len(a.pendingToasts)-1].Title, tc.want) {
+				t.Fatalf("expected localized TOCTOU error %q in pendingToasts=%+v", tc.want, a.pendingToasts)
+			}
+		})
+	}
+}
+
+func TestBackupScopeEscapeClearsPendingPathAndSHA256(t *testing.T) {
+	previewSrc := newTestAppWithStore(t)
+	if err := previewSrc.saveAndActivateConfig(&model.Config{
+		ID:    "preview-cfg",
+		Title: "Preview Config",
+		Type:  model.ConfigTypeBlank,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "escape-preview.json")
+	if err := previewSrc.exportBackupToPath(backupPath); err != nil {
+		t.Fatal(err)
+	}
+	previewBytes, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := sha256.Sum256(previewBytes)
+
+	for _, mode := range []store.BackupRestoreMode{store.BackupRestoreMerge, store.BackupRestoreReplace} {
+		t.Run(string(mode), func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.settings.language = "简体中文"
+
+			oldDialog := backupOpenDialog
+			t.Cleanup(func() { backupOpenDialog = oldDialog })
+			win := new(mygo.Window)
+			jobs := make(chan func(), 8)
+			a.setWindowHooks(windowHooks{
+				settingsWin: func() *mygo.Window { return win },
+				dispatch:    func(fn func()) { jobs <- fn },
+			})
+			backupOpenDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+				return []string{backupPath}, nil
+			}
+
+			a.pickBackupForRestoreAsync(mode)
+			takeUICompletion(t, jobs)()
+			for len(jobs) > 0 {
+				(<-jobs)()
+			}
+			if !a.backupScopeOpen || a.backupScopePendingPath != backupPath || !a.backupScopeHasCounts ||
+				!a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != wantDigest {
+				t.Fatalf("picker did not seed pending restore state: open=%v path=%q hasCounts=%v hasSHA256=%v",
+					a.backupScopeOpen, a.backupScopePendingPath, a.backupScopeHasCounts, a.backupScopeHasSHA256)
+			}
+
+			tt := newUITester(t, a.settingsWindowView, 860, 680)
+			tt.Frame()
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+
+			if a.backupScopeOpen || a.backupScopeAction != "" {
+				t.Fatalf("Escape left backup scope modal state active: open=%v action=%q", a.backupScopeOpen, a.backupScopeAction)
+			}
+			if a.backupScopePendingPath != "" || a.backupScopePendingMode != "" {
+				t.Fatalf("Escape retained pending restore path/mode: path=%q mode=%q", a.backupScopePendingPath, a.backupScopePendingMode)
+			}
+			if a.backupScopeHasCounts || a.backupScopeCounts != (store.BackupRestoreSummary{}) {
+				t.Fatalf("Escape retained pending backup counts: hasCounts=%v counts=%+v", a.backupScopeHasCounts, a.backupScopeCounts)
+			}
+			if a.backupScopeHasSHA256 || a.backupScopePendingSHA256 != ([32]byte{}) {
+				t.Fatalf("Escape retained pending backup SHA-256 digest: hasSHA256=%v digest=%x", a.backupScopeHasSHA256, a.backupScopePendingSHA256)
+			}
+		})
+	}
+}
+
+func TestDLNAReceiverRowStacksTitleAndDescriptionVertically(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "advanced"
+
+	tt := newUITester(t, a.settingsWindowView, 820, 1600)
+	tt.Frame()
+
+	rowBtn, ok := tt.AccessByRole(ui.RoleButton, "本机投屏接收")
+	if !ok {
+		t.Fatal("missing DLNA receiver label button in Advanced settings")
+	}
+	// A two-line vertical label button (title 13.5px + gap 2px + subtitle 11.5px) must be
+	// taller than a single horizontal line (~18-20px) and left-aligned with other toggle rows.
+	if rowBtn.Bounds.H < 30 {
+		t.Fatalf("DLNA receiver label button height = %.1f, want >= 30 (stacked title + description)", rowBtn.Bounds.H)
+	}
+	refBtn, ok := tt.AccessByRole(ui.RoleButton, "系统 HTTP 代理")
+	if !ok {
+		t.Fatal("missing reference toggle row 系统 HTTP 代理")
+	}
+	diffX := rowBtn.Bounds.X - refBtn.Bounds.X
+	if diffX < -2 || diffX > 2 {
+		t.Fatalf("DLNA receiver button X = %.1f, want aligned with reference toggle row X = %.1f", rowBtn.Bounds.X, refBtn.Bounds.X)
+	}
+}
+
+func TestBackupScopeModalShowsAllEightExportRowsWithoutClipping(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "简体中文"
+	a.openBackupExportScope()
+
+	// Windows 11 200% DPI work area height (656 DIPs) clamps Settings to 820x656.
+	tt := newUITester(t, a.settingsWindowView, 820, 656)
+	tt.Frame()
+
+	firstRow, ok := tt.AccessByRole(ui.RoleButton, "配置源")
+	if !ok {
+		t.Fatal("missing first backup scope row 配置源")
+	}
+	lastRow, ok := tt.AccessByRole(ui.RoleButton, "网页书签")
+	if !ok {
+		t.Fatal("missing 8th backup scope row 网页书签")
+	}
+	cancelBtn, ok := tt.AccessByRole(ui.RoleButton, "取消")
+	if !ok {
+		t.Fatal("missing footer 取消 button")
+	}
+	if firstRow.Bounds.H < 14 || lastRow.Bounds.H < 14 {
+		t.Fatalf("unexpected row heights: first=%.1f last=%.1f", firstRow.Bounds.H, lastRow.Bounds.H)
+	}
+	// The 8th row must sit completely above the modal action footer without being clipped in half.
+	if lastRow.Bounds.Y+lastRow.Bounds.H > cancelBtn.Bounds.Y-4 {
+		t.Fatalf("8th backup scope row bottom (%.1f) clips into footer (Y=%.1f)", lastRow.Bounds.Y+lastRow.Bounds.H, cancelBtn.Bounds.Y)
+	}
+	if lastRow.Bounds.Y+lastRow.Bounds.H > 656 {
+		t.Fatalf("8th backup scope row overflows 656px viewport: bottom=%.1f", lastRow.Bounds.Y+lastRow.Bounds.H)
 	}
 }

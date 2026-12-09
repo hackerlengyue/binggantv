@@ -22,11 +22,14 @@ func TestDrawerSlidesInAtItsEdge(t *testing.T) {
 	open := ui.NewSignal(true)
 	tt := drawerTester(t, open, DrawerProps{Title: "Settings"})
 	settle(tt)
-	title, ok := tt.Find("Settings")
-	if !ok || title.X != 800-378+16 {
-		t.Fatalf("title at %+v (shown %v), want x %v", title, ok, 800-378+16)
+	panel, ok := tt.AccessByRole(ui.RoleDialog, "Settings")
+	if !ok || panel.Bounds.X != 800-378 {
+		t.Fatalf("panel at %+v (shown %v), want x %v", panel.Bounds, ok, 800-378)
 	}
-	if body, _ := tt.Find("Body text"); body.Y < title.Y+title.H {
+	if !tt.HasText("Settings") {
+		t.Errorf("no title in %q", tt.Texts())
+	}
+	if body, _ := tt.Find("Body text"); body.Y < panel.Bounds.Y+40 {
 		t.Errorf("body at %+v, want under the header", body)
 	}
 	if got, want := testkit.PixelAt(tt, 800, 10, 10), testkit.Over(tk.BgLayout, tk.BgMask); !testkit.Near(got, want) {
@@ -87,13 +90,15 @@ func TestDrawerPlacementAndSize(t *testing.T) {
 	open := ui.NewSignal(true)
 	tt := drawerTester(t, open, DrawerProps{Title: "Filters", Placement: Left, Size: 300})
 	settle(tt)
-	if r, _ := tt.Find("Filters"); r.X != 16 {
-		t.Errorf("left drawer title at x %v, want 16", r.X)
+	panel, ok := tt.AccessByRole(ui.RoleDialog, "Filters")
+	if !ok || panel.Bounds.X != 0 || panel.Bounds.W != 300 || panel.Bounds.H != 600 {
+		t.Errorf("left drawer at %+v, want 300 wide at x 0, full height", panel.Bounds)
 	}
 	tt = drawerTester(t, open, DrawerProps{Title: "Terminal", Placement: Bottom})
 	settle(tt)
-	if r, _ := tt.Find("Terminal"); r.Y < 600-378 || r.Y > 600-378+20 || r.X != 16 {
-		t.Errorf("bottom drawer title at %+v, want in a 378 DIP panel along the bottom", r)
+	panel, ok = tt.AccessByRole(ui.RoleDialog, "Terminal")
+	if !ok || panel.Bounds.Y != 600-378 || panel.Bounds.W != 800 || panel.Bounds.H != 378 {
+		t.Errorf("bottom drawer at %+v, want a 378 DIP panel along the bottom", panel.Bounds)
 	}
 }
 
@@ -144,5 +149,14 @@ func TestDrawerNoCloseButton(t *testing.T) {
 	}
 	if !tt.HasText("Settings") {
 		t.Errorf("texts %q, want the title", tt.Texts())
+	}
+}
+
+func TestDrawerNamesItsDialog(t *testing.T) {
+	open := ui.NewSignal(true)
+	tt := drawerTester(t, open, DrawerProps{Title: "Settings"})
+	settle(tt)
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Settings"); !ok {
+		t.Error("the drawer has no name")
 	}
 }

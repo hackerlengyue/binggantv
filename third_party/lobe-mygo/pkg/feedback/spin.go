@@ -143,11 +143,16 @@ func spinPercent(p SpinProps) func() float32 {
 }
 
 func percentRing(read func() float32, size float32) {
+	// The tokens of the theme around the ring, read live: a theme.Scope's as its
+	// accent changes, or the window's. The reader resolves the scope exactly even
+	// in a window not drawn active, where TokensFor cannot tell the scope's
+	// dimmed copy from the window's.
+	tokens := theme.TokensReader()
 	frac := ui.NewMemo(func() float32 { return clampFloat(read(), 0, 100) / 100 })
 	ring := ui.Box().IgnoreInput(true)
 	ring.Style(s.Width(size), s.Height(size), s.NoShrink(true))
 	ring.Draw(func(pt *ui.Painter, r ui.Rect) {
-		tk := theme.TokensFor(pt.Theme())
+		tk := tokens.Peek()
 		f := frac.Peek()
 		k := r.W / 24
 		cx, cy, rad := r.X+12*k, r.Y+12*k, 9*k
@@ -171,6 +176,7 @@ func percentRing(read func() float32, size float32) {
 	})
 	ui.Effect(func() {
 		_ = frac.Get()
+		_ = tokens.Get()
 		ring.Repaint()
 	})
 }
@@ -178,12 +184,14 @@ func percentRing(read func() float32, size float32) {
 const networkPeriod = 20 * time.Second
 
 func networkGlyph(size float32) {
+	// The tokens of the theme around the glyph, as percentRing reads them.
+	tokens := theme.TokensReader()
 	box := ui.Box().IgnoreInput(true)
 	box.Style(s.Width(size), s.Height(size), s.NoShrink(true))
 	progress := ui.Loop(networkPeriod, ui.Linear)
 	box.Draw(func(pt *ui.Painter, r ui.Rect) {
 		t := float64(progress.Peek()) * networkPeriod.Seconds()
-		color := theme.TokensFor(pt.Theme()).TextSecondary
+		color := tokens.Peek().TextSecondary
 		k := size / 100
 		at := func(x, y float32) (float32, float32) { return r.X + x*k, r.Y + y*k }
 		node := max(6, 2/k) * k / 2
@@ -225,6 +233,7 @@ func networkGlyph(size float32) {
 	})
 	ui.Effect(func() {
 		_ = progress.Get()
+		_ = tokens.Get()
 		box.Repaint()
 	})
 }

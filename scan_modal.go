@@ -20,6 +20,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
+	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -94,6 +95,60 @@ var scanWorkerGen = map[*app]uint64{}
 // A per-hit linear scan of the result slice made publishing N reachable channels
 // O(N²); a set lookup keeps every hit O(1).
 var scanSeenIndexes = map[*app]map[int]struct{}{}
+
+// scanProxyState tracks the scan modal's per-app proxy selector. When explicit
+// is false, rtp:// and udp:// multicast/LAN templates automatically default to
+// direct (no proxy) while other templates follow the global proxy; once the
+// user explicitly picks an option in the scan modal, that choice is honored.
+// Guarded by scanStateMu.
+type scanProxyState struct {
+	choice   string
+	explicit bool
+}
+
+var scanProxyChoices = map[*app]scanProxyState{}
+
+func isScanMulticastTemplate(tpl string) bool {
+	s := strings.ToLower(strings.TrimSpace(tpl))
+	return strings.HasPrefix(s, "rtp://") || strings.HasPrefix(s, "udp://")
+}
+
+func (a *app) scanEffectiveProxyChoice(tpl string) string {
+	scanStateMu.Lock()
+	st := scanProxyChoices[a]
+	scanStateMu.Unlock()
+	if st.explicit {
+		return st.choice
+	}
+	if isScanMulticastTemplate(tpl) {
+		return proxyChoiceDirect
+	}
+	return ""
+}
+
+func (a *app) setScanProxyChoice(choice string) {
+	scanStateMu.Lock()
+	scanProxyChoices[a] = scanProxyState{choice: choice, explicit: true}
+	scanStateMu.Unlock()
+}
+
+func (a *app) resolveScanProxyPolicy(tpl string) (proxyURL string, disableSystemProxy bool, err error) {
+	choice := a.scanEffectiveProxyChoice(tpl)
+	if choice == proxyChoiceDirect {
+		return "", true, nil
+	}
+	if choice == "" {
+		proxyURL, err = a.resolveProxyURLForChannel(nil, nil)
+		return proxyURL, !a.settings.useSystemHTTPProxy, err
+	}
+	resolvedID := a.resolveNamedProxyChoice(choice)
+	if resolvedID == "" {
+		proxyURL, err = a.resolveProxyURLForChannel(nil, nil)
+		return proxyURL, !a.settings.useSystemHTTPProxy, err
+	}
+	proxyURL, err = a.resolveProxyURLForChannel(&model.Config{ProxyID: resolvedID}, nil)
+	return proxyURL, true, err
+}
 
 // resetScanSeenLocked drops the dedup index. Callers hold scanStateMu.
 func (a *app) resetScanSeenLocked() {
@@ -199,6 +254,57 @@ func scanTemplateErrorText(language string, err error) string {
 		reason = i18n.T(language, "请填写包含区间如 (0-9) 或 (0-f) 的备扫链接模板")
 	}
 	return base + separator + reason
+}
+
+func formatScanRunError(language string, err error) string {
+	if err == nil {
+		return ""
+	}
+	var exp *scan.ExpansionError
+	if errors.As(err, &exp) {
+		return scanTemplateErrorText(language, err)
+	}
+	var cfgErr *scan.ConfigurationError
+	if errors.As(err, &cfgErr) {
+		detail := strings.TrimSpace(cfgErr.Detail)
+		if cfgErr.Reason == scan.ConfigurationReasonInvalidProxy || cfgErr.Reason == "" {
+			if rest, ok := strings.CutPrefix(detail, "proxy routing is not supported for "); ok {
+				scheme := strings.TrimSpace(strings.TrimSuffix(rest, " scan streams"))
+				if scheme != "" {
+					return i18n.T(language, "代理配置错误：") + i18n.T(language, "不支持的播放地址协议") + " (" + scheme + "://)"
+				}
+				return i18n.T(language, "代理配置错误：") + i18n.T(language, "不支持的播放地址协议")
+			}
+			if rest, ok := strings.CutPrefix(detail, "invalid scan proxy:"); ok {
+				reason := strings.TrimSpace(rest)
+				if reason != "" {
+					return i18n.T(language, "代理配置无效：") + reason
+				}
+				return i18n.T(language, "代理配置无效")
+			}
+			if cfgErr.Reason == scan.ConfigurationReasonInvalidProxy {
+				if detail != "" {
+					return i18n.T(language, "代理配置错误：") + detail
+				}
+				return i18n.T(language, "代理配置无效")
+			}
+		}
+		if cfgErr.Reason == scan.ConfigurationReasonInvalidUserAgent || strings.HasPrefix(detail, "invalid scan user agent:") {
+			if rest, ok := strings.CutPrefix(detail, "invalid scan user agent:"); ok {
+				reason := strings.TrimSpace(rest)
+				if reason != "" {
+					return "User-Agent " + i18n.T(language, "表达式错误：") + reason
+				}
+			}
+			if detail == "invalid User-Agent for media probe" {
+				return i18n.T(language, "User-Agent 不能包含控制字符")
+			}
+			if detail != "" {
+				return "User-Agent" + localeColon(language) + detail
+			}
+		}
+	}
+	return err.Error()
 }
 
 // bumpScanWinGen starts a new window lifetime. Open requests for the existing
@@ -427,7 +533,7 @@ func (a *app) startScanTool() {
 		}
 	}
 
-	scanProxyURL, proxyErr := a.resolveProxyURLForChannel(nil, nil)
+	scanProxyURL, disableSystemProxy, proxyErr := a.resolveScanProxyPolicy(tpl)
 	if proxyErr != nil {
 		a.setScanErr(proxyErr.Error())
 		return
@@ -460,7 +566,7 @@ func (a *app) startScanTool() {
 		UserAgent:          rawUA,
 		Headers:            hdrs,
 		ProxyURL:           scanProxyURL,
-		DisableSystemProxy: !a.settings.useSystemHTTPProxy,
+		DisableSystemProxy: disableSystemProxy,
 		RTSPOverTCP:        a.settings.rtspOverTCP,
 		Client:             scanClient,
 	}
@@ -600,12 +706,7 @@ func (a *app) startScanTool() {
 			a.resetScanSeenLocked()
 			a.scanResults = reachable
 			if runErr != nil {
-				var exp *scan.ExpansionError
-				if errors.As(runErr, &exp) {
-					a.scanErr = scanTemplateErrorText(lang, runErr)
-				} else {
-					a.scanErr = runErr.Error()
-				}
+				a.scanErr = formatScanRunError(lang, runErr)
 				scanStateMu.Unlock()
 				a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 				return
@@ -891,7 +992,7 @@ func (a *app) exportScanResultsM3UAsync() {
 		outPath, err := save(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       title,
-			DefaultPath: defaultPath,
+			DefaultPath: defaultSaveDialogPath(defaultPath),
 			Filters:     []mygo.FileFilter{{Name: filterName, Extensions: []string{"m3u"}}},
 		})
 		if err != nil {
@@ -1185,6 +1286,13 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 	enhanced := ui.NewSignal(a.scanMode == 1)
 	ui.Watch(sc.mode.Get, func(mode, _ int) { enhanced.Set(mode == 1) })
 
+	// Proxy selector defaults to direct for rtp:// and udp:// templates unless
+	// the user explicitly selects a proxy in the scan modal.
+	scanProxySig := ui.NewSignal(a.scanEffectiveProxyChoice(sc.template.Peek()))
+	ui.Watch(sc.template.Get, func(tpl, _ string) {
+		scanProxySig.Set(a.scanEffectiveProxyChoice(tpl))
+	})
+
 	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
 		if formDisabled() {
 			return
@@ -1244,7 +1352,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 				s.FontSize(11.5),
 				s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-			)
+			).TooltipTruncated()
 		})
 	})
 
@@ -1359,6 +1467,21 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 								a.scanTimeout = v
 							})
 						})
+					})
+				})
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					label := ui.Text(tr("代理")).Style(s.FontWeight(s.Medium), s.NoShrink(true))
+					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						sel := lobeSelectOptions(scanProxySig,
+							func() []field.SelectOption {
+								return buildProxySelectOptions(w.settings.userProxies.Get(), w.appearance.resolvedLang.Get())
+							},
+							0, formDisabled,
+							func(v string) {
+								a.setScanProxyChoice(v)
+								scanProxySig.Set(v)
+							})
+						sel.LabelledBy(label)
 					})
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -1556,11 +1679,17 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 	})
 }
 
+// scanRowTextEls, when a test sets it, receives each result row's name and
+// address text elements, so the test can read their Truncated state;
+// production leaves it nil.
+var scanRowTextEls func(index int, nameEl, urlEl ui.Element)
+
 // renderScanResultRow renders one virtualized scan hit.
 func (a *app) renderScanResultRow(w *windowSignals, r scan.Result, row ui.ListRow, compact, showName, showAudio func() bool, playWidth func() float32) {
 	tr := trFunc(w)
 	codec, res, fps, lat, audio := scanResultLabels(r)
 	indexKey := strconv.Itoa(r.Candidate.Index)
+	var nameEl, urlEl ui.Element
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		ui.Show(func() bool { return row.Index() > 0 }, func() {
 			layout.Divider(layout.DividerProps{})
@@ -1583,7 +1712,7 @@ func (a *app) renderScanResultRow(w *windowSignals, r scan.Result, row ui.ListRo
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 			)
 			ui.Show(showName, func() {
-				ui.Text(r.Candidate.Name).Style(
+				nameEl = ui.Text(r.Candidate.Name).Style(
 					s.FontSize(12.5),
 					s.FontWeight(s.Medium),
 					s.Width(96),
@@ -1637,7 +1766,7 @@ func (a *app) renderScanResultRow(w *windowSignals, r scan.Result, row ui.ListRo
 				s.NoShrink(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
 			)
-			ui.Text(redactDisplayURL(r.Candidate.URL)).Style(
+			urlEl = ui.Text(redactDisplayURL(r.Candidate.URL)).Style(
 				s.Font("monospace"),
 				s.FontSize(11.5),
 				s.Grow(1),
@@ -1645,6 +1774,9 @@ func (a *app) renderScanResultRow(w *windowSignals, r scan.Result, row ui.ListRo
 				s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 			)
+			if scanRowTextEls != nil {
+				scanRowTextEls(r.Candidate.Index, nameEl, urlEl)
+			}
 			action.Button(tr("试播"), action.ButtonProps{
 				Variant: action.Filled,
 				Size:    theme.Small,

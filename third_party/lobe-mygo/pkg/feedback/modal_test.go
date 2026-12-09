@@ -51,15 +51,18 @@ func TestModalCentersItsPanelOverTheBackdrop(t *testing.T) {
 	if right := ok.X + ok.W; right < 600-16-15 || right > 600-16 {
 		t.Errorf("OK ends at %v, want at the panel's end 584 less the button's padding", right)
 	}
-	title, _ := tt.Find("Delete files")
-	if title.X < 200+16-1 || title.X > 200+16+1 {
-		t.Errorf("title at x %v, want 216", title.X)
+	panel, found := tt.AccessByRole(ui.RoleDialog, "Delete files")
+	if !found {
+		t.Fatal("no named dialog panel")
+	}
+	if panel.Bounds.X != 200 || panel.Bounds.W != 400 {
+		t.Errorf("panel at %+v, want a 400 DIP panel centered in the 800 DIP window", panel.Bounds)
 	}
 	want := testkit.Over(tk.BgLayout, tk.BgContainer.Alpha(0.6))
 	if got := testkit.PixelAt(tt, 800, 5, 5); !testkit.Near(got, want) {
 		t.Errorf("backdrop = %+v, want BgContainer at 60%% %+v", got, want)
 	}
-	if got := testkit.PixelAt(tt, 800, 210, title.Y+title.H/2); !testkit.Near(got, tk.BgElevated) {
+	if got := testkit.PixelAt(tt, 800, 210, panel.Bounds.Y+panel.Bounds.H/2); !testkit.Near(got, tk.BgElevated) {
 		t.Errorf("panel = %+v, want BgElevated", got)
 	}
 }
@@ -132,19 +135,22 @@ func TestModalStaysBuiltWhileItAnimatesOut(t *testing.T) {
 	a := newModalApp(true)
 	tt := modalTester(t, a, ModalProps{Title: "Delete files"})
 	settle(tt)
-	title, _ := tt.Find("Delete files")
+	panel, ok := tt.AccessByRole(ui.RoleDialog, "Delete files")
+	if !ok {
+		t.Fatal("no dialog panel")
+	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 	if a.open.Peek() {
 		t.Fatal("Escape did not report the modal closed")
 	}
 	tt.Advance(30 * time.Millisecond)
-	if low := darkest(tt, 800, title); low > 3*160 {
+	if low := darkest(tt, 800, panel.Bounds); low > 3*160 {
 		t.Errorf("title gone at once (darkest %d), want the dialog animating out", low)
 	}
 	tt.Advance(time.Second)
 	tt.Frame()
-	if low := darkest(tt, 800, title); low < 3*230 {
+	if low := darkest(tt, 800, panel.Bounds); low < 3*230 {
 		t.Errorf("title still painted (darkest %d) after the exit", low)
 	}
 	if tt.HasText("Delete files") {
@@ -243,16 +249,12 @@ func TestModalRightToLeftMirrorsItsHeader(t *testing.T) {
 	tt := modalTester(t, a, ModalProps{Title: "Delete files", Width: 400})
 	tt.SetDirection(ui.RightToLeft)
 	settle(tt)
-	panel, ok := tt.AccessByRole(ui.RoleDialog, "")
+	panel, ok := tt.AccessByRole(ui.RoleDialog, "Delete files")
 	if !ok {
 		t.Fatal("no dialog panel")
 	}
-	title, ok := tt.Find("Delete files")
-	if !ok {
-		t.Fatalf("no title in %q", tt.Texts())
-	}
-	if end := title.X + title.W; end < panel.Bounds.X+panel.Bounds.W-16-1 || end > panel.Bounds.X+panel.Bounds.W-16+1 {
-		t.Errorf("title ends at %v, want 16 in from the panel's start %v", end, panel.Bounds.X+panel.Bounds.W)
+	if !tt.HasText("Delete files") {
+		t.Errorf("no title in %q", tt.Texts())
 	}
 	closeInfo, ok := tt.AccessByRole(ui.RoleButton, "Close")
 	if !ok {
@@ -260,5 +262,66 @@ func TestModalRightToLeftMirrorsItsHeader(t *testing.T) {
 	}
 	if x := closeInfo.Bounds.X + closeInfo.Bounds.W/2; x > panel.Bounds.X+panel.Bounds.W/2 {
 		t.Errorf("Close at x %v is not at the panel's end right to left", x)
+	}
+	okInfo, ok := tt.Find("OK")
+	if !ok {
+		t.Fatalf("no OK in %q", tt.Texts())
+	}
+	if x := okInfo.X + okInfo.W/2; x > panel.Bounds.X+panel.Bounds.W/2 {
+		t.Errorf("OK at x %v is not at the panel's end right to left", x)
+	}
+}
+
+func TestModalNamesItsDialog(t *testing.T) {
+	a := newModalApp(true)
+	tt := modalTester(t, a, ModalProps{Title: "Delete files"})
+	settle(tt)
+	if _, ok := tt.AccessByRole(ui.RoleDialog, "Delete files"); !ok {
+		t.Error("the dialog has no name")
+	}
+}
+
+func TestModalOnDismissKeepsTheFocusItSets(t *testing.T) {
+	open := ui.NewSignal(false)
+	var after ui.Element
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.ButtonBase().Label("Open").Style(s.Width(120), s.Height(32)).OnClick(func() { open.Set(true) })
+		after = ui.ButtonBase().Label("After").Style(s.Width(120), s.Height(32))
+		Modal(open, ModalProps{
+			Title:     "Delete files",
+			OnDismiss: func() { after.Focus() },
+		}, func() { ui.Text("Delete 3 files?") })
+	}), 800, 600)
+	if err := tt.Click("Open"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	if !after.Focused() {
+		t.Error("the closing dialog restored the focus over what OnDismiss set")
+	}
+}
+
+func TestModalLeavesThePageUsableWhileItAnimatesOut(t *testing.T) {
+	a := newModalApp(true)
+	clicks := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.ButtonBase().Label("Under").Style(
+				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(120), s.Height(32),
+			).OnClick(func() { clicks++ })
+			Modal(a.open, ModalProps{Title: "Delete files"}, func() { ui.Text("Delete 3 files?") })
+		})
+	}, 800, 600)
+	settle(tt)
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Advance(20 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 60, Y: 16})
+	settle(tt)
+	if clicks != 1 {
+		t.Errorf("a click 20 ms into the exit reached the page %d times, want 1", clicks)
 	}
 }

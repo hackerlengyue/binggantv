@@ -582,7 +582,7 @@ func (a *app) applyRemoteLinkOutcome(rawURL string, out source.SniffOutcome, fai
 	}
 	if out.Kind == source.SniffOutcomeRejected {
 		a.setAddLinkProbe(modalLinkProbe{})
-		a.formError = failurePrefix + out.Detail
+		a.formError = failurePrefix + i18n.TranslateSniffDetail(a.settings.language, out.Detail)
 		return
 	}
 	if out.Kind == source.SniffOutcomeSingleStream {
@@ -2776,7 +2776,6 @@ func projectChannelDraftFields(
 }
 
 func (a *app) initModalFormHost(w *windowSignals) *modalFormSignals {
-	applyAPTVTheme(w, false)
 	a.ensureModalSignals(w)
 	f := newModalFormSignals()
 	revs := &modalRevSet{config: w.modal.configFormRev, channel: w.modal.channelFormRev, share: w.modal.shareRev}
@@ -2806,6 +2805,8 @@ func (a *app) mountModals(w *windowSignals) {
 
 func (a *app) standaloneModalWindow(mount func(*windowSignals, *modalFormSignals)) {
 	a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		ui.Current().Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) }))
 		mount(w, a.initModalFormHost(w))
 	})()
 }
@@ -3214,6 +3215,7 @@ func (a *app) mountConfigForm(w *windowSignals) {
 	if w == nil {
 		return
 	}
+	applyAPTVTheme(w, false)
 	f := a.initModalFormHost(w)
 	a.mountToastFor(w)
 	ui.Current().Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) }))
@@ -3234,6 +3236,9 @@ func (a *app) mountConfigFormContent(w *windowSignals, f *modalFormSignals) {
 		}
 		switch {
 		case a.addModalOpen:
+			if a.addModalBusy {
+				return
+			}
 			a.closeAddConfigModal()
 		case a.editCfgModalOpen:
 			a.closeEditConfigModal()
@@ -3363,25 +3368,56 @@ func (a *app) renderAddConfigFormBody(w *windowSignals, f *modalFormSignals, inW
 	})
 }
 
-func (a *app) mountConfigFallbackSheet(w *windowSignals, f *modalFormSignals, modalKey string, open *ui.Signal[bool], onClose func(), renderBody func()) {
-	ui.Show(func() bool { return !f.configWindowPresent.Get() }, func() {
-		lobeModalKeyed(modalKey, open, onClose, func() {
-			ui.Shortcut(ui.Cmd, ui.KeyEnter, a.submitConfigForm)
-			ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
-				ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(renderBody)
+func (a *app) mountConfigFallbackSheet(w *windowSignals, f *modalFormSignals, modalKey string, open *ui.Signal[bool], canDismiss func() bool, onClose func(), renderBody func()) {
+	dismiss := func() {
+		if canDismiss != nil && !canDismiss() {
+			return
+		}
+		if onClose != nil {
+			onClose()
+		}
+	}
+	ui.Show(func() bool { return !f.configWindowPresent.Get() && open.Get() }, func() {
+		ui.Overlay(func() {
+			ui.Column().Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).Modal().OverlayShortcut(0, ui.KeyEscape, dismiss).Children(func() {
+				panel := ui.Column().Key(modalKey).Role(ui.RoleDialog).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(
+						s.Background(tk.BgElevated),
+						s.BorderWidth(1),
+						s.BorderColor(tk.Border),
+						s.Radius(tk.BorderRadiusLG),
+						s.Padding(18, 20),
+						s.MinWidth(280),
+						s.MaxWidth(s.Percent(92)),
+						s.Gap(12),
+					)
+				})).OnPressOutside(dismiss)
+				panel.Children(func() {
+					ui.Shortcut(ui.Cmd, ui.KeyEnter, a.submitConfigForm)
+					ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+						ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(renderBody)
+					})
+				})
 			})
 		})
 	})
 }
 
 func (a *app) mountAddConfigFallback(w *windowSignals, f *modalFormSignals) {
-	a.mountConfigFallbackSheet(w, f, "modal-add-cfg", w.modal.addConfigOpen, a.closeAddConfigModal, func() {
+	a.mountConfigFallbackSheet(w, f, "modal-add-cfg", w.modal.addConfigOpen, func() bool {
+		return !a.addModalBusy
+	}, a.closeAddConfigModal, func() {
 		a.renderAddConfigFormBody(w, f, false)
 	})
 }
 
 func (a *app) mountEditConfigFallback(w *windowSignals, f *modalFormSignals) {
-	a.mountConfigFallbackSheet(w, f, "modal-edit-cfg", w.modal.editConfigOpen, a.closeEditConfigModal, func() {
+	a.mountConfigFallbackSheet(w, f, "modal-edit-cfg", w.modal.editConfigOpen, nil, a.closeEditConfigModal, func() {
 		a.renderEditConfigFormBody(w, f, false)
 	})
 }
@@ -3461,7 +3497,8 @@ func (a *app) commitAddModalPreparedConfig(
 	if rebindProxy {
 		a.rebindPreparedConfigProxy(prepared)
 	}
-	a.commitPreparedNewConfigForEpoch(epoch, prepared, deps, a.uiCompletion(changeModal|changeCatalog|changeNotices), func(saved *model.Config) {
+	activate := a.activeConfigID == ""
+	a.commitPreparedNewConfigForEpochWithActivate(epoch, prepared, deps, activate, a.uiCompletion(changeModal|changeCatalog|changeNotices), func(saved *model.Config) {
 		if a.addModalOpen && a.addModalGen == myGen {
 			a.closeAddConfigModal()
 		}
@@ -3562,7 +3599,9 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 						ui.Text(tr("该链接是单个直播流，不是订阅播放列表")).Style(s.FontSize(12), a9PrimaryTextStyle(), s.SingleLine(true))
 						ui.Show(func() bool { return f.probeDetail.Get() != "" }, func() {
-							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true))
+							ui.Text(func() string {
+								return i18n.TranslateSniffDetail(string(w.appearance.resolvedLang.Get()), f.probeDetail.Get())
+							}).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true))
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Wrap(true)).Children(func() {
 							action.Button(tr("立即播放"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(a.playSmartSingleStream)
@@ -3577,7 +3616,9 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Text(tr("检测到订阅播放列表，可直接保存")).Style(s.FontSize(12), a9PrimaryTextStyle(), s.Grow(1))
 						ui.Show(func() bool { return f.probeDetail.Get() != "" }, func() {
-							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true), s.NoShrink(true))
+							ui.Text(func() string {
+								return i18n.TranslateSniffDetail(string(w.appearance.resolvedLang.Get()), f.probeDetail.Get())
+							}).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true), s.NoShrink(true))
 						})
 					})
 				})
@@ -3882,10 +3923,6 @@ func (a *app) renderMergeSourcePicker(w *windowSignals, f *modalFormSignals, key
 				Size:            theme.Small,
 			}).Label(tr("搜索来源配置")).Disabled(disabled).OnChange(func() {
 				a.mergeSearchQuery = f.mergeQuery.Peek()
-			}).OnShortcut(0, ui.KeyEscape, func() {
-				f.mergeQuery.Set("")
-				a.mergeSearchQuery = ""
-				a.publishUI(changeModal)
 			})
 
 			list := layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
@@ -5257,7 +5294,6 @@ func (a *app) renderChannelSharedExtraFields(
 		logoPh = staticStr("")
 		proxyPh = optPh
 		catchupSrcLabel = langNow("回看模板 (catchup-source)")
-		busy = staticBool(false)
 	}
 	configFormFieldRow(w, func() {
 		ui.Field("EPG ID (tvg-id)", func() {
@@ -5881,7 +5917,7 @@ func (a *app) submitBatchChannelsAsync() {
 	if isHLSSingleStreamSnippet(snippet) {
 		// Matches the wording source.AddBatchChannels uses for the same input, so
 		// batch-add and playlist import reject an HLS stream identically.
-		a.channelFormError = "输入内容为单个 HLS 流而非频道列表"
+		a.channelFormError = tr("输入内容为单个 HLS 流而非频道列表")
 		return
 	}
 	cfgID, myGen := cur.ID, a.channelModalGen
@@ -6363,8 +6399,9 @@ func (a *app) importEditChannelLogoFromFile(scope editChannelLogoImportScope) {
 		return
 	}
 	paths, err := pickLogoFile(mygo.OpenDialogOptions{
-		Parent: scope.win,
-		Title:  scope.pickerTitle,
+		Parent:      scope.win,
+		Title:       scope.pickerTitle,
+		DefaultPath: defaultOpenDialogPath(),
 		Filters: []mygo.FileFilter{
 			{Name: scope.pickerFilter, Extensions: []string{"png", "jpg", "jpeg", "webp"}},
 		},

@@ -116,16 +116,18 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 	}
 
 	// Style can be prepared before any window exists and still follows
-	// window appearance once applied inside a view.
-	preBuilt := Style(func(tk *Tokens) style.Attr {
+	// window appearance once applied inside a view. Each window makes its own
+	// attribute, as it must: an attribute made outside a window has no window
+	// of its own to follow, so windows sharing one cannot stay isolated.
+	rule := func(tk *Tokens) style.Attr {
 		return style.Background(tk.Primary)
-	})
+	}
 	tt := ui.NewTester(func() {
 		cfg.Apply()
 		ui.Box().Style(
 			style.Width(40),
 			style.Height(40),
-			preBuilt,
+			Style(rule),
 		)
 	}, 100, 100)
 	if got := pxAt(tt); got != style.RGB(240, 32, 0) {
@@ -136,8 +138,8 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 		t.Fatalf("dark pixel = %+v, want blue", got)
 	}
 
-	// Reusing the same prebuilt Style attribute in a second window with a
-	// different Config must use the second window's theme, not the first.
+	// The same rule makes another window's attribute in its own Config, and
+	// uses the second window's theme, not the first.
 	greenL, greenD := *Light(), *Dark()
 	greenL.Primary = style.RGB(0, 180, 64)
 	greenCfg := NewConfig(greenL, greenD)
@@ -146,7 +148,7 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 		ui.Box().Style(
 			style.Width(40),
 			style.Height(40),
-			preBuilt,
+			Style(rule),
 		)
 	}, 100, 100)
 	if got := pxAt(ttSecond); got != style.RGB(0, 180, 64) {
@@ -170,7 +172,10 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 	}
 
 	// A ui.Themed subtree whose Config differs from the default window theme
-	// only in Primary must still resolve its own brand tokens while inactive.
+	// only in Primary has no exact tokens while the window is inactive:
+	// MyGo's dimmed() erases the accent fields, so every theme derived from
+	// Light() but in Primary makes the very same dimmed copy. TokensFor falls
+	// back to Lobe UI's defaults then rather than pick one of several brands.
 	onlyPrimaryL, onlyPrimaryD := *Light(), *Dark()
 	onlyPrimaryL.Primary = style.RGB(240, 32, 0)
 	onlyPrimaryCfg := NewConfig(onlyPrimaryL, onlyPrimaryD)
@@ -186,8 +191,30 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 		t.Fatalf("active themed subtree draw pixel = %+v, want red", got)
 	}
 	ttSubtree.SetWindowActive(false)
-	if got := pxAt(ttSubtree); got != style.RGB(240, 32, 0) {
-		t.Fatalf("inactive themed subtree draw pixel = %+v, want red", got)
+	if got := pxAt(ttSubtree); got != Light().Primary {
+		t.Fatalf("inactive ambiguous themed subtree draw pixel = %+v, want Lobe UI's default %+v", got, Light().Primary)
+	}
+
+	// A subtree whose Config differs from every other in a field the dimmed
+	// copy keeps still resolves its own tokens while inactive.
+	uniqueL, uniqueD := *Light(), *Dark()
+	uniqueL.Primary = style.RGB(240, 32, 0)
+	uniqueL.BgLayout = style.RGB(17, 34, 51)
+	uniqueCfg := NewConfig(uniqueL, uniqueD)
+	ttUnique := ui.NewTester(func() {
+		Apply()
+		ui.Themed(uniqueCfg.Theme(false)).Children(func() {
+			ui.Box().Style(style.Width(40), style.Height(40)).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Fill(r, TokensFor(p.Theme()).Primary, 0)
+			})
+		})
+	}, 100, 100)
+	if got := pxAt(ttUnique); got != style.RGB(240, 32, 0) {
+		t.Fatalf("active unique themed subtree draw pixel = %+v, want red", got)
+	}
+	ttUnique.SetWindowActive(false)
+	if got := pxAt(ttUnique); got != style.RGB(240, 32, 0) {
+		t.Fatalf("inactive unique themed subtree draw pixel = %+v, want red", got)
 	}
 
 	// Unregistered theme copies (custom accent or partially dimmed without

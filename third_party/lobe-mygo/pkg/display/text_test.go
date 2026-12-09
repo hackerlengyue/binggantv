@@ -49,8 +49,19 @@ func TestTextHeadingsScaleTheFont(t *testing.T) {
 	if !(sizes[1] > sizes[2] && sizes[2] > sizes[3] && sizes[3] > sizes[4] && sizes[4] > sizes[5] && sizes[5] >= sizes[0]-0.5) {
 		t.Errorf("line boxes by heading %v: want h1 > h2 > h3 > h4 > h5 ≈ body", sizes)
 	}
-	if h1 := sizes[1]; h1 < 14*2.5*1.25-1 || h1 > 14*2.5*1.25+1 {
-		t.Errorf("h1 line box %v, want 2.5× the font size at line height 1.25", h1)
+	// Compare h1 against a direct 2.5× bold 1.25-line-height text element so both
+	// CoreText (macOS) and DirectWrite (Windows Segoe UI natural line box) match.
+	refTT := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Column().Style(s.Width(300)).Children(func() {
+				ui.Text("Title").Style(s.FontSize(14*2.5), s.FontWeight(s.Bold), s.LineHeight(1.25))
+			})
+		})
+	}, 400, 200)
+	refR, _ := refTT.Find("Title")
+	if h1 := sizes[1]; h1 < 14*2.5*1.25-1 || h1 < refR.H-0.5 || h1 > refR.H+0.5 {
+		t.Errorf("h1 line box %v, want match for 2.5× bold line-height 1.25 (%v)", h1, refR.H)
 	}
 }
 

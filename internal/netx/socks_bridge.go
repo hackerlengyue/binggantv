@@ -55,8 +55,10 @@ type loopbackProxy struct {
 	conns map[net.Conn]struct{}
 	// mu protects authUser and authToken. A non-empty authUser requires a
 	// matching Proxy-Authorization: Basic header on local requests.
-	authUser  string
-	authToken string
+	authUser   string
+	authToken  string
+	maxClients int
+	slotWait   time.Duration
 }
 
 type loopbackProxyRun struct {
@@ -151,9 +153,7 @@ func denyLocalClient(client net.Conn) {
 		"Connection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
 		return
 	}
-	if half, ok := client.(proxyBridgeHalfCloser); ok {
-		_ = half.CloseWrite()
-	}
+	proxyBridgeCloseWriteAndDrain(client)
 }
 
 // NewSocksBridge creates a local HTTP proxy bridge forwarding to socksHost:socksPort.
@@ -178,6 +178,16 @@ func (b *SocksBridge) Start() (string, error) {
 // handler goroutines never read one of those variables after Start.
 func (b *SocksBridge) snapshotTunables() {
 	b.proxyBridgeTunables = snapshotProxyBridgeTunables()
+	b.initLoopbackTunables(b.requestHeaderTimeout)
+}
+
+func (b *loopbackProxy) initLoopbackTunables(requestHeaderTimeout time.Duration) {
+	if b.maxClients <= 0 {
+		b.maxClients = maxLoopbackProxyClients
+	}
+	if b.slotWait <= 0 {
+		b.slotWait = min(defaultLoopbackProxySlotWait, requestHeaderTimeout)
+	}
 }
 
 // start binds the loopback listener and spawns the accept loop. snapshot, when non-nil,
@@ -272,8 +282,9 @@ func (b *loopbackProxy) Close() error {
 }
 
 const (
-	loopbackProxyCloseDrain = 5 * time.Second
-	maxLoopbackProxyClients = 256
+	loopbackProxyCloseDrain      = 5 * time.Second
+	defaultLoopbackProxySlotWait = 2 * time.Second
+	maxLoopbackProxyClients      = 256
 )
 
 func (b *loopbackProxy) trackConn(ctx context.Context, c net.Conn) error {
@@ -297,7 +308,15 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 	var handlers sync.WaitGroup
 	defer close(run.drained)
 	defer handlers.Wait()
-	slots := make(chan struct{}, maxLoopbackProxyClients)
+	limit := b.maxClients
+	if limit <= 0 {
+		limit = maxLoopbackProxyClients
+	}
+	slotWait := b.slotWait
+	if slotWait <= 0 {
+		slotWait = defaultLoopbackProxySlotWait
+	}
+	slots := make(chan struct{}, limit)
 	var retryDelay time.Duration
 	for {
 		conn, err := run.ln.Accept()
@@ -317,10 +336,25 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 			continue
 		}
 		retryDelay = 0
+		acquired := false
 		select {
 		case slots <- struct{}{}:
+			acquired = true
 		default:
+			timer := time.NewTimer(slotWait)
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		if !acquired {
 			_ = conn.Close()
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
 		if err := b.trackConn(ctx, conn); err != nil {
@@ -389,17 +423,31 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	target := proxyTCPAddr(&targetURL)
 	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
 	defer cancel()
+	stopDialWatch := proxyBridgeWatchClientDial(
+		client,
+		limiter,
+		int64(br.Buffered()),
+		req.ContentLength,
+		!connect && req.ContentLength > 0,
+		cancel,
+	)
+	defer stopDialWatch()
 
 	if connect {
 		up, err := b.dialSOCKS5(ctx, target)
 		if err != nil {
-			writeSocksRouteError(ctx, client, err)
+			if !stopDialWatch() {
+				writeSocksRouteError(ctx, client, err)
+			}
 			return
 		}
 		defer func() {
 			b.untrackConn(up)
 			_ = up.Close()
 		}()
+		if stopDialWatch() {
+			return
+		}
 		if err := proxyBridgeWriteShort(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
@@ -409,7 +457,9 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 
 	up, err := b.dialSOCKS5(ctx, target)
 	if err != nil {
-		writeSocksRouteError(ctx, client, err)
+		if !stopDialWatch() {
+			writeSocksRouteError(ctx, client, err)
+		}
 		return
 	}
 	var resp *http.Response
@@ -429,11 +479,19 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    b.tlsRootCAs,
 		})
-		if err := secure.HandshakeContext(ctx); err != nil {
-			writeSocksRouteError(ctx, client, err)
+		stopTLSWatch := context.AfterFunc(ctx, func() { _ = tracked.Close() })
+		err := secure.HandshakeContext(ctx)
+		stopTLSWatch()
+		if err != nil {
+			if !stopDialWatch() {
+				writeSocksRouteError(ctx, client, err)
+			}
 			return
 		}
 		up = secure
+	}
+	if stopDialWatch() {
+		return
 	}
 
 	// Rewrite proxy-form request URI to origin-form before writing upstream.
@@ -484,7 +542,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		writeProxyBadGateway(client)
 		return
 	}
-	stopWatching := proxyBridgeWatchClient(client, up)
+	stopWatching := proxyBridgeWatchClient(client, tracked)
 	defer stopWatching()
 	// Parse the upstream response instead of relaying raw bytes: the origin may answer with
 	// keep-alive framing and hop-by-hop headers that must not reach the local client, and the
@@ -534,6 +592,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	}
 	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
 	_ = resp.Write(respWriter)
+	_ = up.SetReadDeadline(time.Time{})
 	_ = client.SetWriteDeadline(time.Time{})
 }
 
@@ -595,7 +654,7 @@ func writeSocksRouteError(ctx context.Context, client net.Conn, err error) {
 		proxyBridgeWriteStatus(client, "504 Gateway Timeout")
 		return
 	}
-	_ = proxyBridgeWriteShort(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"+err.Error())
+	writeProxyBadGateway(client)
 }
 
 func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Conn, error) {

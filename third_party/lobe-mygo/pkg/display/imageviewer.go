@@ -487,7 +487,7 @@ func (v *imageViewer) build() {
 }
 
 func (v *imageViewer) overlay() {
-	layer := ui.Box()
+	layer := ui.Box().Modal().Role(ui.RoleDialog)
 	layer.Style(
 		s.Position(s.Absolute),
 		s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
@@ -502,7 +502,8 @@ func (v *imageViewer) overlay() {
 	})
 
 	pressed := false
-	var lastX, lastY float32
+	dragged := false
+	var startX, startY, lastX, lastY float32
 	layer.OnPointer(func(ev ui.PointerEvent) {
 		switch ev.Kind {
 		case ui.PointerPress:
@@ -510,22 +511,38 @@ func (v *imageViewer) overlay() {
 				return
 			}
 			pressed = true
+			dragged = false
+			startX, startY = ev.X, ev.Y
 			lastX, lastY = ev.X, ev.Y
 		case ui.PointerMove:
 			if !pressed || !v.open.Peek() {
 				return
 			}
+			if !dragged && math.Hypot(float64(ev.X-startX), float64(ev.Y-startY)) > 4 {
+				dragged = true
+			}
 			dx, dy := ev.X-lastX, ev.Y-lastY
 			lastX, lastY = ev.X, ev.Y
 			if dx != 0 || dy != 0 {
+				prevX, prevY := v.x.Peek(), v.y.Peek()
 				v.dragBy(dx, dy)
+				if v.x.Peek() != prevX || v.y.Peek() != prevY {
+					dragged = true
+				}
 			}
+		case ui.PointerCancel:
+			pressed = false
+			dragged = false
 		case ui.PointerRelease:
 			if !pressed || ev.Button != 0 {
 				return
 			}
+			wasDragged := dragged
 			pressed = false
-			v.clickAt(ev.X, ev.Y)
+			dragged = false
+			if !wasDragged {
+				v.clickAt(ev.X, ev.Y)
+			}
 		}
 	})
 	layer.OnScroll(func(ev ui.ScrollEvent) bool {
@@ -565,7 +582,7 @@ func (v *imageViewer) overlay() {
 	layer.Children(func() {
 		ui.Image(func() ui.ImageSource { return v.itemAtTracked(v.index.Get()).src }).
 			Fit(ui.Cover).
-			Label(l10n.Text("imagePreview")).
+			Label(l10n.Bind("imagePreview")).
 			IgnoreInput(true).
 			Style(
 				s.Position(s.Absolute),

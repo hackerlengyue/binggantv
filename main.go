@@ -1365,8 +1365,10 @@ type app struct {
 	backupScopeSel         store.BackupSelection
 	backupScopeCounts      store.BackupRestoreSummary
 	backupScopeHasCounts   bool
-	backupScopePendingPath string
-	backupScopePendingMode store.BackupRestoreMode
+	backupScopePendingPath   string
+	backupScopePendingMode   store.BackupRestoreMode
+	backupScopePendingSHA256 [32]byte
+	backupScopeHasSHA256     bool
 	// Online GitHub Releases update check state (Settings → About).
 	updateCheckBusy             bool
 	updateCheckGen              uint64
@@ -1459,8 +1461,10 @@ type app struct {
 	favoriteLookup map[favoriteLookupCacheKey]bool
 	// Channel-scoped ASR model and audio track preferences (APTV Ch. 13.1),
 	// persisted in kv_settings and keyed by the channel's stable key.
-	channelASRModelMap   map[string]string
-	channelAudioTrackMap map[string]int
+	channelASRModelMap     map[string]string
+	channelASRModelOrder   []string
+	channelAudioTrackMap   map[string]int
+	channelAudioTrackOrder []string
 	sidebarWidth         float32
 	defaultSidebarWidth  float32
 	sidebarSized         bool
@@ -1762,7 +1766,8 @@ type app struct {
 	// testAfterRefreshAdmission runs after refreshConfigForEpochAsync admits a
 	// refresh and before it hydrates anything, so a test can commit a restore
 	// in that window.
-	testAfterRefreshAdmission func()
+	testAfterRefreshAdmission    func()
+	testBeforeRefreshHydrateRead func(id string)
 
 	recentPlayed             []model.RecentlyPlay
 	recentPlayedRev          uint64
@@ -3409,6 +3414,97 @@ func (a *app) loadPersistedStateFromStore() {
 	a.loadShortcutsFromStore()
 }
 
+const maxChannelPreferenceEntries = 2048
+
+// capChannelPreferenceMap reconciles order with m, puts preserveKey (if present
+// in m) at the newest tail, and evicts oldest entries so len(m) <= 2048 without
+// unbounded slice growth. Any untracked keys in m are sorted lexicographically
+// and appended before preserveKey so direct map assignments stay deterministic.
+func capChannelPreferenceMap[V any](m map[string]V, order []string, preserveKey string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(m))
+	compact := make([]string, 0, min(len(m), maxChannelPreferenceEntries)+1)
+	for _, k := range order {
+		if k == preserveKey {
+			continue
+		}
+		if _, ok := m[k]; !ok {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		compact = append(compact, k)
+	}
+	if len(seen) < len(m) {
+		var untracked []string
+		for k := range m {
+			if k == preserveKey {
+				continue
+			}
+			if _, ok := seen[k]; !ok {
+				untracked = append(untracked, k)
+			}
+		}
+		slices.Sort(untracked)
+		compact = append(compact, untracked...)
+	}
+	if preserveKey != "" {
+		if _, ok := m[preserveKey]; ok {
+			compact = append(compact, preserveKey)
+		}
+	}
+	if len(compact) > maxChannelPreferenceEntries {
+		evictCount := len(compact) - maxChannelPreferenceEntries
+		for _, k := range compact[:evictCount] {
+			delete(m, k)
+		}
+		kept := make([]string, maxChannelPreferenceEntries)
+		copy(kept, compact[evictCount:])
+		return kept
+	}
+	return compact
+}
+
+func normalizeChannelPreferenceMap[V any](m map[string]V, normalize func(V) (V, bool)) (map[string]V, []string) {
+	rawKeys := make([]string, 0, len(m))
+	for rawKey := range m {
+		rawKeys = append(rawKeys, rawKey)
+	}
+	slices.Sort(rawKeys)
+
+	out := make(map[string]V, min(len(rawKeys), maxChannelPreferenceEntries))
+	exactMatched := make(map[string]bool, len(rawKeys))
+	order := make([]string, 0, len(rawKeys))
+	for _, rawKey := range rawKeys {
+		k := strings.TrimSpace(rawKey)
+		if k == "" {
+			continue
+		}
+		v, ok := normalize(m[rawKey])
+		if !ok {
+			continue
+		}
+		isExact := rawKey == k
+		if _, exists := out[k]; !exists {
+			order = append(order, k)
+			out[k] = v
+			exactMatched[k] = isExact
+		} else if isExact || !exactMatched[k] {
+			out[k] = v
+			if isExact {
+				exactMatched[k] = true
+			}
+		}
+	}
+	slices.Sort(order)
+	order = capChannelPreferenceMap(out, order, "")
+	return out, order
+}
+
 // loadChannelPreferenceMaps restores the per-channel ASR model and audio track
 // choices persisted in kv_settings (APTV Ch. 13.1).
 func (a *app) loadChannelPreferenceMaps() {
@@ -3418,27 +3514,18 @@ func (a *app) loadChannelPreferenceMaps() {
 	if raw, ok, err := a.store.GetSetting(kvKeyChannelASRModels); err == nil && ok && strings.TrimSpace(raw) != "" {
 		var m map[string]string
 		if err := json.Unmarshal([]byte(raw), &m); err == nil {
-			a.channelASRModelMap = make(map[string]string, len(m))
-			for k, v := range m {
-				k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-				if k == "" || v == "" {
-					continue
-				}
-				a.channelASRModelMap[k] = v
-			}
+			a.channelASRModelMap, a.channelASRModelOrder = normalizeChannelPreferenceMap(m, func(v string) (string, bool) {
+				v = strings.TrimSpace(v)
+				return v, v != ""
+			})
 		}
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyChannelAudioTrks); err == nil && ok && strings.TrimSpace(raw) != "" {
 		var m map[string]int
 		if err := json.Unmarshal([]byte(raw), &m); err == nil {
-			a.channelAudioTrackMap = make(map[string]int, len(m))
-			for k, v := range m {
-				k = strings.TrimSpace(k)
-				if k == "" || v < 0 {
-					continue
-				}
-				a.channelAudioTrackMap[k] = v
-			}
+			a.channelAudioTrackMap, a.channelAudioTrackOrder = normalizeChannelPreferenceMap(m, func(v int) (int, bool) {
+				return v, v >= 0
+			})
 		}
 	}
 }
@@ -3494,11 +3581,13 @@ func (a *app) updateChannelASRPreference(key, modelID string) bool {
 	}
 	if modelID == "" {
 		delete(a.channelASRModelMap, key)
+		a.channelASRModelOrder = capChannelPreferenceMap(a.channelASRModelMap, a.channelASRModelOrder, "")
 	} else {
 		if a.channelASRModelMap == nil {
 			a.channelASRModelMap = make(map[string]string)
 		}
 		a.channelASRModelMap[key] = modelID
+		a.channelASRModelOrder = capChannelPreferenceMap(a.channelASRModelMap, a.channelASRModelOrder, key)
 	}
 	return true
 }
@@ -3542,12 +3631,19 @@ func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
 		a.channelAudioTrackMap = make(map[string]int)
 	}
 	a.channelAudioTrackMap[preferenceKey] = idx
+	a.channelAudioTrackOrder = capChannelPreferenceMap(a.channelAudioTrackMap, a.channelAudioTrackOrder, preferenceKey)
 	a.persistChannelPreferenceMap(kvKeyChannelAudioTrks, a.channelAudioTrackMap)
 }
 
 // persistChannelPreferenceMap writes one per-channel preference map to
 // kv_settings; failures are logged, never fatal (the choice stays in memory).
 func (a *app) persistChannelPreferenceMap(key string, value any) {
+	switch key {
+	case kvKeyChannelASRModels:
+		a.channelASRModelOrder = capChannelPreferenceMap(a.channelASRModelMap, a.channelASRModelOrder, "")
+	case kvKeyChannelAudioTrks:
+		a.channelAudioTrackOrder = capChannelPreferenceMap(a.channelAudioTrackMap, a.channelAudioTrackOrder, "")
+	}
 	if a.store == nil {
 		return
 	}
@@ -6557,6 +6653,9 @@ func (a *app) showToast(toast ui.Toast) {
 		Title:       toast.Title,
 		Description: toast.Description,
 		Type:        lobeToastType(toast.Type),
+		Timeout:     toast.Timeout,
+		Action:      toast.Action,
+		OnAction:    toast.OnAction,
 	})
 }
 
@@ -7793,6 +7892,30 @@ func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 	}()
 }
 
+const autoRefreshErrorCooldown = 10 * time.Minute
+
+func (a *app) shouldEmitAutoRefreshError(failedIDs []string) bool {
+	if a.autoRefreshLastErrAt == nil {
+		a.autoRefreshLastErrAt = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if len(failedIDs) == 0 {
+		if now.Sub(a.autoRefreshLastErrAt[""]) >= autoRefreshErrorCooldown {
+			a.autoRefreshLastErrAt[""] = now
+			return true
+		}
+		return false
+	}
+	emit := false
+	for _, id := range failedIDs {
+		if now.Sub(a.autoRefreshLastErrAt[id]) >= autoRefreshErrorCooldown {
+			a.autoRefreshLastErrAt[id] = now
+			emit = true
+		}
+	}
+	return emit
+}
+
 func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string, isAuto bool) {
 	epoch := a.storeEpoch.Load()
 	if ctx == nil {
@@ -7805,151 +7928,367 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	for _, id := range ids {
 		want[id] = true
 	}
-	var primaryJobs []batchRefreshJob
-	mergeIDs := make([]string, 0)
-	var preFailed int
-	var firstPreErr error
-	var firstPreErrID string
-	notePreFailure := func(id string, err error) {
-		if err == nil {
-			return
-		}
-		preFailed++
-		if firstPreErr == nil {
-			firstPreErr = err
-			firstPreErrID = id
-		}
-	}
-	for _, c := range a.configs {
-		if !want[c.ID] || !isConfigRefreshable(c) {
-			continue
-		}
-		// A lazily listed config must be hydrated before its refresh baseline is
-		// snapshotted, or a failed refresh could later persist an empty channel list.
-		// A failed store read aborts this config instead of snapshotting its summary.
-		if err := a.ensureConfigChannelsLoadedErr(c.ID); err != nil {
-			if errors.Is(err, errStoreRestorePending) {
-				// A restore overtook this refresh; its UI reload republishes the
-				// restored snapshot and this pre-restore batch has nothing to add.
-				return
-			}
-			notePreFailure(c.ID, fmt.Errorf("读取配置失败：%w", err))
-			continue
-		}
-		if c.Type == model.ConfigTypeMerge {
-			mergeIDs = append(mergeIDs, c.ID)
-		} else {
-			jobClient, clientErr := a.httpClientForConfig(c)
-			if clientErr != nil {
-				notePreFailure(c.ID, clientErr)
-				continue
-			}
-			primaryJobs = append(primaryJobs, batchRefreshJob{
-				id:            c.ID,
-				title:         c.DisplayTitle(),
-				startRev:      a.configRevs[c.ID],
-				expectedDBRev: c.Rev,
-				baseSnap:      shallowCloneConfig(c),
-				snapshot:      a.withEffectiveRequestHeaders(c),
-				client:        jobClient,
-			})
-		}
-	}
-	totalJobs := len(primaryJobs) + len(mergeIDs)
-	if totalJobs == 0 {
-		if firstPreErr != nil {
-			showNotice := !isAuto
-			if isAuto {
-				if a.autoRefreshLastErrAt == nil {
-					a.autoRefreshLastErrAt = make(map[string]time.Time)
-				}
-				now := time.Now()
-				if now.Sub(a.autoRefreshLastErrAt[firstPreErrID]) >= 10*time.Minute {
-					a.autoRefreshLastErrAt[firstPreErrID] = now
-					showNotice = true
-				}
-			}
-			if showNotice {
-				if isAuto {
-					// Background failures coalesce while the Main queue is undrained.
-					a.setBackgroundNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
-				} else {
-					a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
-				}
-			}
-		}
-		return
-	}
-	var client *http.Client
-	message := fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), totalJobs)
-	if isAuto {
-		message = fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs)
-	}
-	gen, refreshCtx := a.beginRefreshBusy(ctx, message)
-	ctx = refreshCtx
-	// Same restore gap as the single-config path: a commit between the
-	// admission check at the top and here leaves `epoch` naming the previous
-	// snapshot while the store already holds the restored one.
-	if a.storeRestorePending.Load() {
-		a.clearRefreshBusy(gen)
-		return
-	}
-	st := a.store
 
-	// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
-	runMergeStage := func(succeeded, failed, skipped int) {
-		if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || ctx.Err() != nil {
+	type hydratedConfigResult struct {
+		target configChannelLoad
+		fresh  *model.Config
+		err    error
+	}
+
+	installHydrated := func(target configChannelLoad, fresh *model.Config, readErr error) error {
+		cur := a.findConfigByID(target.id)
+		if cur == nil || a.channelsLoaded[target.id] {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if fresh == nil || fresh.ID != target.id || cur != target.config || cur.Rev != target.rev ||
+			a.configRevs[target.id] != target.memRev || fresh.Rev < cur.Rev {
+			return store.ErrConfigConflict
+		}
+		fresh.Selected = cur.Selected
+		if cur.Rev != fresh.Rev {
+			a.bumpConfigRev(target.id)
+		} else {
+			fresh.Seq = cur.Seq
+			if cur.Title != fresh.Title || cur.RemoteURL != fresh.RemoteURL || cur.Archive != fresh.Archive {
+				a.configsViewRev++
+			}
+		}
+		*cur = *fresh
+		a.markConfigChannelsLoaded(target.id)
+		return nil
+	}
+
+	hydrateOffThread := func(st *store.Store, gen uint64, reqCtx context.Context, targets []configChannelLoad, done func(map[string]error)) {
+		if a.isShuttingDown() || !a.beginStoreWrite() {
 			a.clearRefreshBusy(gen)
 			return
 		}
-		var mergeJobs []batchRefreshJob
-		for _, mid := range mergeIDs {
-			mCfg := a.findConfigByID(mid)
-			if !isConfigRefreshable(mCfg) {
-				skipped++
-				continue
+		go func() {
+			writeDone := false
+			finishWrite := func() {
+				if !writeDone {
+					writeDone = true
+					a.endStoreWrite()
+				}
 			}
-			// Merge builds read member channels: hydrate them before capturing the
-			// committed copy the stage-2 worker consumes. A member that cannot be
-			// hydrated aborts this merge as failed; rebuilding from the remaining
-			// members would persist a partial playlist (P0 #1b).
-			if err := a.ensureMergeMembersLoaded(mCfg); err != nil {
-				if errors.Is(err, errStoreRestorePending) {
+			defer finishWrite()
+			hydrated := make([]hydratedConfigResult, len(targets))
+			for i, target := range targets {
+				hydrated[i].target = target
+				if reqCtx.Err() != nil {
+					break
+				}
+				if hook := a.testBeforeRefreshHydrateRead; hook != nil {
+					hook(target.id)
+				}
+				fresh, err := a.readConfigForEpoch(st, epoch, target.id)
+				if err == nil {
+					fresh.NormalizeDefaults()
+				}
+				hydrated[i].fresh = fresh
+				hydrated[i].err = err
+			}
+			finishWrite()
+			a.dispatchUI(changeCatalog, func() {
+				if a.isShuttingDown() || a.store != st || a.storeEpoch.Load() != epoch ||
+					a.storeRestorePending.Load() || reqCtx.Err() != nil || a.refreshBusyGen != gen {
 					a.clearRefreshBusy(gen)
 					return
 				}
-				failed++
+				errs := make(map[string]error, len(hydrated))
+				for _, h := range hydrated {
+					if err := installHydrated(h.target, h.fresh, h.err); err != nil {
+						errs[h.target.id] = err
+					}
+				}
+				done(errs)
+			})
+		}()
+	}
+
+	startRefreshStages := func(claimedGen uint64, curCtx context.Context, stage1HydrateErrs map[string]error) {
+		var primaryJobs []batchRefreshJob
+		mergeIDs := make([]string, 0)
+		var preFailed int
+		var preFailedIDs []string
+		var firstPreErr error
+		notePreFailure := func(id string, err error) {
+			if err == nil {
+				return
+			}
+			preFailed++
+			preFailedIDs = append(preFailedIDs, id)
+			if firstPreErr == nil {
+				firstPreErr = err
+			}
+		}
+		asyncHydrated := stage1HydrateErrs != nil
+		for _, c := range a.configs {
+			if !want[c.ID] || !isConfigRefreshable(c) {
 				continue
 			}
-			depSnap := a.captureMergeDepState(mCfg)
-			mergeJobs = append(mergeJobs, batchRefreshJob{
-				id:            mCfg.ID,
-				title:         mCfg.DisplayTitle(),
-				startRev:      a.configRevs[mCfg.ID],
-				expectedDBRev: mCfg.Rev,
-				depSnap:       depSnap,
-				expectedDeps:  toExpectedStoreDeps(depSnap),
-				baseSnap:      shallowCloneConfig(mCfg),
-				snapshot:      shallowCloneConfig(mCfg),
-			})
+			// A lazily listed config must be hydrated before its refresh baseline is
+			// snapshotted, or a failed refresh could later persist an empty channel list.
+			// A failed store read aborts this config instead of snapshotting its summary.
+			if asyncHydrated {
+				if !a.channelsLoaded[c.ID] {
+					if err := stage1HydrateErrs[c.ID]; err != nil {
+						notePreFailure(c.ID, fmt.Errorf("读取配置失败：%w", err))
+					}
+					continue
+				}
+			} else if err := a.ensureConfigChannelsLoadedErr(c.ID); err != nil {
+				if errors.Is(err, errStoreRestorePending) {
+					// A restore overtook this refresh; its UI reload republishes the
+					// restored snapshot and this pre-restore batch has nothing to add.
+					if claimedGen != 0 {
+						a.clearRefreshBusy(claimedGen)
+					}
+					return
+				}
+				notePreFailure(c.ID, fmt.Errorf("读取配置失败：%w", err))
+				continue
+			}
+			if c.Type == model.ConfigTypeMerge {
+				mergeIDs = append(mergeIDs, c.ID)
+			} else {
+				jobClient, clientErr := a.httpClientForConfig(c)
+				if clientErr != nil {
+					notePreFailure(c.ID, clientErr)
+					continue
+				}
+				primaryJobs = append(primaryJobs, batchRefreshJob{
+					id:            c.ID,
+					title:         c.DisplayTitle(),
+					startRev:      a.configRevs[c.ID],
+					expectedDBRev: c.Rev,
+					baseSnap:      shallowCloneConfig(c),
+					snapshot:      a.withEffectiveRequestHeaders(c),
+					client:        jobClient,
+				})
+			}
 		}
-		if len(mergeJobs) == 0 {
-			a.clearRefreshBusy(gen)
-			if !isAuto || failed > 0 {
-				if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+		totalJobs := len(primaryJobs) + len(mergeIDs)
+		if totalJobs == 0 {
+			if claimedGen != 0 {
+				a.clearRefreshBusy(claimedGen)
+			}
+			if firstPreErr != nil {
+				if !isAuto || a.shouldEmitAutoRefreshError(preFailedIDs) {
 					if isAuto {
-						a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+						// Background failures coalesce while the Main queue is undrained.
+						a.setBackgroundNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
 					} else {
-						a.setNoticeFor(winScopeMain, msg, isErr)
+						a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
 					}
 				}
 			}
 			return
 		}
-		committedCopy := make([]*model.Config, len(a.configs))
-		for i, c := range a.configs {
-			committedCopy[i] = shallowCloneConfig(c)
+		var client *http.Client
+		message := fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), totalJobs)
+		if isAuto {
+			message = fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs)
 		}
+		gen := claimedGen
+		refreshCtx := curCtx
+		if gen == 0 {
+			gen, refreshCtx = a.beginRefreshBusy(curCtx, message)
+		} else if a.refreshBusyGen == gen && a.busyMessage != message {
+			a.setRefreshBusyMessage(message)
+		}
+		// Same restore gap as the single-config path: a commit between the
+		// admission check at the top and here leaves `epoch` naming the previous
+		// snapshot while the store already holds the restored one.
+		if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch || refreshCtx.Err() != nil || a.refreshBusyGen != gen {
+			a.clearRefreshBusy(gen)
+			return
+		}
+		st := a.store
+
+		// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
+		runMergeStage := func(succeeded, failed, skipped int, failedIDs []string) {
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || refreshCtx.Err() != nil || a.refreshBusyGen != gen {
+				a.clearRefreshBusy(gen)
+				return
+			}
+			launchMergeWorkers := func(memberHydrateErrs map[string]error) {
+				var mergeJobs []batchRefreshJob
+				asyncMembers := memberHydrateErrs != nil || (a.hasDispatcher() && st != nil)
+				for _, mid := range mergeIDs {
+					mCfg := a.findConfigByID(mid)
+					if !isConfigRefreshable(mCfg) {
+						skipped++
+						continue
+					}
+					// Merge builds read member channels: hydrate them before capturing the
+					// committed copy the stage-2 worker consumes. A member that cannot be
+					// hydrated aborts this merge as failed; rebuilding from the remaining
+					// members would persist a partial playlist (P0 #1b).
+					if asyncMembers {
+						memberFailed := false
+						for _, member := range a.mergeConfigMembers(mCfg) {
+							if !a.channelsLoaded[member.ID] || (memberHydrateErrs != nil && memberHydrateErrs[member.ID] != nil) {
+								memberFailed = true
+								break
+							}
+						}
+						if memberFailed {
+							failed++
+							failedIDs = append(failedIDs, mCfg.ID)
+							continue
+						}
+					} else if err := a.ensureMergeMembersLoaded(mCfg); err != nil {
+						if errors.Is(err, errStoreRestorePending) {
+							a.clearRefreshBusy(gen)
+							return
+						}
+						failed++
+						failedIDs = append(failedIDs, mCfg.ID)
+						continue
+					}
+					depSnap := a.captureMergeDepState(mCfg)
+					mergeJobs = append(mergeJobs, batchRefreshJob{
+						id:            mCfg.ID,
+						title:         mCfg.DisplayTitle(),
+						startRev:      a.configRevs[mCfg.ID],
+						expectedDBRev: mCfg.Rev,
+						depSnap:       depSnap,
+						expectedDeps:  toExpectedStoreDeps(depSnap),
+						baseSnap:      shallowCloneConfig(mCfg),
+						snapshot:      shallowCloneConfig(mCfg),
+					})
+				}
+				if len(mergeJobs) == 0 {
+					a.clearRefreshBusy(gen)
+					if !isAuto || (failed > 0 && a.shouldEmitAutoRefreshError(failedIDs)) {
+						if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+							if isAuto {
+								a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+							} else {
+								a.setNoticeFor(winScopeMain, msg, isErr)
+							}
+						}
+					}
+					return
+				}
+				committedCopy := make([]*model.Config, len(a.configs))
+				for i, c := range a.configs {
+					committedCopy[i] = shallowCloneConfig(c)
+				}
+				if !a.beginStoreWrite() {
+					a.clearRefreshBusy(gen)
+					return
+				}
+				go func() {
+					writeDone := false
+					finishWrite := func() {
+						if !writeDone {
+							writeDone = true
+							a.endStoreWrite()
+						}
+					}
+					defer finishWrite()
+					type outcome struct {
+						job       batchRefreshJob
+						err       error
+						prepared  *store.PreparedConfigSave
+						newRev    int64
+						persisted bool
+						saveErr   error
+					}
+					results := make([]outcome, 0, len(mergeJobs))
+					for _, job := range mergeJobs {
+						if refreshCtx.Err() != nil {
+							break
+						}
+						err := source.RefreshConfig(refreshCtx, client, job.snapshot, committedCopy)
+						if refreshCtx.Err() != nil || errors.Is(err, context.Canceled) {
+							break
+						}
+						prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
+						var newRev int64
+						persisted := false
+						if saveErr == nil && st != nil {
+							newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, job.expectedDeps)
+							persisted = saveErr == nil
+						}
+						results = append(results, outcome{
+							job:       job,
+							err:       err,
+							prepared:  prepared,
+							newRev:    newRev,
+							persisted: persisted,
+							saveErr:   saveErr,
+						})
+					}
+					finishWrite()
+					a.dispatchUI(changeCatalog, func() {
+						// The pending-check must precede clearRefreshBusy: releasing the
+						// latch cancels refreshCtx, which would otherwise mark this refresh stale.
+						stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() ||
+							refreshCtx.Err() != nil || a.refreshBusyGen != gen
+						a.clearRefreshBusy(gen)
+						if stale {
+							return
+						}
+						for _, r := range results {
+							applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, r.job.depSnap, r.prepared, r.newRev, r.persisted, r.saveErr)
+							switch {
+							case commitErr != nil || (applied && r.err != nil):
+								failed++
+								failedIDs = append(failedIDs, r.job.id)
+							case !applied:
+								skipped++
+							default:
+								succeeded++
+							}
+						}
+						if !isAuto || (failed > 0 && a.shouldEmitAutoRefreshError(failedIDs)) {
+							if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+								if isAuto {
+									a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+								} else {
+									a.setNoticeFor(winScopeMain, msg, isErr)
+								}
+							}
+						}
+					})
+				}()
+			}
+
+			if a.hasDispatcher() && st != nil {
+				var uncachedMembers []configChannelLoad
+				seenUncached := make(map[string]bool)
+				for _, mid := range mergeIDs {
+					mCfg := a.findConfigByID(mid)
+					if !isConfigRefreshable(mCfg) {
+						continue
+					}
+					for _, member := range a.mergeConfigMembers(mCfg) {
+						if !a.channelsLoaded[member.ID] && !seenUncached[member.ID] {
+							seenUncached[member.ID] = true
+							uncachedMembers = append(uncachedMembers, a.captureConfigChannelLoad(member))
+						}
+					}
+				}
+				if len(uncachedMembers) > 0 {
+					hydrateOffThread(st, gen, refreshCtx, uncachedMembers, launchMergeWorkers)
+					return
+				}
+			}
+			launchMergeWorkers(nil)
+		}
+
+		if len(primaryJobs) == 0 {
+			runMergeStage(0, preFailed, 0, preFailedIDs)
+			return
+		}
+
+		// Stage 1 refreshes and commits all primary (non-merge) configs off the UI thread first.
 		if !a.beginStoreWrite() {
 			a.clearRefreshBusy(gen)
 			return
@@ -7971,20 +8310,20 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				persisted bool
 				saveErr   error
 			}
-			results := make([]outcome, 0, len(mergeJobs))
-			for _, job := range mergeJobs {
-				if ctx.Err() != nil {
+			results := make([]outcome, 0, len(primaryJobs))
+			for _, job := range primaryJobs {
+				if refreshCtx.Err() != nil {
 					break
 				}
-				err := source.RefreshConfig(ctx, client, job.snapshot, committedCopy)
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				err := source.RefreshConfig(refreshCtx, job.client, job.snapshot, nil)
+				if refreshCtx.Err() != nil || errors.Is(err, context.Canceled) {
 					break
 				}
 				prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
 				var newRev int64
 				persisted := false
 				if saveErr == nil && st != nil {
-					newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, job.expectedDeps)
+					newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, nil)
 					persisted = saveErr == nil
 				}
 				results = append(results, outcome{
@@ -7998,111 +8337,62 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			}
 			finishWrite()
 			a.dispatchUI(changeCatalog, func() {
-				// The pending-check must precede clearRefreshBusy: releasing the
-				// latch cancels ctx, which would otherwise mark this refresh stale.
-				stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() ||
-					ctx.Err() != nil || a.refreshBusyGen != gen
-				a.clearRefreshBusy(gen)
-				if stale {
+				if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || refreshCtx.Err() != nil || a.refreshBusyGen != gen {
+					a.clearRefreshBusy(gen)
 					return
 				}
+				succeeded, failed, skipped := 0, 0, 0
+				failedIDs := slices.Clone(preFailedIDs)
 				for _, r := range results {
-					applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, r.job.depSnap, r.prepared, r.newRev, r.persisted, r.saveErr)
+					applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, nil, r.prepared, r.newRev, r.persisted, r.saveErr)
 					switch {
 					case commitErr != nil || (applied && r.err != nil):
 						failed++
+						failedIDs = append(failedIDs, r.job.id)
 					case !applied:
 						skipped++
 					default:
 						succeeded++
 					}
 				}
-				if !isAuto || failed > 0 {
-					if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
-						if isAuto {
-							a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
-						} else {
-							a.setNoticeFor(winScopeMain, msg, isErr)
-						}
-					}
-				}
+				runMergeStage(succeeded, failed+preFailed, skipped, failedIDs)
 			})
 		}()
 	}
 
-	if len(primaryJobs) == 0 {
-		runMergeStage(0, preFailed, 0)
-		return
-	}
-
-	// Stage 1 refreshes and commits all primary (non-merge) configs off the UI thread first.
-	if !a.beginStoreWrite() {
-		a.clearRefreshBusy(gen)
-		return
-	}
-	go func() {
-		writeDone := false
-		finishWrite := func() {
-			if !writeDone {
-				writeDone = true
-				a.endStoreWrite()
+	if a.hasDispatcher() && a.store != nil {
+		var candidateCount int
+		var uncached []configChannelLoad
+		for _, c := range a.configs {
+			if !want[c.ID] || !isConfigRefreshable(c) {
+				continue
+			}
+			candidateCount++
+			if !a.channelsLoaded[c.ID] {
+				uncached = append(uncached, a.captureConfigChannelLoad(c))
 			}
 		}
-		defer finishWrite()
-		type outcome struct {
-			job       batchRefreshJob
-			err       error
-			prepared  *store.PreparedConfigSave
-			newRev    int64
-			persisted bool
-			saveErr   error
+		if candidateCount == 0 {
+			return
 		}
-		results := make([]outcome, 0, len(primaryJobs))
-		for _, job := range primaryJobs {
-			if ctx.Err() != nil {
-				break
+		if len(uncached) > 0 {
+			initMsg := fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), candidateCount)
+			if isAuto {
+				initMsg = fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), candidateCount)
 			}
-			err := source.RefreshConfig(ctx, job.client, job.snapshot, nil)
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				break
-			}
-			prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
-			var newRev int64
-			persisted := false
-			if saveErr == nil && st != nil {
-				newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, nil)
-				persisted = saveErr == nil
-			}
-			results = append(results, outcome{
-				job:       job,
-				err:       err,
-				prepared:  prepared,
-				newRev:    newRev,
-				persisted: persisted,
-				saveErr:   saveErr,
-			})
-		}
-		finishWrite()
-		a.dispatchUI(changeCatalog, func() {
-			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || ctx.Err() != nil || a.refreshBusyGen != gen {
+			gen, refreshCtx := a.beginRefreshBusy(ctx, initMsg)
+			if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch || a.isShuttingDown() {
 				a.clearRefreshBusy(gen)
 				return
 			}
-			succeeded, failed, skipped := 0, 0, 0
-			for _, r := range results {
-				applied, commitErr := a.applyPreparedCommittedRefresh(r.job.id, r.job.startRev, nil, r.prepared, r.newRev, r.persisted, r.saveErr)
-				switch {
-				case commitErr != nil || (applied && r.err != nil):
-					failed++
-				case !applied:
-					skipped++
-				default:
-					succeeded++
-				}
-			}
-			runMergeStage(succeeded, failed+preFailed, skipped)
-		})
-	}()
+			hydrateOffThread(a.store, gen, refreshCtx, uncached, func(errs map[string]error) {
+				startRefreshStages(gen, refreshCtx, errs)
+			})
+			return
+		}
+	}
+
+	startRefreshStages(0, ctx, nil)
 }
 
 const localPlaylistPathKey = "localPlaylistPath"
@@ -8133,6 +8423,13 @@ func (a *app) reuseImportedLocalPlaylist(path, pathKey string) bool {
 
 // importDroppedFileAsync does playlist I/O off the UI thread and publishes recents after save.
 func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
+	a.importDroppedFileForEpochAsync(pathCopy, winGen, a.storeEpoch.Load())
+}
+
+func (a *app) importDroppedFileForEpochAsync(pathCopy string, winGen uint64, expectedEpoch uint64) {
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+		return
+	}
 	abs, err := filepath.Abs(pathCopy)
 	if err != nil {
 		return
@@ -8141,7 +8438,7 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 	if a.reuseImportedLocalPlaylist(abs, pathKey) {
 		return
 	}
-	epoch := a.storeEpoch.Load()
+	epoch := expectedEpoch
 	if pending, ok := a.localPlaylistImports[pathKey]; ok && pending.epoch == epoch {
 		// A reopened Main window can adopt the already-running import.
 		pending.winGen = winGen
@@ -8173,7 +8470,8 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 		}
 		a.dispatch(func() {
 			pendingWinGen := a.localPlaylistImports[pathKey].winGen
-			if a.isShuttingDown() || (pendingWinGen != 0 && a.currentMainWinGen() != pendingWinGen) || a.storeEpoch.Load() != epoch {
+			if a.isShuttingDown() || (pendingWinGen != 0 && a.currentMainWinGen() != pendingWinGen) ||
+				a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
 				finish()
 				return
 			}
@@ -8231,8 +8529,9 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 	openDialog := localPlaylistOpenDialog
 	go func() {
 		paths, err := openDialog(mygo.OpenDialogOptions{
-			Parent: win,
-			Title:  dialogTitle,
+			Parent:      win,
+			Title:       dialogTitle,
+			DefaultPath: defaultOpenDialogPath(),
 			Filters: []mygo.FileFilter{
 				{Name: dialogFilterName, Extensions: []string{"m3u", "m3u8", "txt"}},
 			},
@@ -8371,9 +8670,10 @@ func (a *app) pickLocalVideoFileAsync() {
 	dialogFilterName := a.locText("视频文件")
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:   win,
-			Title:    dialogTitle,
-			Multiple: true,
+			Parent:      win,
+			Title:       dialogTitle,
+			DefaultPath: defaultOpenDialogPath(),
+			Multiple:    true,
 			Filters: []mygo.FileFilter{
 				{Name: dialogFilterName, Extensions: []string{"mp4", "m4v", "mkv", "mov", "ts", "flv", "webm", "avi"}},
 			},
@@ -8921,6 +9221,67 @@ func (a *app) captureM3UExportDialog(titleKey, defaultNameKey string) m3uExportD
 // saveM3UExportPath opens the save dialog for a resolved export scope. It runs on the export
 // worker, so everything it shows comes from dialog; a dialog without a filter name (a caller
 // that only supplied a title) is opened without a filter.
+var (
+	fileDialogGOOS        = runtime.GOOS
+	fileDialogUserHomeDir = os.UserHomeDir
+	fileDialogGetenv      = os.Getenv
+)
+
+// defaultFileDialogDir returns a writable user-facing folder so native Open/Save
+// dialogs never land in C:\Windows\System32 (Explorer/shortcut launches on Windows)
+// or "." (relative bare filename passed to DefaultPath).
+func defaultFileDialogDir() string {
+	home := ""
+	if fileDialogGOOS == "windows" && fileDialogGetenv != nil {
+		home = strings.TrimSpace(fileDialogGetenv("USERPROFILE"))
+	}
+	if home == "" && fileDialogUserHomeDir != nil {
+		if h, err := fileDialogUserHomeDir(); err == nil {
+			home = strings.TrimSpace(h)
+		}
+	}
+	if home == "" {
+		return ""
+	}
+	home = filepath.Clean(home)
+	for _, sub := range []string{"Documents", "Desktop"} {
+		cand := filepath.Join(home, sub)
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	if info, err := os.Stat(home); err == nil && info.IsDir() {
+		return home
+	}
+	return ""
+}
+
+// defaultSaveDialogPath anchors a bare default filename inside defaultFileDialogDir
+// so native Save dialogs open in a writable user folder while keeping the suggested name.
+func defaultSaveDialogPath(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return defaultFileDialogDir()
+	}
+	if filepath.IsAbs(name) {
+		return name
+	}
+	if dir := defaultFileDialogDir(); dir != "" {
+		return filepath.Join(dir, name)
+	}
+	return name
+}
+
+// defaultOpenDialogPath supplies a writable starting folder on Windows (where an empty
+// DefaultPath can open in C:\Windows\System32 when launched via Explorer/shortcuts) while
+// leaving macOS/Linux empty so OS last-folder memory remains intact.
+func defaultOpenDialogPath() string {
+	if fileDialogGOOS == "windows" {
+		return defaultFileDialogDir()
+	}
+	return ""
+}
+
 func (a *app) saveM3UExportPath(win *mygo.Window, dialog m3uExportDialog) string {
 	save := mygo.Dialog.Save
 	if a.testSaveM3UDialog != nil {
@@ -8929,7 +9290,7 @@ func (a *app) saveM3UExportPath(win *mygo.Window, dialog m3uExportDialog) string
 	opts := mygo.SaveDialogOptions{
 		Parent:      win,
 		Title:       dialog.title,
-		DefaultPath: dialog.defaultName,
+		DefaultPath: defaultSaveDialogPath(dialog.defaultName),
 	}
 	if dialog.filterName != "" {
 		opts.Filters = []mygo.FileFilter{{Name: dialog.filterName, Extensions: []string{"m3u"}}}
@@ -9306,6 +9667,19 @@ func (a *app) mountMain(w *windowSignals) {
 		a.projectMainNavigation(w)
 	})
 	applyAPTVTheme(w, false)
+	// Style the actual window root (c.Root()), not only a child wrapper: MyGo's
+	// root paints the theme background unless explicitly set transparent, which
+	// would otherwise mask macOS/Win11 vibrancy behind the sidebar.
+	rootCtx := ui.Current()
+	rootVibrant := func() bool {
+		return rootCtx.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统"
+	}
+	rootCtx.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+		if rootVibrant() {
+			return s.Background(s.Transparent)
+		}
+		return s.Background(tk.BgLayout)
+	}))
 	a.mountToastFor(w)
 
 	shell := &mainShell{
@@ -9645,12 +10019,7 @@ func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey)
 		return c.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统"
 	}
 	root := ui.Box().Key("main-root")
-	root.Style(s.Width(s.Fill), s.Height(s.Fill), theme.Style(func(tk *theme.Tokens) s.Attr {
-		if c.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统" {
-			return s.Background(s.Transparent)
-		}
-		return s.Background(tk.BgLayout)
-	}))
+	root.Style(s.Width(s.Fill), s.Height(s.Fill))
 	root.Children(func() {
 		ui.Show(func() bool { return w.catalog.collapsed.Get() }, func() {
 			a.contentPane(w, shell, tr, dir, true)
@@ -9668,6 +10037,10 @@ func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) 
 	}, func() {
 		a.contentPane(w, shell, tr, dir, false)
 	})
+	// Gap(0) keeps the sidebar/content seam flush without a hard opaque divider
+	// over macOS/Win11 vibrancy, while still showing the accent resize line on
+	// hover/drag; non-vibrant windows draw a subtle 1-DIP hairline on sidebarPane.
+	split.Gap(0)
 	split.Reset(max(a.resetWidth(), minWidth))
 	split.Limits(ui.SplitLimits{FirstMin: minWidth})
 	ui.Watch(func() float32 {
@@ -9691,13 +10064,18 @@ func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) 
 
 // sidebarPane draws the navigation rail.
 func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, vibrant func() bool) {
+	c := ui.Current()
 	col := ui.Column().Key("sidebar-pane")
 	col.Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0))
 	col.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 		if vibrant() {
 			return s.Attr{}
 		}
-		return s.Background(tk.BgLayout)
+		border := s.BorderWidth(0, 1, 0, 0)
+		if dir == ui.RightToLeft {
+			border = s.BorderWidth(0, 0, 0, 1)
+		}
+		return s.Of(s.Background(tk.BgLayout), border, s.BorderColor(tk.BorderSecondary))
 	}))
 	col.Children(func() {
 		ui.Row().Style(
@@ -9735,7 +10113,11 @@ func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) st
 			ui.Spacer()
 			a.renderSidebarToggleButton(w, shell, tr)
 		})
-		a.renderSidebarNavigation(w, shell, tr, dir)
+		theme.Scope(func() *ui.Theme { return kankanSidebarThemeFor(c.Theme()) }).Style(
+			s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Background(s.Transparent),
+		).Children(func() {
+			a.renderSidebarNavigation(w, shell, tr, dir)
+		})
 	})
 }
 
@@ -9815,7 +10197,7 @@ func (a *app) renderSidebarNavigation(w *windowSignals, shell *mainShell, tr fun
 
 	sb := ui.Sidebar(sidebarSel, func() {
 		ui.Show(func() bool { return w.settings.values.Get().showChannelTab }, func() {
-			sidebarItem("home", iconGlobe, tr("频道"))
+			sidebarItem("home", iconGlobe, tr("主页"))
 		})
 		ui.Show(func() bool { return w.settings.values.Get().showFavoriteTab }, func() {
 			sidebarItem("favorites", iconHeartOutline, tr("收藏"))
@@ -10042,7 +10424,7 @@ func (a *app) renderHomeHeader(w *windowSignals, shell *mainShell, tr func(strin
 				return cfg.DisplayTitle()
 			}
 			return tr("频道列表")
-		}).Style(s.FontSize(14), s.FontWeight(600), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true))
+		}).Style(s.FontSize(14), s.FontWeight(600), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true)).TooltipTruncated()
 		ui.Show(func() bool { return w.catalog.homeMediaMode.Get() == homeModeLive }, func() {
 			ui.Text(func() string {
 				_ = w.catalog.activeConfigRev.Get()
@@ -10326,22 +10708,7 @@ func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(stri
 				liveToolbar := !a.isVODOrSeriesMode(cfg)
 				if liveToolbar {
 					m.Separator()
-					styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-					m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").OnClick(func() {
-						a.settings.listStyle = "宫格"
-						a.saveUIState()
-						a.publishUI(changeCatalog | changeCatalogCards)
-					})
-					m.Item(tr("单列表")).Checked(styleIsList).OnClick(func() {
-						a.settings.listStyle = "单列表"
-						a.saveUIState()
-						a.publishUI(changeCatalog | changeCatalogCards)
-					})
-					m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").OnClick(func() {
-						a.settings.listStyle = "简洁"
-						a.saveUIState()
-						a.publishUI(changeCatalog | changeCatalogCards)
-					})
+					a.appendListStyleMenuItems(m, tr)
 					m.Separator()
 					a.renderPreviewRefreshMenuItems(w, shell, tr, m)
 				}
@@ -10371,6 +10738,25 @@ func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(stri
 			a.publishUI(changeCatalog)
 		})
 	}
+}
+
+func (a *app) setListStyle(style string) {
+	a.settings.listStyle = style
+	a.saveUIState()
+	a.publishUI(changeSettings | changeCatalog | changeCatalogCards)
+}
+
+func (a *app) appendListStyleMenuItems(m *ui.Menu, tr func(string) string) {
+	styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
+	m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").OnClick(func() {
+		a.setListStyle("宫格")
+	})
+	m.Item(tr("单列表")).Checked(styleIsList).OnClick(func() {
+		a.setListStyle("单列表")
+	})
+	m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").OnClick(func() {
+		a.setListStyle("简洁")
+	})
 }
 
 func (a *app) setBatchSelectMode(w *windowSignals, on bool) {
@@ -10458,24 +10844,42 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 		}
 	})
 
+	type homeGroupPopoverRow struct {
+		value    string
+		rowLabel string
+		rowKey   string
+		count    string
+		active   bool
+	}
+
 	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
 		panel.Style(s.Width(276), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.Radius(tk.BorderRadiusLG), s.Background(tk.BgElevated))
 			}))
 		theme.Elevate(panel, theme.BoxShadowSecondary)
-		matches := func(stats toolbarFilterStats, query string) []filterTabOption {
+		buildRows := func(stats toolbarFilterStats, query, selected string) []homeGroupPopoverRow {
 			q := strings.ToLower(strings.TrimSpace(query))
-			out := make([]filterTabOption, 0, len(stats.opts))
+			out := make([]homeGroupPopoverRow, 0, len(stats.opts))
 			for _, opt := range stats.opts {
 				label := opt.label
+				rowKey := "home-grp-val:" + opt.value
+				cnt := stats.groupCounts[opt.value]
 				if opt.value == "" {
 					label = allLabel
+					rowKey = "home-grp-all"
+					cnt = stats.totalVisible
 				}
 				if q != "" && !strings.Contains(strings.ToLower(label), q) {
 					continue
 				}
-				out = append(out, opt)
+				out = append(out, homeGroupPopoverRow{
+					value:    opt.value,
+					rowLabel: label,
+					rowKey:   rowKey,
+					count:    cnt,
+					active:   selected == opt.value,
+				})
 			}
 			return out
 		}
@@ -10485,6 +10889,44 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 			pop.openS.Set(false)
 			pop.queryS.Set("")
 			a.publishUI(changeCatalog | changeCatalogCards)
+		}
+		highlightKey := ui.NewSignal("")
+		ui.Watch(pop.queryS.Get, func(string, string) {
+			highlightKey.Set("")
+		})
+		rowsMemo := ui.NewMemoFunc(func() []homeGroupPopoverRow {
+			q := pop.queryS.Get()
+			sel := w.catalog.selectedFilter.Get()
+			_ = w.catalog.activeConfigRev.Get()
+			_ = w.catalog.homeMediaMode.Get()
+			_ = w.catalog.homeMediaBusy.Get()
+			_ = w.catalog.configs.Get()
+			stats := a.effectiveHomeToolbarFilterStats(cfg)
+			return buildRows(stats, q, sel)
+		}, slices.Equal)
+		var listEl *ui.ListElement[homeGroupPopoverRow, string]
+		stepHighlight := func(delta int) {
+			rows := rowsMemo.Peek()
+			if len(rows) == 0 {
+				highlightKey.Set("")
+				return
+			}
+			curKey := highlightKey.Peek()
+			idx := slices.IndexFunc(rows, func(r homeGroupPopoverRow) bool { return r.rowKey == curKey })
+			var next int
+			if idx < 0 {
+				if delta > 0 {
+					next = 0
+				} else {
+					next = len(rows) - 1
+				}
+			} else {
+				next = (idx + delta + len(rows)) % len(rows)
+			}
+			highlightKey.Set(rows[next].rowKey)
+			if listEl != nil && listEl.Valid() {
+				listEl.ScrollTo(next, 0)
+			}
 		}
 		panel.Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -10496,10 +10938,31 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 						Size:        theme.Small,
 					})
 					search.Key("home-group-search").Label(label).AutoFocus()
+					search.OnKey(func(ev ui.KeyEvent) bool {
+						if ev.Mods != 0 {
+							return false
+						}
+						switch ev.Key {
+						case ui.KeyDown:
+							stepHighlight(1)
+							return true
+						case ui.KeyUp:
+							stepHighlight(-1)
+							return true
+						default:
+							return false
+						}
+					})
 					search.OnSubmit(func() {
-						list := matches(a.effectiveHomeToolbarFilterStats(cfg), pop.queryS.Peek())
-						if len(list) > 0 {
-							selectFilter(list[0].value)
+						rows := rowsMemo.Peek()
+						if curKey := highlightKey.Peek(); curKey != "" {
+							if idx := slices.IndexFunc(rows, func(r homeGroupPopoverRow) bool { return r.rowKey == curKey }); idx >= 0 {
+								selectFilter(rows[idx].value)
+								return
+							}
+						}
+						if len(rows) > 0 {
+							selectFilter(rows[0].value)
 						}
 					})
 				})
@@ -10516,69 +10979,61 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 				}
 			})
 			layout.Divider(layout.DividerProps{})
-			// The option list is its own dynamic: the search field stays outside
-			// it, so typing filters the list without remounting the input and
-			// stealing its focus. The catalog read keeps group counts fresh.
-			ui.Dynamic(func() {
-				q := pop.queryS.Get()
-				_ = w.catalog.selectedFilter.Get()
-				_ = w.catalog.activeConfigRev.Get()
-				_ = w.catalog.homeMediaMode.Get()
-				_ = w.catalog.homeMediaBusy.Get()
-				_ = w.catalog.configs.Get()
-				stats := a.effectiveHomeToolbarFilterStats(cfg)
-				list := matches(stats, q)
-				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-						for _, opt := range list {
-							opt := opt
-							rowLabel := opt.label
-							if opt.value == "" {
-								rowLabel = allLabel
-							}
-							cnt := stats.totalVisible
-							if opt.value != "" {
-								cnt = stats.groupCounts[opt.value]
-							}
-							isActive := a.selectedFilter == opt.value
-							row := ui.ButtonBase().Key(opt.value)
-							row.Style(
-								s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(7, 10),
-								s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
-								theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Of(
-										s.Radius(tk.BorderRadius),
-										s.Hover(s.Background(tk.FillQuaternary)),
-										s.Pressed(s.Background(tk.Fill)),
-									)
-								}),
+			listEl = ui.List(rowsMemo, func(item homeGroupPopoverRow) string { return item.rowKey }, func(item homeGroupPopoverRow, row ui.ListRow) {
+				row.Element().OnClick(func() { selectFilter(item.value) })
+				cell := ui.Row().Style(
+					s.Width(s.Fill), s.Height(32), s.Padding(0, 10),
+					s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						highlighted := highlightKey.Get() == item.rowKey
+						attrs := []s.Attr{s.Radius(tk.BorderRadius)}
+						switch {
+						case highlighted && item.active:
+							attrs = append(attrs, s.Background(tk.Fill))
+						case highlighted:
+							attrs = append(attrs, s.Background(tk.FillTertiary))
+						case item.active:
+							attrs = append(attrs, s.Background(tk.FillSecondary))
+						default:
+							attrs = append(attrs,
+								s.Hover(s.Background(tk.FillQuaternary)),
+								s.Pressed(s.Background(tk.Fill)),
 							)
-							if isActive {
-								row.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }))
-							}
-							row.Label(tr("分类：") + rowLabel)
-							row.Children(func() {
-								ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-									if isActive {
-										ui.Icon(lucide.Check()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Primary }))
-									}
-								})
-								weight := s.Weight(400)
-								if isActive {
-									weight = 500
-								}
-								ui.Text(rowLabel).Style(s.FontSize(13), s.FontWeight(weight), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Text }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-								ui.Text(cnt).Style(s.FontSize(11), s.Font("monospace"), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }), s.NoShrink(true), s.SingleLine(true))
-							})
-							row.OnClick(func() { selectFilter(opt.value) })
 						}
-						if len(list) == 0 {
-							ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-								ui.Text(tr("无匹配分类")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
-							})
+						return s.Of(attrs...)
+					}),
+				)
+				cell.Children(func() {
+					ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						if item.active {
+							ui.Icon(lucide.Check()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Primary }))
 						}
 					})
-				}).Style(s.Width(s.Fill), s.MaxHeight(320))
+					weight := s.Weight(400)
+					if item.active {
+						weight = 500
+					}
+					ui.Text(item.rowLabel).Style(
+						s.FontSize(13), s.FontWeight(weight),
+						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Text }),
+						s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+					)
+					ui.Text(item.count).Style(
+						s.FontSize(11), s.Font("monospace"),
+						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }),
+						s.NoShrink(true), s.SingleLine(true),
+					)
+				})
+			}).RowHeight(32).
+				RowLabel(func(item homeGroupPopoverRow) string { return tr("分类：") + item.rowLabel })
+			listEl.Element.KeepFocus()
+			listEl.Key("home-group-list").Label(tr("频道分类筛选")).
+				Style(s.Width(s.Fill), s.MaxHeight(300), s.Gap(2)).
+				Hidden(func() bool { return len(rowsMemo.Get()) == 0 })
+			ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Text(tr("无匹配分类")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
+				})
 			})
 		})
 	})
@@ -10747,6 +11202,12 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 		}
 	})
 
+	type favGroupListRow struct {
+		favGroupPopoverRow
+		countText string
+		active    bool
+	}
+
 	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
 		panel.Style(s.Width(256), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -10760,12 +11221,104 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 			pop.queryS.Set("")
 			a.publishUI(changeCatalog | changeCatalogCards)
 		}
+		highlightKey := ui.NewSignal("")
+		ui.Watch(pop.queryS.Get, func(string, string) {
+			highlightKey.Set("")
+		})
+		rowsMemo := ui.NewMemoFunc(func() []favGroupListRow {
+			q := pop.queryS.Get()
+			curFilter := w.catalog.favGroupFilter.Get()
+			_ = w.catalog.favorites.Get()
+			opts, activeValid := a.favoriteGroupOptions()
+			if !activeValid {
+				a.favGroupFilter = ""
+				curFilter = ""
+			}
+			matches := filterFavoriteGroupRows(opts, q, allLabel, ungroupedLabel)
+			rows := make([]favGroupListRow, len(matches))
+			for i, m := range matches {
+				rows[i] = favGroupListRow{
+					favGroupPopoverRow: m,
+					countText:          strconv.Itoa(m.opt.count),
+					active:             curFilter == m.opt.value,
+				}
+			}
+			return rows
+		}, slices.Equal)
+		var listEl *ui.ListElement[favGroupListRow, string]
+		stepHighlight := func(delta int) {
+			rows := rowsMemo.Peek()
+			if len(rows) == 0 {
+				highlightKey.Set("")
+				return
+			}
+			curKey := highlightKey.Peek()
+			idx := slices.IndexFunc(rows, func(r favGroupListRow) bool { return r.rowKey == curKey })
+			var next int
+			if idx < 0 {
+				if delta > 0 {
+					next = 0
+				} else {
+					next = len(rows) - 1
+				}
+			} else {
+				next = (idx + delta + len(rows)) % len(rows)
+			}
+			highlightKey.Set(rows[next].rowKey)
+			if listEl != nil && listEl.Valid() {
+				listEl.ScrollTo(next, 0)
+			}
+		}
+		submitSelection := func() bool {
+			rows := rowsMemo.Peek()
+			if curKey := highlightKey.Peek(); curKey != "" {
+				if idx := slices.IndexFunc(rows, func(r favGroupListRow) bool { return r.rowKey == curKey }); idx >= 0 {
+					selectGroup(rows[idx].opt.value)
+					return true
+				}
+			}
+			if len(rows) == 1 {
+				selectGroup(rows[0].opt.value)
+				return true
+			}
+			return false
+		}
+		showSearch := func() bool {
+			_ = w.catalog.favorites.Get()
+			opts, _ := a.favoriteGroupOptions()
+			return len(opts) > 6
+		}
+		panel.Key("fav-group-panel").TabStop(false)
+		if initOpts, _ := a.favoriteGroupOptions(); len(initOpts) <= 6 {
+			panel.AutoFocus()
+		}
+		ui.Watch(showSearch, func(cur, prev bool) {
+			if prev && !cur && panel.Valid() {
+				panel.Focus()
+			}
+		})
+		panel.OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods != 0 {
+				return false
+			}
+			switch ev.Key {
+			case ui.KeyDown:
+				stepHighlight(1)
+				return true
+			case ui.KeyUp:
+				stepHighlight(-1)
+				return true
+			case ui.KeyEnter:
+				if ev.Repeat {
+					return true
+				}
+				return submitSelection()
+			default:
+				return false
+			}
+		})
 		panel.Children(func() {
-			ui.Show(func() bool {
-				_ = w.catalog.favorites.Get()
-				opts, _ := a.favoriteGroupOptions()
-				return len(opts) > 6
-			}, func() {
+			ui.Show(showSearch, func() {
 				label := tr("搜索分组")
 				search := field.SearchBar(pop.queryS, field.SearchBarProps{
 					Placeholder: label,
@@ -10773,71 +11326,81 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 					Size:        theme.Small,
 				})
 				search.Key("fav-group-search").Label(label).AutoFocus()
-				search.OnSubmit(func() {
-					opts, _ := a.favoriteGroupOptions()
-					matches := filterFavoriteGroupRows(opts, pop.queryS.Peek(), allLabel, ungroupedLabel)
-					if len(matches) == 1 {
-						selectGroup(matches[0].opt.value)
+				search.OnKey(func(ev ui.KeyEvent) bool {
+					if ev.Mods != 0 {
+						return false
 					}
+					switch ev.Key {
+					case ui.KeyDown:
+						stepHighlight(1)
+						return true
+					case ui.KeyUp:
+						stepHighlight(-1)
+						return true
+					default:
+						return false
+					}
+				})
+				search.OnSubmit(func() {
+					submitSelection()
 				})
 				layout.Divider(layout.DividerProps{})
 			})
-			// The option list is its own dynamic: the search field stays outside
-			// it, so typing filters the list without remounting the input.
-			ui.Dynamic(func() {
-				q := pop.queryS.Get()
-				_ = w.catalog.favGroupFilter.Get()
-				_ = w.catalog.favorites.Get()
-				opts, activeValid := a.favoriteGroupOptions()
-				if !activeValid {
-					a.favGroupFilter = ""
-				}
-				matches := filterFavoriteGroupRows(opts, q, allLabel, ungroupedLabel)
-				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-						for _, item := range matches {
-							item := item
-							opt := item.opt
-							rowLabel := item.rowLabel
-							isActive := a.favGroupFilter == opt.value
-							row := ui.ButtonBase().Key(item.rowKey)
-							row.Style(
-								s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(7, 10),
-								s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
-								theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Of(
-										s.Radius(tk.BorderRadius),
-										s.Hover(s.Background(tk.FillQuaternary)),
-										s.Pressed(s.Background(tk.Fill)),
-									)
-								}),
+			listEl = ui.List(rowsMemo, func(item favGroupListRow) string { return item.rowKey }, func(item favGroupListRow, row ui.ListRow) {
+				row.Element().OnClick(func() { selectGroup(item.opt.value) })
+				cell := ui.Row().Style(
+					s.Width(s.Fill), s.Height(32), s.Padding(0, 10),
+					s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						highlighted := highlightKey.Get() == item.rowKey
+						attrs := []s.Attr{s.Radius(tk.BorderRadius)}
+						switch {
+						case highlighted && item.active:
+							attrs = append(attrs, s.Background(tk.Fill))
+						case highlighted:
+							attrs = append(attrs, s.Background(tk.FillTertiary))
+						case item.active:
+							attrs = append(attrs, s.Background(tk.FillSecondary))
+						default:
+							attrs = append(attrs,
+								s.Hover(s.Background(tk.FillQuaternary)),
+								s.Pressed(s.Background(tk.Fill)),
 							)
-							if isActive {
-								row.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }))
-							}
-							row.Label(tr("分组：") + rowLabel)
-							row.Children(func() {
-								ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-									if isActive {
-										ui.Icon(lucide.Check()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Primary }))
-									}
-								})
-								weight := s.Weight(400)
-								if isActive {
-									weight = 500
-								}
-								ui.Text(rowLabel).Style(s.FontSize(13), s.FontWeight(weight), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Text }), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-								ui.Text(strconv.Itoa(opt.count)).Style(s.FontSize(11), s.Font("monospace"), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }), s.NoShrink(true), s.SingleLine(true))
-							})
-							row.OnClick(func() { selectGroup(opt.value) })
 						}
-						if len(matches) == 0 {
-							ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-								ui.Text(tr("无匹配分组")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
-							})
+						return s.Of(attrs...)
+					}),
+				)
+				cell.Children(func() {
+					ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						if item.active {
+							ui.Icon(lucide.Check()).Style(s.FontSize(13), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Primary }))
 						}
 					})
-				}).Style(s.Width(s.Fill), s.MaxHeight(300))
+					weight := s.Weight(400)
+					if item.active {
+						weight = 500
+					}
+					ui.Text(item.rowLabel).Style(
+						s.FontSize(13), s.FontWeight(weight),
+						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.Text }),
+						s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+					)
+					ui.Text(item.countText).Style(
+						s.FontSize(11), s.Font("monospace"),
+						mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }),
+						s.NoShrink(true), s.SingleLine(true),
+					)
+				})
+			}).RowHeight(32).
+				RowLabel(func(item favGroupListRow) string { return tr("分组：") + item.rowLabel })
+			listEl.Element.KeepFocus()
+			listEl.Key("fav-group-list").Label(tr("收藏分组筛选")).
+				Style(s.Width(s.Fill), s.MaxHeight(300), s.Gap(2)).
+				Hidden(func() bool { return len(rowsMemo.Get()) == 0 })
+			ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Text(tr("无匹配分组")).Style(s.FontSize(12), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextDescription }))
+				})
 			})
 		})
 	})
@@ -10878,22 +11441,7 @@ func (a *app) renderFavoritesToolbar(w *windowSignals, shell *mainShell, tr func
 		}, nil)
 		styleBtn.Key("fav-style-menu").Label(tr("列表样式"))
 		styleBtn.Menu(func(m *ui.Menu) {
-			styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-			m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").OnClick(func() {
-				a.settings.listStyle = "宫格"
-				a.saveUIState()
-				a.publishUI(changeCatalog | changeCatalogCards)
-			})
-			m.Item(tr("单列表")).Checked(styleIsList).OnClick(func() {
-				a.settings.listStyle = "单列表"
-				a.saveUIState()
-				a.publishUI(changeCatalog | changeCatalogCards)
-			})
-			m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").OnClick(func() {
-				a.settings.listStyle = "简洁"
-				a.saveUIState()
-				a.publishUI(changeCatalog | changeCatalogCards)
-			})
+			a.appendListStyleMenuItems(m, tr)
 		})
 		moreBtn := lobeStyledActionIcon(lucide.Ellipsis(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
@@ -11053,12 +11601,16 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
 		a.launchIntentHandled.Store(true)
+		epoch := a.storeEpoch.Load()
+		if a.storeRestorePending.Load() {
+			return true
+		}
 		var winGen uint64
 		if openMainWindow != nil {
 			openMainWindow()
 			winGen = a.currentMainWinGen()
 		}
-		importDroppedPlaylist(a, path, winGen)
+		importDroppedPlaylistForEpoch(a, path, winGen, epoch)
 	case droppedFileVideo:
 		ch, cleanPath, ok := a.desktopVideoChannel(path)
 		if !ok {

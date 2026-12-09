@@ -43,9 +43,10 @@ func Radio[T comparable, L ui.StringValue](selected *ui.Signal[T], value T, labe
 		s.Gap(float32(int(size/2))),
 		s.Align(s.Center),
 		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Cursor(s.CursorNotAllowed)),
 	).Unselectable().Group()
 	if p.Disabled {
-		row.Disabled(true).Style(s.Cursor(s.CursorNotAllowed))
+		row.Disabled(true)
 	}
 
 	start := float32(0)
@@ -74,14 +75,7 @@ func Radio[T comparable, L ui.StringValue](selected *ui.Signal[T], value T, labe
 			s.NoShrink(true),
 			checkboxTransition,
 			theme.Style(func(tk *theme.Tokens) s.Attr {
-				switch {
-				case p.Disabled:
-					return s.Of(
-						s.BorderColor(tk.Fill),
-						s.Background(tk.Fill),
-						s.Opacity(0.25),
-					)
-				case checked():
+				if checked() {
 					return s.Of(
 						s.BorderColor(tk.Primary),
 						s.Background(tk.Primary),

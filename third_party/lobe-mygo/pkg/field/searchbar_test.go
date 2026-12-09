@@ -570,3 +570,211 @@ func TestSearchBarShortcutYieldsToText(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchBarOuterChromeFocusesInputAndMarksSearch(t *testing.T) {
+	q := ui.NewSignal("")
+	tt := searchTester(t, q, SearchBarProps{})
+
+	info, ok := tt.AccessByRole(ui.RoleTextField, "search")
+	if !ok {
+		t.Fatal("no search field")
+	}
+	if !info.Search {
+		t.Error("SearchBar text input does not expose AccessSearch (in.Search())")
+	}
+	cy := info.Bounds.Y + info.Bounds.H/2
+
+	// Clicking the search icon / left padding focuses the search input.
+	tt.ClickAt(ui.Point{X: info.Bounds.X - 12, Y: cy})
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Fatal("clicking SearchBar prefix icon did not focus the text input")
+	}
+
+	// Move focus away, then click the right padding area.
+	if err := tt.Click("Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.ClickAt(ui.Point{X: info.Bounds.X + info.Bounds.W + 6, Y: cy})
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Fatal("clicking SearchBar right padding did not focus the text input")
+	}
+}
+
+func TestSearchBarClearKeepsFocusNotTabStopAndUndoable(t *testing.T) {
+	q := ui.NewSignal("")
+	blurs := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Gap(8)).Children(func() {
+			in := SearchBar(q, SearchBarProps{})
+			in.Label("search").OnFocus(func(focused bool) {
+				if !focused {
+					blurs++
+				}
+			})
+			ui.Button("Elsewhere")
+		})
+	}, 400, 200)
+
+	if err := tt.Click("search"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("agents")
+	tt.Frame()
+	if q.Get() != "agents" {
+		t.Fatalf("query = %q, want agents", q.Get())
+	}
+
+	// Tab from the search input skips the Clear button and lands on Elsewhere.
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if !tt.Focused("Elsewhere") {
+		t.Fatal("Tab did not skip Clear button to focus Elsewhere")
+	}
+
+	// Refocus search, reset blur counter, click Clear: keeps focus without blurring and is undoable.
+	if err := tt.Click("search"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	blurs = 0
+
+	clearInfo, ok := tt.AccessByRole(ui.RoleButton, "Clear")
+	if !ok {
+		t.Fatal("no clear button")
+	}
+	tt.ClickAt(clearInfo.Bounds.Center())
+	tt.Frame()
+	if q.Get() != "" {
+		t.Fatalf("query = %q after clear, want empty", q.Get())
+	}
+	if !tt.Focused("search") {
+		t.Fatal("search input lost focus after clicking Clear")
+	}
+	if blurs != 0 {
+		t.Errorf("search input blurred %d times when clicking Clear, want 0 (KeepFocus)", blurs)
+	}
+
+	// Undo restores the cleared text.
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	if q.Get() != "agents" {
+		t.Errorf("query = %q after Undo, want agents", q.Get())
+	}
+}
+
+func TestSearchBarEscapeClearsBeforeDismissingPopover(t *testing.T) {
+	q := ui.NewSignal("")
+	open := ui.NewSignal(true)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			anchor := ui.Button("Open")
+			ui.Popover(anchor, open, func(panel ui.Element) {
+				panel.Style(s.Width(260), s.Padding(8))
+				SearchBar(q, SearchBarProps{}).Label("search")
+			})
+		})
+	}, 400, 240)
+
+	if err := tt.Click("search"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("filter")
+	tt.Frame()
+	if q.Get() != "filter" {
+		t.Fatalf("query = %q, want filter", q.Get())
+	}
+
+	// First Escape clears text and keeps the popover open.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if q.Get() != "" {
+		t.Fatalf("query = %q after first Escape, want empty", q.Get())
+	}
+	if !open.Get() {
+		t.Fatal("first Escape closed the popover instead of only clearing the non-empty SearchBar")
+	}
+
+	// Undo after Escape-clear restores the text.
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	if q.Get() != "filter" {
+		t.Fatalf("query = %q after Undo following Escape-clear, want filter", q.Get())
+	}
+
+	// Clear again with Escape, then a second Escape while empty dismisses the popover.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if q.Get() != "" || !open.Get() {
+		t.Fatalf("after Escape-clear: query=%q open=%v, want empty & true", q.Get(), open.Get())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if open.Get() {
+		t.Fatal("second Escape on empty SearchBar did not dismiss the popover")
+	}
+}
+
+func TestSearchBarReadOnlyAndDisabledBlockEscapeAndClear(t *testing.T) {
+	t.Run("readonly", func(t *testing.T) {
+		q := ui.NewSignal("locked")
+		open := ui.NewSignal(true)
+		changes := 0
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				anchor := ui.Button("open")
+				ui.Popover(anchor, open, func(panel ui.Element) {
+					panel.Style(s.Width(260), s.Padding(8))
+					SearchBar(q, SearchBarProps{}).ReadOnly(true).OnChange(func() { changes++ }).Label("ro-search")
+				})
+			})
+		}, 400, 240)
+
+		if err := tt.Click("ro-search"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		// Clicking Clear on a read-only SearchBar must not clear or fire OnChange.
+		if err := tt.Click("Clear"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if q.Get() != "locked" || changes != 0 {
+			t.Fatalf("read-only Clear mutated query=%q changes=%d, want locked / 0", q.Get(), changes)
+		}
+		// Escape on a focused read-only SearchBar must not clear, must not fire OnChange,
+		// and must propagate to dismiss the enclosing popover.
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		if q.Get() != "locked" || changes != 0 {
+			t.Fatalf("read-only Escape mutated query=%q changes=%d, want locked / 0", q.Get(), changes)
+		}
+		if open.Get() {
+			t.Fatal("Escape on read-only SearchBar did not propagate to dismiss popover")
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		q := ui.NewSignal("frozen")
+		changes := 0
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			ui.Column().Style(s.Padding(20)).Children(func() {
+				SearchBar(q, SearchBarProps{}).Label("dis-search").Disabled(true).OnChange(func() { changes++ })
+			})
+		}, 400, 200)
+
+		if err := tt.Click("Clear"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if q.Get() != "frozen" || changes != 0 {
+			t.Fatalf("disabled Clear mutated query=%q changes=%d, want frozen / 0", q.Get(), changes)
+		}
+	})
+}

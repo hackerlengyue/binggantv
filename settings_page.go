@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -2971,6 +2972,15 @@ func (a *app) mountSettings(w *windowSignals) {
 	c := ui.Current()
 	st := newMountedSettingsState(a, w)
 	applyAPTVTheme(w, false)
+	vibrant := func() bool {
+		return c.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统"
+	}
+	c.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+		if vibrant() {
+			return s.Background(s.Transparent)
+		}
+		return s.Background(tk.BgLayout)
+	}))
 	a.mountToastFor(w)
 	a.watchWindowUI(w, changeSettings|changeShortcuts|changeCatalog|changePlayerChrome, st.project)
 	// Probe-backed rows memoize for settingsProbeTTL; refresh them on that
@@ -3023,7 +3033,7 @@ func (a *app) mountSettings(w *windowSignals) {
 		return w.appearance.resolvedLang.Get()
 	}, func(lang i18n.Lang) {
 		c.Root().Direction(lobeLangDirection(string(lang)))
-		a.buildSettingsWindow(st)
+		a.buildSettingsWindow(st, vibrant)
 	})
 }
 
@@ -3694,21 +3704,10 @@ func settingsTitleBarHeight(w *windowSignals) float32 {
 // buildSettingsWindow makes the window's rail and detail panes once per
 // language. All variable values inside are signal bindings, so ordinary state
 // changes never rebuild this tree.
-func (a *app) buildSettingsWindow(st *settingsState) {
+func (a *app) buildSettingsWindow(st *settingsState, vibrant func() bool) {
 	w := st.w
-	c := ui.Current()
 	dir := lobeLangDirection(string(w.appearance.resolvedLang.Peek()))
 	tr := st.tr
-
-	vibrant := func() bool {
-		return c.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统"
-	}
-	c.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-		if vibrant() {
-			return s.Background(s.Transparent)
-		}
-		return s.Background(tk.BgLayout)
-	}))
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// Left icon-badge rail (no harsh dividers over vibrancy).
@@ -3795,8 +3794,10 @@ func (a *app) buildSettingsWindow(st *settingsState) {
 			}
 		})
 
-		ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }))
+		ui.Show(func() bool { return !vibrant() }, func() {
+			ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }))
+		})
 
 		// Right detail pane.
 		detail := ui.Column()
@@ -3988,6 +3989,7 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			onConfirm: func() {
 				a := st.a
 				path, sel := a.backupScopePendingPath, a.effectiveBackupSelection()
+				digest, hasDigest := a.backupScopePendingSHA256, a.backupScopeHasSHA256
 				a.clearPendingBackupRestore()
 				a.backupReplaceConfirmOpen = false
 				if path != "" {
@@ -3995,7 +3997,11 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 						a.setNotice(tr("恢复备份失败：数据存储未初始化")(), true)
 					} else if !a.backupBusy {
 						a.backupBusy = true
-						a.importBackupFromPathAsync(a.store, path, store.BackupRestoreReplace, a.settings.language, sel)
+						var digests [][32]byte
+						if hasDigest {
+							digests = [][32]byte{digest}
+						}
+						a.importBackupFromPathAsync(a.store, path, store.BackupRestoreReplace, a.settings.language, sel, digests...)
 					}
 				}
 				st.project()
@@ -4604,12 +4610,19 @@ func (a *app) openBackupExportScope() {
 
 // openBackupRestoreScope opens the 8-section picker populated with inspected
 // counts from a selected backup file, pre-selecting only non-empty sections.
-func (a *app) openBackupRestoreScope(path string, mode store.BackupRestoreMode, counts store.BackupRestoreSummary) {
+func (a *app) openBackupRestoreScope(path string, mode store.BackupRestoreMode, counts store.BackupRestoreSummary, expectedDigest ...[32]byte) {
 	a.clearSettingsConfirmationAndAboutState()
 	a.closeSettingsSubSheetState(a.settingsSubSheet)
 	a.clearShortcutSettingsUIState()
 	a.backupScopePendingPath = path
 	a.backupScopePendingMode = mode
+	if len(expectedDigest) > 0 {
+		a.backupScopePendingSHA256 = expectedDigest[0]
+		a.backupScopeHasSHA256 = true
+	} else {
+		a.backupScopePendingSHA256 = [32]byte{}
+		a.backupScopeHasSHA256 = false
+	}
 	a.backupScopeCounts = counts
 	a.backupScopeHasCounts = true
 	a.backupScopeSel = selectionFromBackupSummary(counts)
@@ -4621,6 +4634,8 @@ func (a *app) openBackupRestoreScope(path string, mode store.BackupRestoreMode, 
 func (a *app) clearPendingBackupRestore() {
 	a.backupScopePendingPath = ""
 	a.backupScopePendingMode = ""
+	a.backupScopePendingSHA256 = [32]byte{}
+	a.backupScopeHasSHA256 = false
 	a.backupScopeCounts = store.BackupRestoreSummary{}
 	a.backupScopeHasCounts = false
 }
@@ -4869,7 +4884,9 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 			a.quickPlayHistory = nil
 			a.localVideoHistory = nil
 			a.channelASRModelMap = nil
+			a.channelASRModelOrder = nil
 			a.channelAudioTrackMap = nil
+			a.channelAudioTrackOrder = nil
 			a.shortcutsLoaded = false
 			if a.shortcuts != nil {
 				a.shortcuts.ResetAll()
@@ -5163,7 +5180,7 @@ func (a *app) exportBackupDialogAsyncWithSelection(sel store.BackupSelection) {
 		outPath, err := backupSaveDialog(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       dialogTitle,
-			DefaultPath: defaultName,
+			DefaultPath: defaultSaveDialogPath(defaultName),
 			Filters:     []mygo.FileFilter{{Name: filterName, Extensions: []string{"json"}}},
 		})
 		if err != nil {
@@ -5219,7 +5236,7 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 		title = tr("选择备份文件（覆盖还原）")
 	}
 	filterName := tr("JSON 备份文件")
-	complete := func(path string, counts store.BackupRestoreSummary, notice string) {
+	complete := func(path string, counts store.BackupRestoreSummary, digest [32]byte, hasDigest bool, notice string) {
 		a.dispatchUI(changeSettings, func() {
 			a.backupBusy = false
 			if a.isShuttingDown() || ctx.Err() != nil || a.settingsWindow() != win {
@@ -5228,42 +5245,48 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 			if notice != "" {
 				a.setNotice(notice, true)
 			} else if path != "" {
-				a.openBackupRestoreScope(path, mode, counts)
+				if hasDigest {
+					a.openBackupRestoreScope(path, mode, counts, digest)
+				} else {
+					a.openBackupRestoreScope(path, mode, counts)
+				}
 			}
 		})
 	}
 	go func() {
 		paths, err := backupOpenDialog(mygo.OpenDialogOptions{
-			Parent: win,
-			Title:  title,
+			Parent:      win,
+			Title:       title,
+			DefaultPath: defaultOpenDialogPath(),
 			Filters: []mygo.FileFilter{
 				{Name: filterName, Extensions: []string{"json"}},
 			},
 		})
 		if ctx.Err() != nil {
-			complete("", store.BackupRestoreSummary{}, "")
+			complete("", store.BackupRestoreSummary{}, [32]byte{}, false, "")
 			return
 		}
 		if err != nil {
-			complete("", store.BackupRestoreSummary{}, tr("打开文件对话框失败"))
+			complete("", store.BackupRestoreSummary{}, [32]byte{}, false, tr("打开文件对话框失败"))
 			return
 		}
 		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
-			complete("", store.BackupRestoreSummary{}, "")
+			complete("", store.BackupRestoreSummary{}, [32]byte{}, false, "")
 			return
 		}
 		inPath := strings.TrimSpace(paths[0])
 		raw, err := readBackupFile(inPath)
 		if err != nil {
-			complete("", store.BackupRestoreSummary{}, tr("读取备份文件失败：")+backupImportErrorText(lang, err))
+			complete("", store.BackupRestoreSummary{}, [32]byte{}, false, tr("读取备份文件失败：")+backupImportErrorText(lang, err))
 			return
 		}
+		digest := sha256.Sum256(raw)
 		counts, err := store.InspectBackupSummary(raw)
 		if err != nil {
-			complete("", store.BackupRestoreSummary{}, tr("恢复备份失败：")+backupImportErrorText(lang, err))
+			complete("", store.BackupRestoreSummary{}, [32]byte{}, false, tr("恢复备份失败：")+backupImportErrorText(lang, err))
 			return
 		}
-		complete(inPath, counts, "")
+		complete(inPath, counts, digest, true, "")
 	}()
 }
 
@@ -5376,11 +5399,16 @@ func containsHanRune(s string) bool {
 	return false
 }
 
+var errBackupFileChangedAfterPreview = errors.New("备份文件在预览后已发生变化，请重新选择")
+
 // backupImportErrorText localizes backup read/import validation errors cleanly
 // across all supported UI languages instead of leaking raw Chinese validator text.
 func backupImportErrorText(lang string, err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, errBackupFileChangedAfterPreview) {
+		return i18n.T(lang, "备份文件在预览后已发生变化，请重新选择")
 	}
 	resolved := i18n.ResolveLanguage(lang)
 	if resolved == i18n.LangZhHans {
@@ -5493,14 +5521,14 @@ func (a *app) finalizeRestoredCheckpoints() {
 	}
 }
 
-func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, sel store.BackupSelection) {
+func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, sel store.BackupSelection, expectedDigest ...[32]byte) {
 	// The restored state reloads the device-local WebDAV connection on the UI
 	// thread. Commit a pending debounced edit here, before the worker starts, or
 	// that reload can read the stale stored copy while the timer later writes
 	// the newer one (the same race the synchronous import path already avoids).
 	a.flushPendingWebDAVLocalPersist()
 	go func() {
-		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithSelection(st, path, mode, sel)
+		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithSelection(st, path, mode, sel, expectedDigest...)
 		if !accepted {
 			a.dispatchUI(changeSettings, func() { a.backupBusy = false })
 			return
@@ -5827,7 +5855,7 @@ func (a *app) restoreBackupWithSelection(st *store.Store, raw []byte, mode store
 	return summary, err
 }
 
-func (a *app) runTrackedBackupImportWithSelection(st *store.Store, inPath string, mode store.BackupRestoreMode, sel store.BackupSelection) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
+func (a *app) runTrackedBackupImportWithSelection(st *store.Store, inPath string, mode store.BackupRestoreMode, sel store.BackupSelection, expectedDigest ...[32]byte) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
 	if !a.beginStoreWrite() {
 		return false, store.BackupRestoreSummary{}, nil, nil
 	}
@@ -5842,6 +5870,10 @@ func (a *app) runTrackedBackupImportWithSelection(st *store.Store, inPath string
 	if rErr != nil {
 		a.resumeUIStatePersist(false)
 		return true, store.BackupRestoreSummary{}, rErr, nil
+	}
+	if len(expectedDigest) > 0 && sha256.Sum256(raw) != expectedDigest[0] {
+		a.resumeUIStatePersist(false)
+		return true, store.BackupRestoreSummary{}, nil, errBackupFileChangedAfterPreview
 	}
 	sum, iErr := a.commitTrackedBackupImportWithSelection(st, raw, mode, sel)
 	return true, sum, nil, iErr
@@ -5984,6 +6016,13 @@ func lobeSelectTranslated(st *settingsState, selected *ui.Signal[string], values
 		return opts
 	}, width, disabled, onChange)
 }
+func defaultTabLabelKey(value string) string {
+	if value == "频道" {
+		return "主页"
+	}
+	return value
+}
+
 func (a *app) renderAPTVSettingsGeneral(st *settingsState) {
 	tr := st.tr
 	resetW := a.resetWidth()
@@ -5998,7 +6037,7 @@ func (a *app) renderAPTVSettingsGeneral(st *settingsState) {
 		})
 		lobeSettingsLinkRow("set-open-tabbar", tr("标签栏"), tr("默认启动页、最近播放与侧边栏可见项"), func() string {
 			st.w.settings.values.Get()
-			return st.trs(a.settings.defaultTab)
+			return st.trs(defaultTabLabelKey(a.settings.defaultTab))
 		}, true, func() {
 			st.openSubSheet("tabbar")
 		})
@@ -8373,7 +8412,7 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 			row.Children(func() {
 				lblBtn := ui.ButtonBase()
 				lblBtn.Key("set-dlna-recv-row-lbl")
-				lblBtn.Style(s.Grow(1), s.MinWidth(0), s.Align(s.Start), s.Gap(2), s.Cursor(s.CursorPointer))
+				lblBtn.Style(s.Direction(s.Vertical), s.Grow(1), s.MinWidth(0), s.Align(s.Start), s.Gap(2), s.Cursor(s.CursorPointer))
 				lblBtn.TabStop(false)
 				lblBtn.Label(st.trs("本机投屏接收"))
 				lblBtn.Disabled(recvBusy)
@@ -9128,12 +9167,16 @@ func (a *app) renderBackupScopeModal(st *settingsState) {
 	tr := st.tr
 	// Mounted directly: the dialog builds its panel lazily, and a backdrop or
 	// Escape dismissal only clears the open signal. The same signal also closes
-	// the sheet when the app itself continues to the Replace confirmation, whose
-	// flow still needs the pending restore, so only the open flag and the action
-	// are mirrored here (the explicit close buttons clear the pending state).
+	// the sheet when the app continues to the Replace confirmation, whose flow
+	// still owns the pending restore; every other dismissal retires the pending
+	// restore path, counts, and SHA-256 digest.
 	lobeModalKeyed("modal-backup-scope", st.backupScopeOpen, func() {
-		st.a.backupScopeOpen = false
-		st.a.backupScopeAction = ""
+		if st.a.backupReplaceConfirmOpen {
+			st.a.backupScopeOpen = false
+			st.a.backupScopeAction = ""
+		} else {
+			st.a.closeBackupScopeModal()
+		}
 		st.a.publishUI(changeSettings)
 	}, func() {
 		isRestore := st.backupScopeRestore.Peek()
@@ -9186,7 +9229,7 @@ func (a *app) renderBackupScopeModal(st *settingsState) {
 								lobeSettingsSwitchRowDisabled(item.key, tr(item.label), desc, item.val, i > 0, staticBool(disabled), func(bool) {})
 							}
 						})
-					}).Style(s.Width(s.Fill), st.scrollMaxAttr(340, 240, 140))
+					}).Style(s.Width(s.Fill), st.scrollMaxAttr(400, 210, 140))
 				})
 			anySelected := func() bool {
 				for i := range items {
@@ -9240,6 +9283,7 @@ func (a *app) renderBackupScopeModal(st *settingsState) {
 							a.backupReplaceConfirmOpen = true
 						} else {
 							path := a.backupScopePendingPath
+							digest, hasDigest := a.backupScopePendingSHA256, a.backupScopeHasSHA256
 							a.closeBackupScopeModal()
 							st.backupScopeOpen.Set(false)
 							if path != "" {
@@ -9247,7 +9291,11 @@ func (a *app) renderBackupScopeModal(st *settingsState) {
 									a.setNotice(st.trs("恢复备份失败：数据存储未初始化"), true)
 								} else if !a.backupBusy {
 									a.backupBusy = true
-									a.importBackupFromPathAsync(a.store, path, store.BackupRestoreMerge, a.settings.language, chosen)
+									var digests [][32]byte
+									if hasDigest {
+										digests = [][32]byte{digest}
+									}
+									a.importBackupFromPathAsync(a.store, path, store.BackupRestoreMerge, a.settings.language, chosen, digests...)
 								}
 							}
 						}
@@ -9548,24 +9596,29 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 				}, func(key settingsTabKey) {
 					visibleDefaultTabs := make([]string, 0, 4)
 					visibleValues := make([]string, 0, 4)
+					visibleTabs := 0
 					if key.Channel {
-						visibleDefaultTabs = append(visibleDefaultTabs, st.trs("频道"))
+						visibleTabs++
+						visibleDefaultTabs = append(visibleDefaultTabs, st.trs(defaultTabLabelKey("频道")))
 						visibleValues = append(visibleValues, "频道")
 					}
 					if key.Favorite {
+						visibleTabs++
 						visibleDefaultTabs = append(visibleDefaultTabs, st.trs("收藏"))
 						visibleValues = append(visibleValues, "收藏")
 					}
 					if key.Config {
+						visibleTabs++
 						visibleDefaultTabs = append(visibleDefaultTabs, st.trs("配置"))
 						visibleValues = append(visibleValues, "配置")
 					}
 					if key.Search {
+						visibleTabs++
 						visibleDefaultTabs = append(visibleDefaultTabs, st.trs("搜索"))
 						visibleValues = append(visibleValues, "搜索")
 					}
 					if len(visibleDefaultTabs) == 0 {
-						visibleDefaultTabs = []string{st.trs("频道")}
+						visibleDefaultTabs = []string{st.trs(defaultTabLabelKey("频道"))}
 						visibleValues = []string{"频道"}
 					}
 					// The stored default can name a tab hidden by a switch in this same
@@ -9573,7 +9626,7 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 					// label, and bind the picker to the projected signal so Reset All
 					// and a backup restore move it with the model.
 					if key.Default != "" && slices.Index(visibleValues, key.Default) < 0 {
-						visibleDefaultTabs = append([]string{st.trs(key.Default)}, visibleDefaultTabs...)
+						visibleDefaultTabs = append([]string{st.trs(defaultTabLabelKey(key.Default))}, visibleDefaultTabs...)
 						visibleValues = append([]string{key.Default}, visibleValues...)
 					}
 					lobeSettingsRow(tr("默认启动标签页"), tr("打开应用时默认进入的侧边栏页面"), false, func() {
@@ -9597,16 +9650,15 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 							})
 						})
 					})
-					visibleTabs := len(visibleDefaultTabs)
 					lastTabDesc := func(on bool) string {
 						if on && visibleTabs <= 1 {
 							return st.trs("至少保留一个可见标签页")
 						}
 						return st.trs("在侧边栏中显示或隐藏该标签页")
 					}
-					lobeSettingsSwitchRowWithLabel("set-show-ch-tab", tr("显示「频道」"), func() string {
+					lobeSettingsSwitchRowWithLabel("set-show-ch-tab", tr("显示「主页」"), func() string {
 						return lastTabDesc(key.Channel)
-					}, tr("切换「频道」标签页"), st.showChannelTab, true, func() bool {
+					}, tr("切换「主页」标签页"), st.showChannelTab, true, func() bool {
 						return key.Channel && visibleTabs <= 1
 					}, func(v bool) {
 						a.settingsCommit(st, func() { a.settings.showChannelTab = v })

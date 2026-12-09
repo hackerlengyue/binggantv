@@ -28,7 +28,7 @@ type BreadcrumbProps struct {
 // in text color, each item a button when it has OnClick.
 func Breadcrumb(p BreadcrumbProps) ui.Element {
 	root := ui.Row()
-	root.Label(func() string { return l10n.Text("breadcrumb") })
+	root.Label(l10n.Bind("breadcrumb"))
 	root.Style(s.Gap(4), s.Align(s.Center), s.Wrap(true), s.FontSize(14), s.LineHeight(1.5))
 	root.Children(func() {
 		for i, it := range p.Items {

@@ -56,6 +56,14 @@ type OpenRequest struct {
 	LoopFile bool
 	ABLoopA  float64
 	ABLoopB  float64
+
+	// LiveStream marks a rolling live stream (such as IPTV live HLS whose
+	// sliding-window duration is positive) so the engine keeps live buffering,
+	// catchup, and frame-capacity behavior even when FFmpeg reports duration > 0.
+	LiveStream bool
+	// LowMemoryProfile trades buffering and decoder parallelism for lower RAM
+	// usage in dense multi-tile split-screen layouts.
+	LowMemoryProfile bool
 }
 
 // TrackInfo describes one live audio or embedded subtitle track exposed by the

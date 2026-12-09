@@ -3,10 +3,12 @@ package store
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -18,11 +20,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
+	"golang.org/x/text/unicode/norm"
 
 	"binggantv/internal/browser"
 	"binggantv/internal/model"
@@ -129,6 +134,10 @@ type Store struct {
 	// settingsKey identifies the shared counter in settingsRevisionCache so Close can drop the
 	// handle's reference. It is "" for in-memory stores, which never share a counter.
 	settingsKey string
+	// cleanLock holds an OS shared advisory lock on <path>.clean.lock for the lifetime of this
+	// Store handle so neither another handle in this process (including case/symlink aliases) nor
+	// another OS process can write a .clean stamp while this handle is open.
+	cleanLock *cleanStampLock
 }
 
 // settingsRevisionEntry is one process-wide cached settings revision plus the number of open
@@ -240,23 +249,44 @@ func sharedSettingsVersion(path string, inMemory bool) (*atomic.Uint64, string) 
 	return entry.version, key
 }
 
+// hasActiveSettingsVersionForFile reports whether another open Store handle in this
+// process is currently registered against the same database file inode (including via
+// a hard link that may since have been unlinked).
+func hasActiveSettingsVersionForFile(path string) bool {
+	info := settingsFileIdentity(path)
+	if info == nil {
+		return false
+	}
+	settingsRevisionMu.Lock()
+	defer settingsRevisionMu.Unlock()
+	for _, entry := range settingsRevisionCache {
+		if entry != nil && entry.refs > 0 && entry.fileInfo != nil && os.SameFile(entry.fileInfo, info) {
+			return true
+		}
+	}
+	return false
+}
+
 // releaseSettingsVersion drops one open-handle reference for key and removes the shared entry
-// when the last handle closes. Dropping the entry never loses a committed mutation: the next
-// Open re-seeds from the persisted SQLite revision.
-func releaseSettingsVersion(key string) {
+// when the last handle closes. It returns the number of remaining open handles on key.
+// Dropping the entry never loses a committed mutation: the next Open re-seeds from the
+// persisted SQLite revision.
+func releaseSettingsVersion(key string) int {
 	if key == "" {
-		return
+		return 0
 	}
 	settingsRevisionMu.Lock()
 	defer settingsRevisionMu.Unlock()
 	entry, ok := settingsRevisionCache[key]
 	if !ok {
-		return
+		return 0
 	}
 	entry.refs--
 	if entry.refs <= 0 {
 		delete(settingsRevisionCache, key)
+		return 0
 	}
+	return entry.refs
 }
 
 // ErrSettingsConflict indicates persisted settings changed concurrently (for example due to
@@ -334,6 +364,9 @@ func privateDBFile(path string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("database and sidecars must be regular files")
 	}
+	if err := checkSingleHardLinkPath(path); err != nil {
+		return err
+	}
 	if info.Mode() != 0o600 {
 		return os.Chmod(path, 0o600)
 	}
@@ -398,6 +431,14 @@ func DefaultDBPath() (string, error) {
 	return filepath.Join(appDir, "kankan.db"), nil
 }
 
+type openVerifyMode uint8
+
+const (
+	openVerifyNone openVerifyMode = iota
+	openVerifyFull                // always run PRAGMA quick_check(1)
+	openVerifyCleanFast           // consume clean-shutdown stamp; O(1) probe if valid, else full quick_check(1)
+)
+
 // Open opens (or creates) a SQLite database at dbPath (or ":memory:").
 // Plain filesystem paths are passed directly without URI interpolation so filenames
 // containing '?', '#', or '%' always open the exact requested file (ncruces/go-sqlite3
@@ -405,10 +446,10 @@ func DefaultDBPath() (string, error) {
 // File-backed opens verify database readability via PRAGMA quick_check(1) so a damaged
 // data page fails fast with sqlite3.CORRUPT instead of surfacing later during reads.
 func Open(dbPath string) (*Store, error) {
-	return openStore(dbPath, true)
+	return openStore(dbPath, openVerifyFull)
 }
 
-func openStore(dbPath string, verify bool) (*Store, error) {
+func openStore(dbPath string, verifyMode openVerifyMode) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("empty db path")
 	}
@@ -416,6 +457,10 @@ func openStore(dbPath string, verify bool) (*Store, error) {
 		return nil, errors.New("database requires a filesystem path or :memory:")
 	}
 	inMem := dbPath == ":memory:"
+	var canUseFastVerify bool
+	var cleanLock *cleanStampLock
+	var heldCleanLockEx bool
+	var cleanStampRegistered bool
 	if !inMem {
 		if runtime.GOOS == "windows" {
 			// Validate the supplied components before FullPath can trim trailing
@@ -433,6 +478,30 @@ func openStore(dbPath string, verify bool) (*Store, error) {
 		if err := privateDBDir(filepath.Dir(dbPath)); err != nil {
 			return nil, fmt.Errorf("secure db dir: %w", err)
 		}
+		if err := tightenDBPermissions(dbPath); err != nil {
+			return nil, err
+		}
+		// Acquire the OS advisory lock on <dbPath>.clean.lock and consume or clear the
+		// clean-shutdown stamp BEFORE creating/opening the DB so neither a concurrent handle
+		// (including case/symlink aliases) nor another OS process can recreate .clean while
+		// this handle is opening or open. If LOCK_EX was acquired, hold it continuously
+		// through startup verification below so a non-atomic EX->SH downgrade (Linux/Windows)
+		// can never open a race window before verifyDatabaseFast completes.
+		var lockErr error
+		cleanLock, heldCleanLockEx, canUseFastVerify, lockErr = beginCleanStampOpen(dbPath, verifyMode)
+		if lockErr != nil {
+			return nil, fmt.Errorf("acquire clean shutdown lock: %w", lockErr)
+		}
+		cleanStampRegistered = true
+		defer func() {
+			if cleanStampRegistered {
+				releaseCleanStampOpenWithoutStamp(cleanLock, dbPath)
+			}
+		}()
+		// Re-validate the database and sidecars after acquiring .clean.lock so a
+		// hard link, symlink, or permission change introduced between preflight
+		// and lock acquisition (including while blocked waiting on .clean.lock)
+		// is rejected before SQLite opens or mutates the file.
 		if err := tightenDBPermissions(dbPath); err != nil {
 			return nil, err
 		}
@@ -465,13 +534,41 @@ func openStore(dbPath string, verify bool) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	settingsVersion, settingsKey := sharedSettingsVersion(dbPath, inMem)
-	s := &Store{db: db, path: dbPath, inMemory: inMem, settingsVersion: settingsVersion, settingsKey: settingsKey}
-	if verify && !inMem {
-		if err := verifyDatabaseReadable(s); err != nil {
+	s := &Store{
+		db:              db,
+		path:            dbPath,
+		inMemory:        inMem,
+		settingsVersion: settingsVersion,
+		settingsKey:     settingsKey,
+		cleanLock:       cleanLock,
+	}
+	if !inMem && verifyMode != openVerifyNone {
+		var verifyErr error
+		if verifyMode == openVerifyCleanFast && canUseFastVerify {
+			verifyErr = verifyDatabaseFast(s)
+			if verifyErr != nil {
+				// Fail closed: any fast-check error falls back immediately to full quick_check(1).
+				verifyErr = verifyDatabaseReadable(s)
+			}
+		} else {
+			verifyErr = verifyDatabaseReadable(s)
+		}
+		if verifyErr != nil {
 			_ = db.Close()
 			s.releaseSettingsVersionRef()
-			return nil, err
+			return nil, verifyErr
 		}
+	}
+	if !inMem && heldCleanLockEx && cleanLock != nil {
+		if err := cleanLock.downgradeToShared(); err != nil {
+			_ = db.Close()
+			s.releaseSettingsVersionRef()
+			return nil, fmt.Errorf("downgrade clean shutdown lock: %w", err)
+		}
+		// Clear any .clean marker that could have been written during a non-atomic
+		// EX->SH downgrade window (Linux flock(2) / Windows LockFileEx); startup
+		// verification already completed safely while LOCK_EX was continuously held.
+		removeCleanShutdownStamp(dbPath)
 	}
 	initErr := s.init()
 	if initErr == nil {
@@ -495,18 +592,25 @@ func openStore(dbPath string, verify bool) (*Store, error) {
 		s.releaseSettingsVersionRef()
 		return nil, err
 	}
+	cleanStampRegistered = false
 	return s, nil
 }
 
 // Close closes the underlying database handle. For filesystem databases it first truncates
-// the WAL so the on-disk file is compact and fully checkpointed on the next open.
+// the WAL so the on-disk file is compact and fully checkpointed on the next open, and writes
+// a fail-closed clean-shutdown stamp when this was the last open handle in the process.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
-		s.closeErr = s.close()
+		checkpointed, err := s.close()
+		s.closeErr = err
 		s.releaseSettingsVersionRef()
+		if !s.inMemory {
+			finishCleanStampClose(s.cleanLock, s.path, err == nil && checkpointed)
+			s.cleanLock = nil
+		}
 	})
 	return s.closeErr
 }
@@ -514,31 +618,38 @@ func (s *Store) Close() error {
 // releaseSettingsVersionRef drops this handle's reference on the shared cached revision. It
 // runs once, from Close (or from Open's failure paths), so the process-wide entry is reclaimed
 // when the last handle on the database goes away.
-func (s *Store) releaseSettingsVersionRef() {
+func (s *Store) releaseSettingsVersionRef() int {
 	if s == nil || s.settingsKey == "" {
-		return
+		return 0
 	}
-	releaseSettingsVersion(s.settingsKey)
+	remaining := releaseSettingsVersion(s.settingsKey)
 	s.settingsKey = ""
+	return remaining
 }
 
-func (s *Store) close() error {
+func (s *Store) close() (bool, error) {
 	if s.inMemory {
-		return s.db.Close()
+		return false, s.db.Close()
 	}
 	permErr := privateDBDir(filepath.Dir(s.path))
 	if permErr == nil {
 		permErr = tightenDBPermissions(s.path)
 	}
+	checkpointed := false
 	if permErr == nil {
-		// A checkpoint failure is not fatal if SQLite closes cleanly.
-		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		// A checkpoint failure is not fatal if SQLite closes cleanly,
+		// but only a clean, non-busy TRUNCATE checkpoint qualifies for
+		// the clean-shutdown fast-open stamp.
+		var busy, logFrames, checkpointedFrames int
+		if err := s.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointedFrames); err == nil {
+			checkpointed = busy == 0 && (logFrames == -1 || logFrames == checkpointedFrames)
+		}
 	}
 	closeErr := s.db.Close()
 	if permErr != nil {
-		return errors.Join(permErr, closeErr)
+		return false, errors.Join(permErr, closeErr)
 	}
-	return errors.Join(closeErr, tightenDBPermissions(s.path))
+	return checkpointed, errors.Join(closeErr, tightenDBPermissions(s.path))
 }
 
 func (s *Store) init() error {
@@ -913,12 +1024,14 @@ var recoveryMu sync.RWMutex
 // OpenOrRecover quarantines a corrupt SQLite database and its sidecars before
 // opening a fresh database. It returns the quarantined database path.
 //
-// File-backed Open runs verifyDatabaseReadable (PRAGMA quick_check(1)), so malformed
-// data pages in tables no migration touched (favorites, history, …) fail with
-// sqlite3.CORRUPT and trigger this recovery path automatically.
+// When a valid clean-shutdown stamp matches the on-disk database file (and no pending
+// WAL/journal exists), OpenOrRecover uses an O(1) header/schema check instead of scanning
+// every B-tree page with PRAGMA quick_check(1). Any missing/mismatched stamp, crash without
+// Close(), non-empty WAL, or fast-check error falls back immediately to full
+// verifyDatabaseReadable (PRAGMA quick_check(1)) and the quarantine recovery path.
 func OpenOrRecover(path string) (*Store, string, error) {
 	recoveryMu.RLock()
-	st, err := Open(path)
+	st, err := openStore(path, openVerifyCleanFast)
 	recoveryMu.RUnlock()
 	if err == nil {
 		return st, "", nil
@@ -928,15 +1041,560 @@ func OpenOrRecover(path string) (*Store, string, error) {
 	}
 	recoveryMu.Lock()
 	defer recoveryMu.Unlock()
-	if st, err = Open(path); err == nil || !isSQLiteCorruptError(err) {
+	if st, err = openStore(path, openVerifyFull); err == nil || !isSQLiteCorruptError(err) {
 		return st, "", err
 	}
 	backupPath, quarantineErr := quarantineDatabase(path)
 	if quarantineErr != nil {
 		return nil, backupPath, fmt.Errorf("quarantine corrupt db: %w (original: %w)", quarantineErr, err)
 	}
-	fresh, openErr := Open(path)
+	fresh, openErr := openStore(path, openVerifyFull)
 	return fresh, backupPath, openErr
+}
+
+const (
+	cleanShutdownStampSuffix         = ".clean"
+	cleanShutdownStampLockSuffix     = ".clean.lock"
+	cleanShutdownStampVersion        = "v2"
+	cleanShutdownStampLegacyV1       = "v1"
+	maxCleanShutdownStampSize        = 256
+	maxCleanShutdownSidecarNameBytes = 255
+	// Any UTF-8 basename <= 60 bytes has maxAliasUTF8Len <= 240 (max 4x byte expansion
+	// under NFD + case-folding + pre-NFD singletons), so 240 + len(".clean.lock") = 251 <= 255.
+	cleanShutdownFastPathMaxBaseBytes = 60
+)
+
+var (
+	// errCleanLockUnsupported is returned by the fallback clean_lock_other.go implementation
+	// on platforms without OS advisory file locking.
+	errCleanLockUnsupported = errors.New("OS advisory file lock unsupported on this platform")
+
+	// cleanStampMu serializes non-blocking stamp I/O and close-time lock upgrades/releases
+	// within this process so two handles closing simultaneously do not both observe EWOULDBLOCK
+	// and drop the final clean-shutdown stamp. Blocking OS lock acquisitions never hold this mutex.
+	cleanStampMu sync.Mutex
+
+	// Test observability counters and hooks for startup verification paths.
+	fullQuickCheckRuns atomic.Int64
+	fastVerifyRuns     atomic.Int64
+	beforeLockSharedFn atomic.Pointer[func(string)]
+)
+
+func canonicalCaseFoldBase(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minR {
+				minR = next
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
+func canonicalSidecarKey(base string, caseInsensitive, nfdInsensitive bool) string {
+	key := base
+	if nfdInsensitive {
+		key = norm.NFD.String(key)
+	}
+	if caseInsensitive {
+		key = canonicalCaseFoldBase(key)
+		if nfdInsensitive {
+			key = norm.NFD.String(key)
+		}
+	}
+	return key
+}
+
+func maxAliasUTF8Len(key string, caseInsensitive, nfdInsensitive bool) int {
+	if !caseInsensitive && !nfdInsensitive {
+		return len(key)
+	}
+	total := 0
+	for _, r := range key {
+		m := utf8.RuneLen(r)
+		if caseInsensitive {
+			for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+				if fl := utf8.RuneLen(f); fl > m {
+					m = fl
+				}
+			}
+		}
+		if nfdInsensitive {
+			// Exact Unicode set of canonical-decomposition singletons whose
+			// pre-NFD UTF-8 length exceeds NFD(c):
+			// ';'(0x3b)->U+037E(2), '`'(0x60)->U+1FEF(3), '´'(0xb4)->U+1FFD(3),
+			// 'K'(0x4b)->U+212A(3), 'Ω'(0x3a9)->U+2126(3), 'ι'(0x3b9)->U+1FBE(3),
+			// and 3-byte CJK Unified Ideographs -> 4-byte CJK Compat (U+2F800..U+2FA1F).
+			switch {
+			case r == ';':
+				if m < 2 {
+					m = 2
+				}
+			case r == '`' || r == '´' || r == 'K' || r == 'k' || r == '\u03a9' || r == '\u03c9' || r == '\u03b9' || r == '\u0399':
+				if m < 3 {
+					m = 3
+				}
+			case m == 3 && r >= 0x3400 && r <= 0x9FFF:
+				m = 4
+			}
+		}
+		total += m
+	}
+	return total
+}
+
+func cleanShutdownSidecarBase(dbPath string) string {
+	base := filepath.Base(dbPath)
+	if len(base) <= cleanShutdownFastPathMaxBaseBytes {
+		return dbPath
+	}
+	dir := filepath.Dir(dbPath)
+	caseInsensitive := dirIsCaseInsensitive(dir)
+	nfdInsensitive := dirIsNFDInsensitive(dir)
+	canonBase := base
+	if caseInsensitive || nfdInsensitive {
+		canonBase = canonicalOnDiskBase(dbPath)
+	}
+	key := canonicalSidecarKey(canonBase, caseInsensitive, nfdInsensitive)
+	maxLen := maxAliasUTF8Len(key, caseInsensitive, nfdInsensitive)
+	if maxLen+len(cleanShutdownStampLockSuffix) <= maxCleanShutdownSidecarNameBytes {
+		return dbPath
+	}
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(dir, ".kankan-clean-"+hex.EncodeToString(sum[:16]))
+}
+
+func cleanShutdownStampPath(dbPath string) string {
+	return cleanShutdownSidecarBase(dbPath) + cleanShutdownStampSuffix
+}
+
+func cleanShutdownStampLockPath(dbPath string) string {
+	return cleanShutdownSidecarBase(dbPath) + cleanShutdownStampLockSuffix
+}
+
+// beginCleanStampOpen acquires the OS advisory lock on <dbPath>.clean.lock before SQLite opens.
+// When LOCK_EX|LOCK_NB succeeds, no other handle or process has the DB open: it consumes/removes
+// .clean and returns heldExclusive=true so openStore holds LOCK_EX continuously across SQLite
+// open and startup verification before downgrading to LOCK_SH. Otherwise it waits for LOCK_SH,
+// removes .clean unconditionally, and forces a full verification pass.
+// Any open or lock acquisition error on platforms with advisory locking fails closed so an
+// unlocked writer can never bypass the startup lock or race with clean-shutdown stamping.
+func beginCleanStampOpen(dbPath string, verifyMode openVerifyMode) (*cleanStampLock, bool, bool, error) {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		return nil, false, false, nil
+	}
+	lock, err := openCleanStampLock(cleanShutdownStampLockPath(dbPath))
+	if err != nil {
+		removeCleanShutdownStamp(dbPath)
+		if errors.Is(err, errCleanLockUnsupported) {
+			return nil, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	acquiredEx, err := lock.tryLockExclusive()
+	if err != nil {
+		_ = lock.Close()
+		removeCleanShutdownStamp(dbPath)
+		if errors.Is(err, errCleanLockUnsupported) {
+			return nil, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	if acquiredEx {
+		canUseFastVerify := false
+		if verifyMode == openVerifyCleanFast {
+			canUseFastVerify = consumeCleanShutdownStamp(dbPath)
+		} else {
+			removeCleanShutdownStamp(dbPath)
+		}
+		return lock, true, canUseFastVerify, nil
+	}
+	// Another handle or process already holds LOCK_SH or is finishing Close() under LOCK_EX.
+	// Acquire blocking LOCK_SH outside cleanStampMu, remove .clean, and fail closed.
+	if hook := beforeLockSharedFn.Load(); hook != nil && *hook != nil {
+		(*hook)(dbPath)
+	}
+	if err := lock.lockShared(); err != nil {
+		_ = lock.Close()
+		removeCleanShutdownStamp(dbPath)
+		if errors.Is(err, errCleanLockUnsupported) {
+			return nil, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	removeCleanShutdownStamp(dbPath)
+	return lock, false, false, nil
+}
+
+// releaseCleanStampOpenWithoutStamp releases an open handle's OS advisory lock (e.g. when
+// openStore fails or a test simulates an abrupt exit) without writing a clean-shutdown stamp.
+func releaseCleanStampOpenWithoutStamp(lock *cleanStampLock, dbPath string) {
+	cleanStampMu.Lock()
+	defer cleanStampMu.Unlock()
+	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		removeCleanShutdownStampLocked(dbPath)
+	}
+	if lock != nil {
+		_ = lock.Close()
+	}
+}
+
+// finishCleanStampClose upgrades this handle's LOCK_SH to LOCK_EX after db.Close() and writes a
+// v2 clean-shutdown stamp ONLY when this close was clean (WAL truncated + nil close error) AND
+// zero other handles or OS processes hold a lock on the same database.
+func finishCleanStampClose(lock *cleanStampLock, dbPath string, eligible bool) {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		return
+	}
+	cleanStampMu.Lock()
+	defer cleanStampMu.Unlock()
+
+	if lock == nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	defer func() {
+		_ = lock.Close()
+	}()
+	if !eligible {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	acquiredEx, err := lock.tryUpgradeToExclusive()
+	if err != nil || !acquiredEx {
+		// Another handle or process still holds LOCK_SH (or owns LOCK_EX).
+		// Do not write .clean.
+		return
+	}
+	writeCleanShutdownStampLocked(dbPath)
+}
+
+func consumeCleanShutdownStamp(dbPath string) bool {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		return false
+	}
+	cleanStampMu.Lock()
+	defer cleanStampMu.Unlock()
+	return consumeCleanShutdownStampLocked(dbPath)
+}
+
+func removeCleanShutdownStamp(dbPath string) {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
+		return
+	}
+	cleanStampMu.Lock()
+	defer cleanStampMu.Unlock()
+	removeCleanShutdownStampLocked(dbPath)
+}
+
+func removeCleanShutdownStampLocked(dbPath string) {
+	stampPath := cleanShutdownStampPath(dbPath)
+	if !isOwnedCleanShutdownStamp(stampPath) {
+		return
+	}
+	_ = os.Remove(stampPath)
+}
+
+func walOrJournalHasPendingState(dbPath string) bool {
+	if walInfo, err := os.Lstat(dbPath + "-wal"); err == nil {
+		if !walInfo.Mode().IsRegular() || walInfo.Size() != 0 {
+			return true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if _, err := os.Lstat(dbPath + "-journal"); err == nil {
+		return true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return false
+}
+
+func parseCleanShutdownStamp(raw []byte) (int64, int64, string, bool) {
+	if !bytes.HasSuffix(raw, []byte("\n")) {
+		return 0, 0, "", false
+	}
+	line := string(raw[:len(raw)-1])
+	fields := strings.Split(line, " ")
+	if len(fields) != 4 || fields[0] != cleanShutdownStampVersion {
+		return 0, 0, "", false
+	}
+	size, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || size <= 0 || strconv.FormatInt(size, 10) != fields[1] {
+		return 0, 0, "", false
+	}
+	mtimeUnixNano, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || mtimeUnixNano == 0 || strconv.FormatInt(mtimeUnixNano, 10) != fields[2] {
+		return 0, 0, "", false
+	}
+	hashHex := fields[3]
+	if len(hashHex) != sha256.Size*2 || hashHex != strings.ToLower(hashHex) {
+		return 0, 0, "", false
+	}
+	if _, err := hex.DecodeString(hashHex); err != nil {
+		return 0, 0, "", false
+	}
+	return size, mtimeUnixNano, hashHex, true
+}
+
+// hashRegularDBFile computes the SHA-256 hex digest of dbPath after verifying via Lstat/SameFile
+// that the opened handle refers to the exact regular file observed in lstatInfo.
+func hashRegularDBFile(dbPath string, lstatInfo os.FileInfo) (int64, int64, string, error) {
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	fInfo, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return 0, 0, "", statErr
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fInfo) {
+		_ = f.Close()
+		return 0, 0, "", errors.New("database file identity changed")
+	}
+	if !fileHasSingleHardLink(f) {
+		_ = f.Close()
+		return 0, 0, "", errors.New("database file has multiple hard links")
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(h, f)
+	singleLinkAfter := fileHasSingleHardLink(f)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return 0, 0, "", copyErr
+	}
+	if !singleLinkAfter {
+		return 0, 0, "", errors.New("database file acquired hard link during hash")
+	}
+	if closeErr != nil {
+		return 0, 0, "", closeErr
+	}
+	if n != fInfo.Size() || n <= 0 {
+		return 0, 0, "", errors.New("database file size changed during hash")
+	}
+	return fInfo.Size(), fInfo.ModTime().UnixNano(), hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func parseLegacyV1CleanShutdownStamp(raw []byte) bool {
+	if !bytes.HasSuffix(raw, []byte("\n")) {
+		return false
+	}
+	line := string(raw[:len(raw)-1])
+	fields := strings.Split(line, " ")
+	if len(fields) != 3 || fields[0] != cleanShutdownStampLegacyV1 {
+		return false
+	}
+	size, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || size <= 0 || strconv.FormatInt(size, 10) != fields[1] {
+		return false
+	}
+	mtimeUnixNano, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || mtimeUnixNano == 0 || strconv.FormatInt(mtimeUnixNano, 10) != fields[2] {
+		return false
+	}
+	return true
+}
+
+func isOwnedCleanShutdownStampBytes(raw []byte) bool {
+	if len(raw) == 0 || len(raw) > maxCleanShutdownStampSize {
+		return false
+	}
+	if _, _, _, ok := parseCleanShutdownStamp(raw); ok {
+		return true
+	}
+	return parseLegacyV1CleanShutdownStamp(raw)
+}
+
+// readOwnedCleanShutdownStamp reads stampPath only if it is a small regular file
+// whose contents match our clean-shutdown stamp format (v1 or v2). Unrelated files
+// such as a separate SQLite database named "<name>.clean" or user files return false.
+func readOwnedCleanShutdownStamp(stampPath string) ([]byte, bool) {
+	lstatInfo, err := os.Lstat(stampPath)
+	if err != nil || !lstatInfo.Mode().IsRegular() {
+		return nil, false
+	}
+	if lstatInfo.Size() <= 0 || lstatInfo.Size() > maxCleanShutdownStampSize {
+		return nil, false
+	}
+	f, err := os.Open(stampPath)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fInfo) {
+		return nil, false
+	}
+	if fInfo.Size() <= 0 || fInfo.Size() > maxCleanShutdownStampSize {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxCleanShutdownStampSize+1))
+	if err != nil || !isOwnedCleanShutdownStampBytes(raw) {
+		return nil, false
+	}
+	return raw, true
+}
+
+func isOwnedCleanShutdownStamp(stampPath string) bool {
+	_, ok := readOwnedCleanShutdownStamp(stampPath)
+	return ok
+}
+
+func canOverwriteCleanShutdownStamp(stampPath string) bool {
+	existing, err := os.Lstat(stampPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || !existing.Mode().IsRegular() {
+		return false
+	}
+	return isOwnedCleanShutdownStamp(stampPath)
+}
+
+// consumeCleanShutdownStampLocked consumes (removes) any owned clean-shutdown stamp for dbPath and
+// reports whether the stamp matches the exact current DB file size, mtime, and SHA-256 digest
+// with no pending WAL/journal state. Unrelated files at stampPath are left untouched.
+// Caller must hold cleanStampMu.
+func consumeCleanShutdownStampLocked(dbPath string) bool {
+	stampPath := cleanShutdownStampPath(dbPath)
+	raw, owned := readOwnedCleanShutdownStamp(stampPath)
+	if !owned {
+		return false
+	}
+	if err := os.Remove(stampPath); err != nil {
+		return false
+	}
+	wantSize, wantMtime, wantHash, ok := parseCleanShutdownStamp(raw)
+	if !ok {
+		return false
+	}
+	if walOrJournalHasPendingState(dbPath) || hasActiveSettingsVersionForFile(dbPath) {
+		return false
+	}
+	dbInfo, err := os.Lstat(dbPath)
+	if err != nil || !dbInfo.Mode().IsRegular() {
+		return false
+	}
+	// Fast O(1) reject before streaming SHA-256.
+	if dbInfo.Size() != wantSize || dbInfo.ModTime().UnixNano() != wantMtime {
+		return false
+	}
+	gotSize, gotMtime, gotHash, err := hashRegularDBFile(dbPath, dbInfo)
+	if err != nil {
+		return false
+	}
+	return gotSize == wantSize && gotMtime == wantMtime && gotHash == wantHash
+}
+
+// writeCleanShutdownStampLocked atomically records the current on-disk database file size,
+// modification time, and SHA-256 digest after a clean WAL checkpoint and close. Any failure
+// fails closed by removing any stale stamp so the next launch runs full PRAGMA quick_check(1).
+// Unrelated non-stamp files at stampPath are never overwritten or deleted.
+// Caller must hold cleanStampMu.
+func writeCleanShutdownStampLocked(dbPath string) {
+	stampPath := cleanShutdownStampPath(dbPath)
+	if !canOverwriteCleanShutdownStamp(stampPath) {
+		return
+	}
+	if walOrJournalHasPendingState(dbPath) || hasActiveSettingsVersionForFile(dbPath) {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	dbInfo, err := os.Lstat(dbPath)
+	if err != nil || !dbInfo.Mode().IsRegular() || dbInfo.Size() <= 0 {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	size, mtimeUnixNano, hashHex, err := hashRegularDBFile(dbPath, dbInfo)
+	if err != nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	// Fail closed if the file changed while hashing.
+	afterInfo, err := os.Lstat(dbPath)
+	if err != nil || !afterInfo.Mode().IsRegular() || !os.SameFile(dbInfo, afterInfo) ||
+		afterInfo.Size() != size || afterInfo.ModTime().UnixNano() != mtimeUnixNano {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+
+	dir := filepath.Dir(dbPath)
+	tmp, err := os.CreateTemp(dir, ".kankan-clean-*.tmp")
+	if err != nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	payload := fmt.Sprintf("%s %d %d %s\n", cleanShutdownStampVersion, size, mtimeUnixNano, hashHex)
+	if _, err := tmp.WriteString(payload); err != nil {
+		_ = tmp.Close()
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			removeCleanShutdownStampLocked(dbPath)
+			return
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	if err := privateDBFile(tmpPath); err != nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	if !canOverwriteCleanShutdownStamp(stampPath) {
+		return
+	}
+	if err := os.Rename(tmpPath, stampPath); err != nil {
+		removeCleanShutdownStampLocked(dbPath)
+		return
+	}
+	cleanupTmp = false
+}
+
+// verifyDatabaseFast runs an O(1) header and schema readability probe when OpenOrRecover
+// validated a clean-shutdown stamp for the exact on-disk database file. Any error causes
+// openStore to fall back immediately to full verifyDatabaseReadable (PRAGMA quick_check(1)).
+func verifyDatabaseFast(s *Store) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is closed")
+	}
+	if s.inMemory {
+		return nil
+	}
+	fastVerifyRuns.Add(1)
+	var schemaVersion int64
+	if err := s.db.QueryRow(`PRAGMA schema_version`).Scan(&schemaVersion); err != nil {
+		return fmt.Errorf("database fast check schema_version: %w", err)
+	}
+	var masterCount int64
+	if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&masterCount); err != nil {
+		return fmt.Errorf("database fast check sqlite_master: %w", err)
+	}
+	if masterCount <= 0 {
+		return errors.New("database fast check: empty schema")
+	}
+	return nil
 }
 
 // verifyDatabaseReadable runs SQLite's quick page check over the opened database.
@@ -954,6 +1612,7 @@ func verifyDatabaseReadable(s *Store) error {
 		// from a previous run; skip the scan so tests and ephemeral stores stay instant.
 		return nil
 	}
+	fullQuickCheckRuns.Add(1)
 	rows, err := s.db.Query(`PRAGMA quick_check(1)`)
 	if err != nil {
 		return fmt.Errorf("database quick check: %w", err)
@@ -983,6 +1642,10 @@ func verifyDatabaseReadable(s *Store) error {
 }
 
 func quarantineDatabase(path string) (string, error) {
+	// Clear any stale .clean marker, but NEVER unlink .clean.lock: unlinking the
+	// lock sidecar would split lock inodes across processes if quarantine fails
+	// (or another process already holds LOCK_SH on the original inode).
+	removeCleanShutdownStamp(path)
 	dir, err := os.MkdirTemp(filepath.Dir(path), filepath.Base(path)+".corrupt-*")
 	if err != nil {
 		return "", err

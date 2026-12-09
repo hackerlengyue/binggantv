@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"runtime"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
 )
 
 // nativeProxyRelayMode tags sessions created by StartNativeProxySession so the
@@ -64,6 +66,12 @@ func (r *RelayServer) StartNativeProxySession(ctx context.Context, req SessionRe
 	if err := validateNativeProxyInput(opts); err != nil {
 		return nil, &RelayStartError{Mode: nativeProxyRelayMode, Err: err}
 	}
+	passiveHLSPreselect := opts.HLSPreselect
+	preferredDPI := opts.PreferredDPI
+	// Perform master-playlist variant selection passively in handleProxy rather
+	// than issuing a blocking startup HTTP fetch (which would stall surf.Open
+	// and double-consume non-master single-use IPTV URLs).
+	opts.HLSPreselect = false
 	sess, err := r.StartHTTPProxySession(ctx, opts)
 	if err != nil {
 		// StartHTTPProxySession reports every failure as an "hls-proxy"
@@ -76,6 +84,8 @@ func (r *RelayServer) StartNativeProxySession(ctx context.Context, req SessionRe
 		return nil, &RelayStartError{Mode: nativeProxyRelayMode, Err: err}
 	}
 	sess.RelayMode = nativeProxyRelayMode
+	sess.nativeHLSPreselect = passiveHLSPreselect
+	sess.nativePreferredDPI = preferredDPI
 	return sess, nil
 }
 
@@ -291,8 +301,78 @@ const (
 	ManifestLivenessFinite
 )
 
+// NativeMediaObservation carries the one-shot passive liveness verdict observed
+// from the upstream response that the native player itself fetched through the
+// local proxy session (zero extra upstream HTTP requests).
+type NativeMediaObservation struct {
+	Liveness ManifestLiveness
+	Rejected bool
+}
+
+// SetNativeMediaObserver installs a one-shot passive media classifier callback
+// on s. The callback fires at most once when handleProxy observes a definitive
+// Live or Finite verdict (or a terminal inconclusive root response).
+func (s *Session) SetNativeMediaObserver(mediaURL string, fn func(NativeMediaObservation)) {
+	if s == nil || fn == nil {
+		return
+	}
+	var immediate NativeMediaObservation
+	hasImmediate := false
+	s.mu.Lock()
+	if !s.stopped {
+		s.nativeMediaURL = strings.TrimSpace(mediaURL)
+		s.nativeMediaObserver = fn
+		if v := ManifestLiveness(s.manifestLiveness.Load()); v != ManifestLivenessUnknown && s.nativeMediaObserved.CompareAndSwap(false, true) {
+			immediate = NativeMediaObservation{Liveness: v}
+			hasImmediate = true
+		}
+	}
+	s.mu.Unlock()
+	if hasImmediate {
+		fn(immediate)
+	}
+}
+
+func (s *Session) reportNativeMediaObservation(obs NativeMediaObservation) {
+	if s == nil {
+		return
+	}
+	if obs.Liveness != ManifestLivenessUnknown {
+		s.manifestLiveness.Store(uint32(obs.Liveness))
+	}
+	if !s.nativeMediaObserved.CompareAndSwap(false, true) {
+		return
+	}
+	s.mu.Lock()
+	stopped := s.stopped
+	fn := s.nativeMediaObserver
+	s.mu.Unlock()
+	if !stopped && fn != nil {
+		fn(obs)
+	}
+}
+
+func (s *Session) maybePreselectNativeMasterPlaylist(playlist string, baseURL *url.URL, allowRestricted bool) string {
+	if s == nil || !s.nativeHLSPreselect || baseURL == nil {
+		return playlist
+	}
+	mp, err := ParseMasterPlaylist(playlist, baseURL)
+	if err != nil || mp == nil || len(mp.Variants) <= 1 {
+		return playlist
+	}
+	chosen, ok := SelectVariant(mp, s.nativePreferredDPI)
+	if !ok {
+		return playlist
+	}
+	mini, err := buildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes, allowRestricted)
+	if err != nil || mini == "" {
+		return playlist
+	}
+	return mini
+}
+
 // ManifestLiveness returns the liveness verdict observed from proxied HLS or
-// DASH manifests served on this session (zero extra upstream requests).
+// DASH manifests (or passively classified raw streams) served on this session.
 func (s *Session) ManifestLiveness() ManifestLiveness {
 	if s == nil {
 		return ManifestLivenessUnknown
@@ -305,18 +385,25 @@ func (s *Session) recordHLSManifestLiveness(playlist string) {
 		return
 	}
 	mediaPlaylist := false
+	masterPlaylist := false
 	for line := range strings.SplitSeq(playlist, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
-			s.manifestLiveness.Store(uint32(ManifestLivenessFinite))
+			s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessFinite})
 			return
 		}
 		if strings.HasPrefix(line, "#EXT-X-TARGETDURATION:") {
 			mediaPlaylist = true
+		} else if strings.HasPrefix(line, "#EXT-X-STREAM-INF:") {
+			masterPlaylist = true
 		}
 	}
 	if mediaPlaylist {
-		s.manifestLiveness.Store(uint32(ManifestLivenessLive))
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessLive})
+	} else if !masterPlaylist {
+		// Neither a media playlist nor a master playlist: settle as inconclusive
+		// rather than waiting forever for a child variant that will never arrive.
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessUnknown})
 	}
 }
 
@@ -326,10 +413,106 @@ func (s *Session) recordDASHManifestLiveness(raw []byte) {
 	}
 	switch dashMPDPresentationType(raw) {
 	case dashMPDDynamic:
-		s.manifestLiveness.Store(uint32(ManifestLivenessLive))
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessLive})
 	case dashMPDStatic:
-		s.manifestLiveness.Store(uint32(ManifestLivenessFinite))
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessFinite})
+	default:
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessUnknown})
 	}
+}
+
+func parsePassiveContentRangeTotal(cr string) (int64, bool) {
+	cr = strings.TrimSpace(cr)
+	if cr == "" {
+		return -1, false
+	}
+	_, totalStr, ok := strings.Cut(cr, "/")
+	if !ok {
+		return -1, false
+	}
+	totalStr = strings.TrimSpace(totalStr)
+	if totalStr == "" || totalStr == "*" {
+		return -1, true
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || total < 0 {
+		return -1, false
+	}
+	return total, true
+}
+
+func passiveNativeMediaURLPathExt(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return strings.ToLower(path.Ext(u.Path))
+}
+
+func (s *Session) observeNativeRawStream(resp *http.Response, wireContentLength int64, prefix []byte, final bool) {
+	if s == nil || resp == nil || s.nativeMediaObserved.Load() {
+		return
+	}
+	if strings.TrimSpace(resp.Header.Get("Icy-Name")) != "" || strings.TrimSpace(resp.Header.Get("Icy-Metaint")) != "" {
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessLive})
+		return
+	}
+	var upstreamLength int64 = -1
+	if total, hasCR := parsePassiveContentRangeTotal(resp.Header.Get("Content-Range")); hasCR {
+		upstreamLength = total
+	} else if resp.StatusCode == http.StatusOK {
+		upstreamLength = resp.ContentLength
+		if upstreamLength < 0 && wireContentLength >= 0 {
+			upstreamLength = wireContentLength
+		}
+	}
+	classifyByLength := func() ManifestLiveness {
+		if upstreamLength < 0 {
+			return ManifestLivenessLive
+		}
+		return ManifestLivenessFinite
+	}
+	mediaType := netx.HTTPMediaType(resp.Header.Get("Content-Type"))
+	switch mediaType {
+	case "video/mp2t", "video/vnd.dlna.mpeg-tts", "application/x-mpegts", "video/x-flv", "flv-application/octet-stream":
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: classifyByLength()})
+		return
+	case "video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo", "audio/mp4", "audio/flac", "audio/wav", "audio/x-wav":
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessFinite})
+		return
+	}
+	if len(prefix) >= 4 && prefix[0] == 'F' && prefix[1] == 'L' && prefix[2] == 'V' && prefix[3] == 1 {
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: classifyByLength()})
+		return
+	}
+	if (len(prefix) >= 377 && prefix[0] == 0x47 && prefix[188] == 0x47 && prefix[376] == 0x47) ||
+		(len(prefix) >= 189 && prefix[0] == 0x47 && prefix[188] == 0x47 && upstreamLength < 0) {
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: classifyByLength()})
+		return
+	}
+	if (len(prefix) >= 8 && string(prefix[4:8]) == "ftyp") ||
+		(len(prefix) >= 4 && prefix[0] == 0x1a && prefix[1] == 0x45 && prefix[2] == 0xdf && prefix[3] == 0xa3) {
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessFinite})
+		return
+	}
+	if !final {
+		return
+	}
+	s.mu.Lock()
+	mediaURL := s.nativeMediaURL
+	s.mu.Unlock()
+	if mediaURL == "" {
+		mediaURL = s.initialURL
+	}
+	if mediaURL == "" {
+		mediaURL = s.OriginalURL
+	}
+	switch passiveNativeMediaURLPathExt(mediaURL) {
+	case ".ts", ".m2ts", ".mpegts", ".flv":
+		s.reportNativeMediaObservation(NativeMediaObservation{Liveness: classifyByLength()})
+		return
+	}
+	s.reportNativeMediaObservation(NativeMediaObservation{Liveness: ManifestLivenessUnknown})
 }
 
 var errPreOpenNotReusable = errors.New("pre-open response is not reusable")

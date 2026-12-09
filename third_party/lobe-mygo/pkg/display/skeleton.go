@@ -28,8 +28,7 @@ type SkeletonProps struct {
 
 // Skeleton holds the place of content that is loading.
 func Skeleton(p SkeletonProps) ui.Element {
-	c := ui.Current()
-	tokens := func() *theme.Tokens { return theme.TokensOf(c) }
+	tokens := theme.TokensReader()
 	e := ui.Box()
 	e.Style(s.NoShrink(true))
 	e.Unselectable()
@@ -42,7 +41,7 @@ func Skeleton(p SkeletonProps) ui.Element {
 		e.Style(s.Width(s.Fill))
 	}
 	if p.Height == 0 {
-		e.Style(s.Height(func() float32 { return tokens().FontSize }))
+		e.Style(s.Height(func() float32 { return tokens.Get().FontSize }))
 	} else {
 		e.Style(s.Height(p.Height))
 	}
@@ -50,7 +49,7 @@ func Skeleton(p SkeletonProps) ui.Element {
 		e.Style(s.Radius(func() float32 {
 			h := p.Height
 			if h == 0 {
-				h = tokens().FontSize
+				h = tokens.Get().FontSize
 			}
 			return h / 2
 		}))
@@ -92,13 +91,12 @@ type SkeletonTextProps struct {
 
 // SkeletonText holds the place of a paragraph that is loading: lines as tall as its text.
 func SkeletonText(p SkeletonTextProps) ui.Element {
-	c := ui.Current()
-	tokens := func() *theme.Tokens { return theme.TokensOf(c) }
+	tokens := theme.TokensReader()
 	font := func() float32 {
 		if p.FontSize > 0 {
 			return p.FontSize
 		}
-		return tokens().FontSize
+		return tokens.Get().FontSize
 	}
 	rows := max(p.Rows, 1)
 	col := ui.Column().Style(s.Width(s.Fill))

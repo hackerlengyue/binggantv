@@ -408,3 +408,174 @@ func TestIsAllowedReleaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckerEndpointSelection(t *testing.T) {
+	stable := New(nil, "0.1.4")
+	if got := stable.resolveEndpoint(); got != DefaultEndpoint {
+		t.Fatalf("stable resolveEndpoint() = %q, want %q", got, DefaultEndpoint)
+	}
+
+	pre := New(nil, "0.1.4")
+	pre.AllowPrerelease = true
+	if got := pre.resolveEndpoint(); got != DefaultReleasesEndpoint {
+		t.Fatalf("prerelease resolveEndpoint() = %q, want %q", got, DefaultReleasesEndpoint)
+	}
+
+	pre.testEndpointURL = "http://127.0.0.1:8080/releases"
+	if got := pre.resolveEndpoint(); got != "http://127.0.0.1:8080/releases" {
+		t.Fatalf("override resolveEndpoint() = %q", got)
+	}
+}
+
+func TestCheckReleaseArraySelection(t *testing.T) {
+	releasesArray := `[
+		{
+			"tag_name": "v9.0.0",
+			"name": "Draft Future",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v9.0.0",
+			"draft": true,
+			"prerelease": false
+		},
+		{
+			"tag_name": "not-a-semver",
+			"name": "Bad Tag",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/not-a-semver",
+			"draft": false,
+			"prerelease": false
+		},
+		{
+			"tag_name": "v99.0.0",
+			"name": "Untrusted URL",
+			"html_url": "https://evil.example/hackerlengyue/binggantv/releases/tag/v99.0.0",
+			"draft": false,
+			"prerelease": false
+		},
+		{
+			"tag_name": "v0.3.0-beta.1",
+			"name": "Beta 1",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v0.3.0-beta.1",
+			"draft": false,
+			"prerelease": true
+		},
+		{
+			"tag_name": "v0.2.0",
+			"name": "Stable 0.2.0",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
+			"draft": false,
+			"prerelease": false
+		},
+		{
+			"tag_name": "v0.3.0-beta.2",
+			"name": "Beta 2",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v0.3.0-beta.2",
+			"draft": false,
+			"prerelease": true
+		}
+	]`
+
+	t.Run("AllowPrerelease picks highest semver across stable and prerelease", func(t *testing.T) {
+		srv := newReleaseServer(t, http.StatusOK, releasesArray)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = true
+		res, err := checker.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if !res.HasUpdate || res.Release.Version != "v0.3.0-beta.2" {
+			t.Fatalf("got %+v, want v0.3.0-beta.2 with HasUpdate=true", res)
+		}
+	})
+
+	t.Run("stable-only ignores prereleases in array", func(t *testing.T) {
+		srv := newReleaseServer(t, http.StatusOK, releasesArray)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = false
+		res, err := checker.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if !res.HasUpdate || res.Release.Version != "v0.2.0" {
+			t.Fatalf("got %+v, want v0.2.0 with HasUpdate=true", res)
+		}
+	})
+
+	t.Run("empty array returns ErrNoStableRelease", func(t *testing.T) {
+		srv := newReleaseServer(t, http.StatusOK, `[]`)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = true
+		if _, err := checker.Check(context.Background()); !errors.Is(err, ErrNoStableRelease) {
+			t.Fatalf("Check error = %v, want ErrNoStableRelease", err)
+		}
+	})
+
+	t.Run("array with only prereleases returns ErrNoStableRelease when disallowed", func(t *testing.T) {
+		onlyPre := `[{"tag_name":"v0.3.0-rc.1","html_url":"https://github.com/hackerlengyue/binggantv/releases/tag/v0.3.0-rc.1","prerelease":true}]`
+		srv := newReleaseServer(t, http.StatusOK, onlyPre)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = false
+		if _, err := checker.Check(context.Background()); !errors.Is(err, ErrNoStableRelease) {
+			t.Fatalf("Check error = %v, want ErrNoStableRelease", err)
+		}
+	})
+
+	t.Run("skips malformed array element and selects subsequent valid release", func(t *testing.T) {
+		mixed := `[
+			{"tag_name": 7},
+			{
+				"tag_name": "v0.2.0-beta.1",
+				"name": "Beta 1",
+				"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0-beta.1",
+				"draft": false,
+				"prerelease": true
+			}
+		]`
+		srv := newReleaseServer(t, http.StatusOK, mixed)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = true
+		res, err := checker.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if !res.HasUpdate || res.Release.Version != "v0.2.0-beta.1" {
+			t.Fatalf("got %+v, want v0.2.0-beta.1 with HasUpdate=true", res)
+		}
+	})
+}
+
+type closeIdleSpyTransport struct {
+	base            http.RoundTripper
+	closeIdleCalled int
+}
+
+func (s *closeIdleSpyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return s.base.RoundTrip(req)
+}
+
+func (s *closeIdleSpyTransport) CloseIdleConnections() {
+	s.closeIdleCalled++
+}
+
+func TestCheckDoesNotCloseCallerSharedClientIdleConnections(t *testing.T) {
+	srv := newReleaseServer(t, http.StatusOK,
+		releaseJSON("v0.2.0", "https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0", ""))
+	spy := &closeIdleSpyTransport{base: srv.Client().Transport}
+	sharedClient := &http.Client{Transport: spy}
+
+	checker := New(sharedClient, "0.1.4")
+	checker.testEndpointURL = srv.URL
+	res, err := checker.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if !res.HasUpdate {
+		t.Fatalf("expected HasUpdate=true, got %+v", res)
+	}
+	if spy.closeIdleCalled != 0 {
+		t.Fatalf("CloseIdleConnections called %d times on caller-supplied client, want 0", spy.closeIdleCalled)
+	}
+}

@@ -4,9 +4,11 @@ import (
 	"reflect"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
@@ -53,15 +55,15 @@ func CopyButton[L ui.StringValue](content L, p CopyButtonProps) ui.Element {
 	if icon == nil {
 		icon = lucide.Copy()
 	}
-	return StyleActionIcon(b, icon, ActionIconProps{
+	StyleActionIcon(b, icon, ActionIconProps{
 		Variant:    p.Variant,
 		Size:       p.Size,
 		ActiveWhen: copied.Get,
 		TitleText: func() string {
 			if copied.Get() {
-				return l10n.Text("copied")
+				return ""
 			}
-			return l10n.Text("copy")
+			return l10n.TextOf(c, "copy")
 		},
 		IconSource: func() *ui.SVG {
 			if copied.Get() {
@@ -70,6 +72,34 @@ func CopyButton[L ui.StringValue](content L, p CopyButtonProps) ui.Element {
 			return icon
 		},
 	})
+	b.Label(func() string {
+		if copied.Get() {
+			return l10n.TextOf(c, "copied")
+		}
+		return l10n.TextOf(c, "copy")
+	})
+	ui.Show(copied.Get, func() {
+		ui.AttachTo(b, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 6}, func(tip ui.Element) {
+			tip.Role(ui.RoleTooltip).
+				IgnoreInput(true).
+				Style(
+					s.Padding(4, 8),
+					s.MaxWidth(320),
+					motion.Toward(motion.Tooltip(), motion.Top).Attr(),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(
+							s.Radius(tk.BorderRadiusSM),
+							s.Background(tk.BgElevated),
+							s.TextColor(tk.TextLabel),
+							s.FontSize(tk.FontSizeSM),
+						)
+					}),
+				)
+			theme.Elevate(tip, theme.BoxShadowTertiary)
+			ui.Text(l10n.Bind("copied"))
+		})
+	})
+	return b
 }
 
 // stringReader reads any ui.StringValue, a named string type included, each time it is called.
