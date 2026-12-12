@@ -67,8 +67,25 @@ func TestPlayerChromeHUDShortcutClosesDockPopovers(t *testing.T) {
 			tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			tt.Frame()
 			ex := a.playerExtra()
-			ex.videoAdjustOpen = popover == "video"
-			a.player.volumePopoverOpen = popover == "volume"
+			openPopover := func(on bool) {
+				switch popover {
+				case "video":
+					ex.videoAdjustOpen = on
+					if on {
+						ex.surfaceCtl.Open(playerSurfaceVideoAdjust)
+					} else if ex.surfaceCtl.IsOpen(playerSurfaceVideoAdjust) {
+						ex.surfaceCtl.Close()
+					}
+				default:
+					a.player.volumePopoverOpen = on
+					if on {
+						ex.surfaceCtl.Open(playerSurfaceVolume)
+					} else if ex.surfaceCtl.IsOpen(playerSurfaceVolume) {
+						ex.surfaceCtl.Close()
+					}
+				}
+			}
+			openPopover(true)
 			tt.Frame()
 			if ex.chrome.hidden || !ex.videoAdjustOpen && !a.player.volumePopoverOpen {
 				t.Fatal("expected the open popover to hold the dock visible")
@@ -83,8 +100,7 @@ func TestPlayerChromeHUDShortcutClosesDockPopovers(t *testing.T) {
 			// Exercise a hide arriving after the build already checked popovers.
 			// MyGo's headless shortcut dispatch above commits between builds.
 			tt.Key(0, ui.KeyH)
-			ex.videoAdjustOpen = popover == "video"
-			a.player.volumePopoverOpen = popover == "volume"
+			openPopover(true)
 			a.player.channel = model.Channel{model.KeyName: "Test Channel"}
 			system := &desktopMediaPowerTestSystem{t: t}
 			hooks := system.hooks()
@@ -128,19 +144,32 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	if !ok {
 		t.Fatal("missing volume button")
 	}
-	tt.MoveTo(ui.Point{X: mute.X + mute.W/2, Y: mute.Y + mute.H/2})
+	mutePoint := ui.Point{X: mute.X + mute.W/2, Y: mute.Y + mute.H/2}
+	tt.MoveTo(mutePoint)
+	tt.Advance(2 * playerControlsIdleTimeout)
+	checkHidden(false)
+	if a.player.volumePopoverOpen || a.playerExtra().surfaceCtl.HasActiveSurface() {
+		t.Fatal("hovering the volume button opened a transient surface")
+	}
+	// Only a click opens the click-anchored volume card.
+	tt.ClickAt(mutePoint)
+	tt.Frame()
+	if !a.player.volumePopoverOpen || !a.playerExtra().surfaceCtl.IsOpen(playerSurfaceVolume) {
+		t.Fatal("clicking the volume button did not open the volume card")
+	}
+	tt.Advance(2 * playerControlsIdleTimeout)
+	checkHidden(false)
+	// Moving the pointer away never closes it; that is a click or Escape.
+	tt.MoveTo(ui.Point{X: -5, Y: -5})
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	if !a.player.volumePopoverOpen {
-		t.Fatal("volume capsule did not open")
+		t.Fatal("pointer movement closed the volume card")
 	}
-	tt.MoveTo(ui.Point{X: -5, Y: -5})
-	advanceJustBefore(playerControlsExitDelay)
-	checkHidden(false)
-	tt.Advance(time.Millisecond + playerControlsFadeDuration)
-	checkHidden(true)
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 	if a.player.volumePopoverOpen {
-		t.Fatal("volume capsule retained hover outside window")
+		t.Fatal("Escape did not close the volume card")
 	}
 	tt.MoveTo(ui.Point{X: 300, Y: 240})
 	checkHidden(false)

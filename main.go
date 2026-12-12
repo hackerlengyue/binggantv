@@ -1420,6 +1420,9 @@ type app struct {
 	openPlayerInfoFn         func()
 	openPlayerEPGFn          func()
 	openPlayerCastFn         func()
+	openPlayerNavFn          func(playerNavRequest) bool
+	redockPlayerNavFn        func()
+	isPlayerNavVisibleFn     func() (bool, playerNavTab)
 	closePlayerCompanionsFn  func()
 	togglePlayerFullScreenFn func()
 	togglePlayerMiniModeFn   func()
@@ -1437,6 +1440,26 @@ type app struct {
 	focusMainFn              func()
 	settingsWinFn            func() *mygo.Window
 	setPlayerTitleFn         func(string)
+
+	// Single player-owned companion window state. The native window manager
+	// owns the slot; these fields let the model decide which tab it shows,
+	// whether the user detached it by dragging, and whether it should come
+	// back after the player is minimized or hidden.
+	playerNavTab         playerNavTab
+	playerNavDetached    bool
+	playerNavShowLiveDay bool
+	playerNavOpen        bool
+	// playerNavParkedForSpace records that the native companion is hidden
+	// because the player leaves no room to dock it (a maximized/full-width
+	// frame). A later move or resize that makes room shows it docked again.
+	playerNavParkedForSpace bool
+	// playerNavPlayerHidden tracks that the companion was hidden together
+	// with its player (minimize/hide). A queued geometry sync drained before
+	// the player comes back must not re-show it.
+	playerNavPlayerHidden bool
+	// playerNavViewBuilder replaces the tab-dispatched body of the unified
+	// companion window (Task T4 installs the full five-tab UI here).
+	playerNavViewBuilder func(*windowSignals, func())
 
 	// Startup auto-play (APTV Ch. 13.1) is attempted at most once per process.
 	startupAutoPlayed      bool
@@ -4200,6 +4223,9 @@ type windowHooks struct {
 	openPlayerInfo         func()
 	openPlayerEPG          func()
 	openPlayerCast         func()
+	openPlayerNav          func(playerNavRequest) bool
+	redockPlayerNav        func()
+	isPlayerNavVisible     func() (bool, playerNavTab)
 	closePlayerCompanions  func()
 	togglePlayerFullScreen func()
 	togglePlayerMiniMode   func()
@@ -4236,6 +4262,9 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.openPlayerInfoFn = h.openPlayerInfo
 	a.openPlayerEPGFn = h.openPlayerEPG
 	a.openPlayerCastFn = h.openPlayerCast
+	a.openPlayerNavFn = h.openPlayerNav
+	a.redockPlayerNavFn = h.redockPlayerNav
+	a.isPlayerNavVisibleFn = h.isPlayerNavVisible
 	a.closePlayerCompanionsFn = h.closePlayerCompanions
 	a.togglePlayerFullScreenFn = h.togglePlayerFullScreen
 	a.togglePlayerMiniModeFn = h.togglePlayerMiniMode
@@ -4403,12 +4432,40 @@ func (a *app) currentConfigFormWindow() *mygo.Window {
 
 func (a *app) openConfigFormWindow(title string) { a.callStringHook(&a.openConfigFormFn, title) }
 func (a *app) closeConfigFormWindow()            { a.callHook(&a.closeConfigFormFn) }
+
+// hasPlayerCompanionWindows reports whether a native companion host is wired.
+// The unified hook counts on its own; the legacy per-window hooks count only
+// as a complete info+guide pair, so a partially wired build falls back to the
+// in-player drawer instead of silently doing nothing.
 func (a *app) hasPlayerCompanionWindows() bool {
-	return a.hasHook(func() bool { return a.openPlayerInfoFn != nil })
+	a.dispatchMu.RLock()
+	unified := a.openPlayerNavFn != nil
+	info, epg := a.openPlayerInfoFn, a.openPlayerEPGFn
+	a.dispatchMu.RUnlock()
+	if unified {
+		return true
+	}
+	return info != nil && epg != nil
 }
-func (a *app) openPlayerInfoWindow() { a.callHook(&a.openPlayerInfoFn) }
-func (a *app) openPlayerEPGWindow()  { a.callHook(&a.openPlayerEPGFn) }
-func (a *app) openPlayerCastWindow() { a.callHook(&a.openPlayerCastFn) }
+
+// openPlayerInfoWindow, openPlayerEPGWindow and openPlayerCastWindow are the
+// historical entry points; they route through the typed navigation request so
+// the single companion window (or the in-player drawer fallback) stays
+// authoritative, including when native docking is impossible.
+func (a *app) openPlayerInfoWindow() { a.openPlayerNavCompat(playerNavRequest{Tab: playerNavTabInfo}) }
+func (a *app) openPlayerEPGWindow() {
+	a.openPlayerNavCompat(playerNavRequest{Tab: playerNavTabEPG})
+}
+func (a *app) openPlayerCastWindow() {
+	a.openPlayerNavCompat(playerNavRequest{Tab: playerNavTabCast})
+}
+
+// redockPlayerNavWindow clears the manual-detach state and snaps the companion
+// back beside the player.
+func (a *app) redockPlayerNavWindow() { a.callHook(&a.redockPlayerNavFn) }
+
+// isPlayerNavVisible reports whether the companion is open and its active tab.
+func (a *app) isPlayerNavVisible() (bool, playerNavTab) { return a.playerNavVisible() }
 
 func (a *app) openChannelInPlayer(ch model.Channel, playlist []model.Channel, idx int) {
 	// An explicit user playback request outranks any deferred startup auto-play.

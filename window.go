@@ -451,16 +451,23 @@ func configFormTitleKeyForApp(a *app, explicitTitle string) string {
 }
 
 type windowManager struct {
-	dropCancel            map[windowScope]context.CancelFunc
-	progressByScope       map[windowScope]scopedWindowProgress
-	progressOrder         uint64
-	progressPendingSync   bool
-	mu                    sync.Mutex
-	mainWin               *mygo.Window
-	playerWin             *mygo.Window
+	dropCancel          map[windowScope]context.CancelFunc
+	progressByScope     map[windowScope]scopedWindowProgress
+	progressOrder       uint64
+	progressPendingSync bool
+	mu                  sync.Mutex
+	mainWin             *mygo.Window
+	playerWin           *mygo.Window
+	// Legacy per-tab companion slots stay for builds/tests that still wire
+	// them; the live UI uses the single playerNavWin below.
 	playerInfoWin         *mygo.Window
 	playerEPGWin          *mygo.Window
 	playerCastWin         *mygo.Window
+	playerNavWin          *mygo.Window
+	playerNavExpected     mygo.Rectangle
+	playerNavExpectedSet  bool
+	playerNavSyncPending  bool
+	playerNavSyncing      bool
 	quickWin              *mygo.Window
 	settingsWin           *mygo.Window
 	scanWin               *mygo.Window
@@ -772,6 +779,9 @@ func (m *windowManager) bindAppHooks() {
 		openPlayerInfo:         func() { m.openPlayerInfoWindow() },
 		openPlayerEPG:          func() { m.openPlayerEPGWindow() },
 		openPlayerCast:         func() { m.openPlayerCastWindow() },
+		openPlayerNav:          m.openPlayerNavWindow,
+		redockPlayerNav:        m.redockPlayerNavWindow,
+		isPlayerNavVisible:     m.playerNavWindowState,
 		closePlayerCompanions:  m.closePlayerCompanionWindows,
 		togglePlayerFullScreen: m.togglePlayerFullScreen,
 		togglePlayerMiniMode:   m.togglePlayerMiniMode,
@@ -950,6 +960,7 @@ func (m *windowManager) applyThemeChrome() {
 	m.mu.Lock()
 	darkWins := []*mygo.Window{
 		m.playerWin,
+		m.playerNavWin,
 		m.playerInfoWin,
 		m.playerEPGWin,
 		m.playerCastWin,
@@ -1010,8 +1021,10 @@ func (m *windowManager) retitleOpenWindows() {
 	configFormWin, configFormTitleKey := m.configFormWin, m.configFormTitleKey
 	browserWin, splitWin := m.browserWin, m.splitWin
 	infoWin, epgWin, castWin := m.playerInfoWin, m.playerEPGWin, m.playerCastWin
+	navWin := m.playerNavWin
 	playerWin := m.playerWin
 	m.mu.Unlock()
+	navTab := m.app.playerNavTab
 
 	if mainWin != nil {
 		applyWindowTitle(mainWin, i18n.T(lang, "饼干TV"))
@@ -1035,6 +1048,7 @@ func (m *windowManager) retitleOpenWindows() {
 		{settingsWin, i18n.T(lang, "设置")},
 		{browserWin, i18n.T(lang, "网页嗅探浏览器")},
 		{splitWin, i18n.T(lang, "多画面分屏")},
+		{navWin, playerNavWindowTitle(lang, navTab)},
 		{infoWin, i18n.T(lang, "频道信息")},
 		{epgWin, i18n.T(lang, "节目单")},
 		{castWin, i18n.T(lang, "投电视")},
@@ -1060,7 +1074,7 @@ func (m *windowManager) windowsForScope(scope windowScope) []*mygo.Window {
 		wins = append(wins, m.mainWin, m.configFormWin)
 	}
 	if scope&winScopePlayer != 0 {
-		wins = append(wins, m.playerWin, m.playerInfoWin, m.playerEPGWin, m.playerCastWin)
+		wins = append(wins, m.playerWin, m.playerNavWin, m.playerInfoWin, m.playerEPGWin, m.playerCastWin)
 	}
 	if scope&winScopeSettings != 0 {
 		wins = append(wins, m.settingsWin)
@@ -1858,29 +1872,29 @@ func (m *windowManager) presentSecondaryWindow(win *mygo.Window, title string) {
 }
 
 type managedWindowSpec struct {
-	slot               **mygo.Window
-	kind               windowKind
-	title              string
-	width, height      int
+	slot                **mygo.Window
+	kind                windowKind
+	title               string
+	width, height       int
 	minWidth, minHeight int
-	stateKey           string
-	vibrancy           mygo.Vibrancy
-	backgroundColor    string
-	standardTitleBar   bool
-	autoHideMenuBar    bool
-	darkButtons        bool
-	view               func()
-	viewWithClose      func(closeFn func())
-	onExistingLocked   func(*mygo.Window)
-	onExisting         func(*mygo.Window)
-	beforeCreateLocked func()
-	beforeCreate       func()
-	afterStoreLocked   func(*mygo.Window)
-	setup              func(*mygo.Window)
-	onClosedLocked     func()
-	onClosed           func()
-	onClosedAlways     func()
-	afterListeners     func(*mygo.Window)
+	stateKey            string
+	vibrancy            mygo.Vibrancy
+	backgroundColor     string
+	standardTitleBar    bool
+	autoHideMenuBar     bool
+	darkButtons         bool
+	view                func()
+	viewWithClose       func(closeFn func())
+	onExistingLocked    func(*mygo.Window)
+	onExisting          func(*mygo.Window)
+	beforeCreateLocked  func()
+	beforeCreate        func()
+	afterStoreLocked    func(*mygo.Window)
+	setup               func(*mygo.Window)
+	onClosedLocked      func()
+	onClosed            func()
+	onClosedAlways      func()
+	afterListeners      func(*mygo.Window)
 }
 
 func bindWindowHiddenHooks(win *mygo.Window, notify func(bool)) {
@@ -2298,13 +2312,539 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 	})
 }
 
+// openPlayerNavWindow is the single native companion host. It docks one
+// player-owned window beside the player and reuses it across every tab;
+// fullscreen or a lack of room returns false so the caller falls back to the
+// in-player drawer with the requested tab.
+func (m *windowManager) openPlayerNavWindow(req playerNavRequest) bool {
+	if m == nil || m.app == nil {
+		return false
+	}
+	a := m.app
+	a.ensureRevisionSlots()
+	ops := playerNavNative
+
+	m.mu.Lock()
+	player := m.playerWin
+	nav := m.playerNavWin
+	m.mu.Unlock()
+	if player == nil || ops.PlayerDestroyed(player) {
+		return false
+	}
+
+	// Fullscreen leaves no room beside the player. Close the native companion
+	// cleanly and let the caller show the request in the in-player drawer.
+	if ops.PlayerFullScreen(player) {
+		a.playerNavTab = req.Tab
+		m.closePlayerNavWindow()
+		return false
+	}
+
+	if nav != nil && ops.Destroyed(nav) {
+		nav = nil
+	}
+	// A companion parked for space has no native window (it is closed so MyGo
+	// cannot re-order it above the player), but it is still logically open:
+	// toggling its tab must close it rather than reopen it.
+	if req.Toggle && a.playerNavOpen && a.playerNavTab == req.Tab && (nav != nil || a.playerNavParkedForSpace) {
+		m.closePlayerNavWindow()
+		return true
+	}
+
+	detached := a.playerNavDetached && nav != nil
+	bounds, docked := computePlayerCompanionBounds(ops.PlayerBounds(player), connectedDisplayWorkAreas())
+	if !detached && !docked {
+		a.playerNavTab = req.Tab
+		a.playerNavShowLiveDay = req.ShowLiveDay
+		m.closePlayerNavWindow()
+		return false
+	}
+
+	prevTab, wasOpen := a.playerNavTab, a.playerNavOpen
+	a.playerNavTab = req.Tab
+	a.playerNavShowLiveDay = req.ShowLiveDay
+	a.playerNavOpen = true
+
+	if nav == nil {
+		if !docked {
+			a.playerNavOpen = false
+			return false
+		}
+		m.preparePlayerNavTab(prevTab, wasOpen, req)
+		win := m.createPlayerNavWindow(req, bounds)
+		if win == nil {
+			a.playerNavOpen = false
+			a.playerNavDetached = false
+			return false
+		}
+		a.playerNavParkedForSpace = false
+		ops.Show(win, true)
+		a.publishUI(changePlayerChrome)
+		return true
+	}
+
+	// Reuse the one live window: switch its tab, re-dock it unless the user
+	// dragged it away, then show and focus it.
+	m.preparePlayerNavTab(prevTab, wasOpen, req)
+	if !detached {
+		m.applyPlayerNavDockedBounds(nav, bounds)
+	}
+	ops.SetTitle(nav, playerNavWindowTitle(a.settings.language, req.Tab))
+	a.playerNavParkedForSpace = false
+	ops.Show(nav, true)
+	a.publishUI(changePlayerChrome)
+	return true
+}
+
+// preparePlayerNavTab stops discovery when the cast tab is left and starts it
+// when the cast tab becomes active.
+func (m *windowManager) preparePlayerNavTab(prev playerNavTab, wasOpen bool, req playerNavRequest) {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	// Leaving Cast means the previous native tab was Cast, or the drawer
+	// fallback still has the cast picker open. Any non-Cast tab must stop
+	// discovery and close the modal, or it would linger behind the companion.
+	if req.Tab != playerNavTabCast && ((wasOpen && prev == playerNavTabCast) || a.player.dlnaModalOpen || a.player.dlnaScanning) {
+		a.cancelDLNADiscovery()
+		a.player.dlnaModalOpen = false
+	}
+	if req.Tab == playerNavTabCast && (!wasOpen || prev != playerNavTabCast) {
+		a.refreshDLNACastStatus()
+		a.startDLNADiscoveryAsync()
+	}
+}
+
+// createPlayerNavWindow creates the single player-owned companion window. It
+// deliberately omits StateKey so MyGo never restores stale saved bounds over
+// the freshly computed docked geometry, and creates the window hidden so
+// creating it never takes keyboard focus: the callers show it explicitly,
+// with focus for a user-initiated open and inactive for an automatic redock.
+func (m *windowManager) createPlayerNavWindow(req playerNavRequest, bounds mygo.Rectangle) *mygo.Window {
+	a := m.app
+	if a == nil {
+		return nil
+	}
+	ops := playerNavNative
+	m.mu.Lock()
+	player := m.playerWin
+	m.mu.Unlock()
+
+	gate := a.registerWindowNativeHidden(windowPlayerNav, false)
+	pos := mygo.Point{X: bounds.X, Y: bounds.Y}
+	opts := mygo.WindowOptions{
+		Title:                playerNavWindowTitle(a.settings.language, req.Tab),
+		Parent:               player,
+		Position:             &pos,
+		Width:                bounds.Width,
+		Height:               bounds.Height,
+		MinWidth:             playerCompanionCompactWidth,
+		MinHeight:            playerCompanionMinHeight,
+		AutoHideMenuBar:      true,
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "#000000",
+		// A content window shows itself on the main queue after creation, and
+		// the title-bar appearance setup below drains that queue first. The
+		// companion would then become the AppKit key window before its caller
+		// could show it inactive, stealing keyboard focus from the player, so
+		// create it hidden and let each caller show it explicitly:
+		// openPlayerNavWindow focuses for a user-initiated open, and
+		// reopenPlayerNavWindow shows inactive for an automatic redock.
+		Hidden: true,
+		Content: ui.View(func() {
+			a.playerNavWindowView(func() { m.closePlayerNavWindow() })
+		}),
+	}
+	win := ops.Create(opts)
+	if win == nil || ops.Destroyed(win) {
+		a.clearWindowNativeHidden(windowPlayerNav, gate)
+		return nil
+	}
+
+	m.mu.Lock()
+	m.playerNavWin = win
+	m.playerNavExpected = bounds
+	m.playerNavExpectedSet = true
+	m.mu.Unlock()
+
+	m.trackWindowVisibility(win, windowPlayerNav, gate)
+	win.OnMove(func() { m.handlePlayerNavWindowMoved(win) })
+	win.OnResize(func() { m.handlePlayerNavWindowMoved(win) })
+	win.OnClosed(func() { m.handlePlayerNavWindowClosed(win) })
+	// The dark-caption appearance needs the running AppKit loop; a headless
+	// test (or a fake host) has no native window to tint.
+	if mygo.App.IsReady() {
+		applyWindowButtonsTheme(win, mygo.ThemeDark)
+	}
+	return win
+}
+
+// applyPlayerNavDockedBounds repositions the companion only when its bounds
+// actually differ, and records the expected rect first so the resulting native
+// move event is not mistaken for a user drag. SetBounds must run outside m.mu:
+// Windows delivers native window calls synchronously and may re-enter.
+func (m *windowManager) applyPlayerNavDockedBounds(win *mygo.Window, bounds mygo.Rectangle) {
+	if m == nil || win == nil {
+		return
+	}
+	ops := playerNavNative
+	if ops.Destroyed(win) {
+		return
+	}
+	m.mu.Lock()
+	m.playerNavExpected = bounds
+	m.playerNavExpectedSet = true
+	m.playerNavSyncing = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.playerNavSyncing = false
+		m.mu.Unlock()
+	}()
+	if ops.Bounds(win) == bounds {
+		return
+	}
+	ops.SetBounds(win, bounds)
+}
+
+// handlePlayerNavWindowMoved marks the companion detached when the user drags
+// it away from its expected docked rect. Programmatic syncs and sub-tolerance
+// jitter (native decoration rounding) are ignored.
+func (m *windowManager) handlePlayerNavWindowMoved(win *mygo.Window) {
+	if m == nil || m.app == nil || win == nil {
+		return
+	}
+	a := m.app
+	m.mu.Lock()
+	current := m.playerNavWin == win
+	syncing := m.playerNavSyncing
+	expected, hasExpected := m.playerNavExpected, m.playerNavExpectedSet
+	m.mu.Unlock()
+	if !current || syncing || !hasExpected || !a.playerNavOpen || a.playerNavDetached {
+		return
+	}
+	if !playerNavRectsNear(playerNavNative.Bounds(win), expected, playerCompanionDetachTolerance) {
+		a.playerNavDetached = true
+		a.publishUI(changePlayerChrome)
+	}
+}
+
+// handlePlayerNavWindowClosed cleans up a close that came from the native
+// close button rather than closePlayerNavWindow.
+func (m *windowManager) handlePlayerNavWindowClosed(win *mygo.Window) {
+	if m == nil || win == nil {
+		return
+	}
+	m.mu.Lock()
+	current := m.playerNavWin == win
+	if current {
+		m.playerNavWin = nil
+		m.playerNavExpectedSet = false
+		m.playerNavSyncing = false
+	}
+	m.mu.Unlock()
+	if current {
+		m.finishPlayerNavWindowClosed()
+	}
+}
+
+// closePlayerNavWindow closes and forgets the companion window exactly once.
+func (m *windowManager) closePlayerNavWindow() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	win := m.playerNavWin
+	m.playerNavWin = nil
+	m.playerNavExpectedSet = false
+	m.playerNavSyncing = false
+	m.mu.Unlock()
+	if win != nil {
+		playerNavNative.Close(win)
+	}
+	if win != nil || (m.app != nil && m.app.playerNavOpen) {
+		m.finishPlayerNavWindowClosed()
+	}
+}
+
+// finishPlayerNavWindowClosed resets the shared companion state and publishes
+// the chrome change exactly once per close.
+func (m *windowManager) finishPlayerNavWindowClosed() {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	a.cancelDLNADiscovery()
+	a.playerNavOpen = false
+	a.playerNavDetached = false
+	a.playerNavParkedForSpace = false
+	a.publishUI(changePlayerChrome)
+}
+
+// schedulePlayerNavSync coalesces a burst of player geometry events into one
+// docked-bounds sync on the UI thread.
+func (m *windowManager) schedulePlayerNavSync() {
+	if m == nil || m.app == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.playerNavSyncPending {
+		m.mu.Unlock()
+		return
+	}
+	m.playerNavSyncPending = true
+	m.mu.Unlock()
+	m.enqueueDispatch(func() {
+		m.mu.Lock()
+		m.playerNavSyncPending = false
+		m.mu.Unlock()
+		m.syncPlayerNavWindowBounds()
+	})
+}
+
+// syncPlayerNavWindowBounds re-docks the companion beside the player's current
+// geometry. A detached companion keeps the user's position.
+func (m *windowManager) syncPlayerNavWindowBounds() {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	ops := playerNavNative
+	m.mu.Lock()
+	player, nav := m.playerWin, m.playerNavWin
+	detached := a.playerNavDetached
+	hidden := a.playerNavPlayerHidden
+	parked := a.playerNavParkedForSpace
+	m.mu.Unlock()
+	if player == nil || !a.playerNavOpen || detached {
+		return
+	}
+	// A parked companion has no native window; every other open companion has
+	// one, so a missing slot without a park means nothing to re-dock.
+	if nav == nil && !parked {
+		return
+	}
+	if ops.PlayerDestroyed(player) || (nav != nil && ops.Destroyed(nav)) {
+		return
+	}
+	// The sync may drain long after it was queued: never show the companion
+	// while the player has been hidden or minimized since. MyGo keeps a
+	// minimized window visible, so the tracked hidden flag and the player's
+	// visibility both count.
+	if hidden || ops.PlayerMinimized(player) || !ops.Visible(player) {
+		if ops.Visible(nav) {
+			ops.Hide(nav)
+		}
+		return
+	}
+	if ops.PlayerFullScreen(player) {
+		return
+	}
+	bounds, docked := computePlayerCompanionBounds(ops.PlayerBounds(player), connectedDisplayWorkAreas())
+	if !docked {
+		// No room beside the player (e.g. it was resized or maximized to cover
+		// the work area). Park the companion so it never overlaps the player;
+		// a later move or resize that makes room docks it again. Close, never
+		// just Hide: MyGo remembers a child window that hid with its parent
+		// (internal/darwin/child_window.go hiddenWithParent) and orders it back
+		// above the parent on a later main-queue pass (orderChildrenLater) —
+		// after any deferred Hide, because that pass is posted to the Darwin
+		// queue that dispatchCallback drains before the Go loop that WhenReady
+		// uses (internal/darwin/app.go). A closed window is no longer a child,
+		// so no ordering pass can resurrect it at stale bounds; the sync
+		// reopens it docked once the player makes room again.
+		a.playerNavParkedForSpace = true
+		m.closeParkedPlayerNavWindow()
+		return
+	}
+	a.playerNavParkedForSpace = false
+	if nav == nil {
+		m.reopenPlayerNavWindow(bounds)
+		return
+	}
+	m.applyPlayerNavDockedBounds(nav, bounds)
+	if !ops.Visible(nav) {
+		ops.Show(nav, false)
+	}
+}
+
+// closeParkedPlayerNavWindow closes the parked companion's native window while
+// keeping the companion logically open, parked and on its active tab. MyGo's
+// orderChildren (internal/darwin/child_window.go) orders every child that hid
+// with the player back above it whenever the player is ordered in, and its
+// Hide is a no-op on an already ordered-out window, so a hidden parked child
+// can resurface at stale bounds. Closing it removes it from MyGo's children,
+// which makes the park deterministic on every backend and every queue order.
+func (m *windowManager) closeParkedPlayerNavWindow() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	win := m.playerNavWin
+	m.playerNavWin = nil
+	m.playerNavExpectedSet = false
+	m.playerNavSyncing = false
+	m.mu.Unlock()
+	if win != nil {
+		// The slot is already cleared, so the window's OnClosed handler sees a
+		// stale window and leaves the open/parked state alone. That is the
+		// point: the companion must come back when room returns.
+		playerNavNative.Close(win)
+	}
+}
+
+// reopenPlayerNavWindow recreates the companion after a space park at the
+// freshly computed docked bounds, without taking keyboard focus.
+func (m *windowManager) reopenPlayerNavWindow(bounds mygo.Rectangle) {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	win := m.createPlayerNavWindow(playerNavRequest{Tab: a.playerNavTab, ShowLiveDay: a.playerNavShowLiveDay}, bounds)
+	if win == nil {
+		// Keep the park so a later sync retries the reopen.
+		a.playerNavParkedForSpace = true
+		return
+	}
+	playerNavNative.Show(win, false)
+}
+
+// handlePlayerNavPlayerHidden hides the companion with a minimized/hidden
+// player while remembering that it wants to be open.
+func (m *windowManager) handlePlayerNavPlayerHidden(win *mygo.Window) {
+	if m == nil || m.app == nil || win == nil {
+		return
+	}
+	m.mu.Lock()
+	player, nav := m.playerWin, m.playerNavWin
+	m.mu.Unlock()
+	if player != win {
+		return
+	}
+	// The flag mirrors the player's own state, so it stays accurate even when
+	// no companion window exists to hide.
+	m.app.playerNavPlayerHidden = true
+	if nav != nil && !playerNavNative.Destroyed(nav) {
+		playerNavNative.Hide(nav)
+	}
+}
+
+// handlePlayerNavPlayerShown restores the companion after the player returns
+// from minimize/hide, re-docking it when the user never detached it. Restoring
+// straight back into a frame with no room beside the player (for example a
+// maximized restore) keeps the companion parked until a resize makes room.
+func (m *windowManager) handlePlayerNavPlayerShown(win *mygo.Window) {
+	if m == nil || m.app == nil || win == nil {
+		return
+	}
+	a := m.app
+	m.mu.Lock()
+	player, nav := m.playerWin, m.playerNavWin
+	m.mu.Unlock()
+	if player != win {
+		return
+	}
+	a.playerNavPlayerHidden = false
+	if !a.playerNavOpen || (nav != nil && playerNavNative.Destroyed(nav)) {
+		return
+	}
+	ops := playerNavNative
+	if ops.PlayerMinimized(win) || ops.PlayerFullScreen(win) {
+		return
+	}
+	if a.playerNavDetached {
+		// A detached companion keeps the user's position; it only needs to
+		// come back, never to re-dock.
+		if nav != nil && !ops.Visible(nav) {
+			ops.Show(nav, false)
+		}
+		return
+	}
+	// syncPlayerNavWindowBounds shows it docked when there is room, reopens a
+	// park-closed window, and parks it otherwise, so a restore without side
+	// room never resurfaces it.
+	m.syncPlayerNavWindowBounds()
+}
+
+// transferPlayerNavToDrawer moves an open companion's tab into the in-player
+// drawer when the player enters fullscreen, then closes the native window.
+func (m *windowManager) transferPlayerNavToDrawer() {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	// A parked companion (no native window) is still open and still moves its
+	// tab into the drawer; fullscreen leaves no room beside the player either.
+	if !a.playerNavOpen {
+		return
+	}
+	tab := a.playerNavTab
+	m.closePlayerNavWindow()
+	if a.player.miniMode {
+		return
+	}
+	switch tab {
+	case playerNavTabCast:
+		a.refreshDLNACastStatus()
+		a.startDLNADiscoveryAsync()
+		a.player.dlnaModalOpen = true
+	case playerNavTabInfo, playerNavTabEPG, playerNavTabRoutes, playerNavTabChannels:
+		a.player.drawerTab = int(tab)
+		a.player.drawerOpen = true
+	}
+	a.publishUI(changePlayerChrome)
+}
+
+// redockPlayerNavWindow clears a manual detach and snaps the companion back
+// beside the player.
+func (m *windowManager) redockPlayerNavWindow() {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	a.playerNavDetached = false
+	ops := playerNavNative
+	m.mu.Lock()
+	player, nav := m.playerWin, m.playerNavWin
+	m.mu.Unlock()
+	if player != nil && nav != nil && !ops.PlayerDestroyed(player) && !ops.Destroyed(nav) && !ops.PlayerFullScreen(player) {
+		if bounds, docked := computePlayerCompanionBounds(ops.PlayerBounds(player), connectedDisplayWorkAreas()); docked {
+			a.playerNavOpen = true
+			a.playerNavParkedForSpace = false
+			m.applyPlayerNavDockedBounds(nav, bounds)
+			ops.SetTitle(nav, playerNavWindowTitle(a.settings.language, a.playerNavTab))
+			ops.Show(nav, true)
+		}
+	}
+	a.publishUI(changePlayerChrome)
+}
+
+// playerNavWindowState reports whether the unified companion is open and which
+// tab it shows. A companion parked for space has no native window (it is closed
+// so MyGo cannot re-order it above the player) but it is still open: it returns
+// docked, on the same tab, as soon as the player makes room again.
+func (m *windowManager) playerNavWindowState() (bool, playerNavTab) {
+	if m == nil || m.app == nil {
+		return false, playerNavTabInfo
+	}
+	m.mu.Lock()
+	win := m.playerNavWin
+	m.mu.Unlock()
+	alive := win != nil && !playerNavNative.Destroyed(win)
+	return m.app.playerNavOpen && (alive || m.app.playerNavParkedForSpace), m.app.playerNavTab
+}
+
 func (m *windowManager) closePlayerCompanionWindows() {
+	m.closePlayerNavWindow()
 	m.mu.Lock()
 	wins := []*mygo.Window{m.playerInfoWin, m.playerEPGWin, m.playerCastWin}
 	m.mu.Unlock()
 	for _, w := range wins {
-		if w != nil && !w.IsDestroyed() {
-			w.Close()
+		if w != nil && !playerNavNative.Destroyed(w) {
+			playerNavNative.Close(w)
 		}
 	}
 }
@@ -2455,9 +2995,16 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 			// Let the native event that restored the window settle first.
 			mygo.App.WhenReady(func() { m.handlePlayerUnmaximize(win) })
 		}
+		m.schedulePlayerNavSync()
 	})
-	win.OnResize(func() { m.handlePlayerNormalGeometryChanged(win) })
-	win.OnMove(func() { m.handlePlayerNormalGeometryChanged(win) })
+	win.OnResize(func() {
+		m.handlePlayerNormalGeometryChanged(win)
+		m.schedulePlayerNavSync()
+	})
+	win.OnMove(func() {
+		m.handlePlayerNormalGeometryChanged(win)
+		m.schedulePlayerNavSync()
+	})
 	// MyGo captures the StateKey bounds from OnClose onwards, so leaving Mini
 	// mode must happen here (before closeState) rather than in OnClosed: a quit
 	// straight from the mini window must not remember 480x270 as the normal
@@ -2488,6 +3035,12 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 		win.OnBlur(func() { m.syncMenuForWindowFocus() })
 	}
 	bindWindowHiddenHooks(win, m.app.notifyDesktopPlayerWindowHidden)
+	// The companion follows the player's visibility: hidden with a minimized
+	// player, restored with it, and never left floating over the desktop.
+	win.OnMinimize(func() { m.handlePlayerNavPlayerHidden(win) })
+	win.OnHide(func() { m.handlePlayerNavPlayerHidden(win) })
+	win.OnRestore(func() { m.handlePlayerNavPlayerShown(win) })
+	win.OnShow(func() { m.handlePlayerNavPlayerShown(win) })
 
 	win.OnClosed(func() {
 		offBeforeQuit()
@@ -2572,6 +3125,7 @@ func (m *windowManager) handlePlayerMaximize(win *mygo.Window) {
 	if hasPreMini {
 		m.recordPlayerWindowStateOverride(preMiniBounds, true)
 	}
+	m.schedulePlayerNavSync()
 	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
@@ -2613,6 +3167,9 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 			w.SetAlwaysOnTop(prevPinned)
 		}
 	}
+	// A fullscreen player leaves no room beside it: transfer the companion's
+	// active tab into the in-player drawer and close the native window cleanly.
+	m.transferPlayerNavToDrawer()
 	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
@@ -2846,6 +3403,7 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 	if applyMini {
 		m.applyPlayerMiniMode(win)
 	}
+	m.schedulePlayerNavSync()
 	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 

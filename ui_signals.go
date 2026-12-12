@@ -62,6 +62,9 @@ const (
 	windowScan
 	windowBrowser
 	windowSplit
+	// windowPlayerNav is the single player-owned companion window that hosts
+	// the info, guide, routes, channels and cast tabs.
+	windowPlayerNav
 	windowKindCount
 )
 
@@ -69,7 +72,7 @@ func windowKindScope(kind windowKind) windowScope {
 	switch kind {
 	case windowMain, windowConfigForm:
 		return winScopeMain
-	case windowPlayer, windowPlayerInfo, windowPlayerEPG, windowPlayerCast:
+	case windowPlayer, windowPlayerInfo, windowPlayerEPG, windowPlayerCast, windowPlayerNav:
 		return winScopePlayer
 	case windowSettings:
 		return winScopeSettings

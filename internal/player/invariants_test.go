@@ -2989,3 +2989,34 @@ func TestProp_MultiMemberGzipTruncationOpaqueRoundTripper(t *testing.T) {
 		sess.Stop()
 	}
 }
+
+func TestSessionUpstreamTTFB_ThrottledEMAAndExcludesBlockingReload(t *testing.T) {
+	var sess Session
+	t0 := time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+
+	// Blocking LL-HLS reload waits must never pollute upstream TTFB.
+	sess.recordUpstreamTTFBAt(4500*time.Millisecond, true, t0)
+	if got := sess.UpstreamTTFBMs(); got != 0 {
+		t.Fatalf("blocking reload polluted TTFB: got %d, want 0", got)
+	}
+
+	// First real sample publishes immediately.
+	sess.recordUpstreamTTFBAt(80*time.Millisecond, false, t0)
+	if got := sess.UpstreamTTFBMs(); got != 80 {
+		t.Fatalf("first sample TTFB = %d, want 80", got)
+	}
+
+	// Samples within the 5-second publish window update EMA internally without
+	// churning the published HUD value.
+	sess.recordUpstreamTTFBAt(200*time.Millisecond, false, t0.Add(2*time.Second))
+	if got := sess.UpstreamTTFBMs(); got != 80 {
+		t.Fatalf("published TTFB changed before 5s throttle: got %d, want 80", got)
+	}
+
+	// Once >= 5s elapsed, the smoothed EMA publishes cleanly.
+	sess.recordUpstreamTTFBAt(120*time.Millisecond, false, t0.Add(5*time.Second))
+	// EMA step 1: (80*3 + 200 + 2)/4 = 110; step 2: (110*3 + 120 + 2)/4 = 113.
+	if got := sess.UpstreamTTFBMs(); got != 113 {
+		t.Fatalf("post-throttle smoothed TTFB = %d, want 113", got)
+	}
+}

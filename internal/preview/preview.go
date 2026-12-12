@@ -154,7 +154,7 @@ func (e LatencyEntry) ExpiresAt() time.Time {
 
 const (
 	maxMemoryThumbs       = 96
-	latencyCacheTTL       = 60 * time.Second
+	latencyCacheTTL       = 5 * time.Minute
 	thumbnailFailCooldown = 30 * time.Second
 	subprocessWaitDelay   = 3 * time.Second
 	staleTempFileAge      = 5 * time.Minute

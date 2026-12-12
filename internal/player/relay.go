@@ -308,6 +308,9 @@ type Session struct {
 	totalRead         atomic.Int64
 	pendingSpeedBytes atomic.Int64
 	lastSpeedFlushNs  atomic.Int64
+	upstreamTTFBMs    atomic.Int64
+	upstreamTTFBEmaMs atomic.Int64
+	upstreamTTFBAtNs  atomic.Int64
 	metricsMu         sync.Mutex
 	speed             throughputWindow
 
@@ -458,6 +461,51 @@ func (s *Session) bytesPerSecondSelf(now time.Time) float64 {
 // TotalBytes returns cumulative bytes streamed through this relay session.
 // An FFmpeg HLS relay counts all HTTP input proxy bytes when available, excluding
 // local playlist and segment output so the same transfer is only counted once.
+const relayUpstreamTTFBPublishInterval = 5 * time.Second
+
+// UpstreamTTFBMs returns the passive upstream HTTP time-to-first-byte (ms)
+// observed from real relay requests (excluding LL-HLS blocking reloads).
+func (s *Session) UpstreamTTFBMs() int64 {
+	if s == nil {
+		return 0
+	}
+	if ms := s.upstreamTTFBMs.Load(); ms > 0 {
+		return ms
+	}
+	if s.upstreamSess != nil {
+		return s.upstreamSess.UpstreamTTFBMs()
+	}
+	return 0
+}
+
+func (s *Session) recordUpstreamTTFB(d time.Duration, blockingReload bool) {
+	s.recordUpstreamTTFBAt(d, blockingReload, time.Now())
+}
+
+func (s *Session) recordUpstreamTTFBAt(d time.Duration, blockingReload bool, now time.Time) {
+	if s == nil || blockingReload || d < 0 {
+		return
+	}
+	ms := max(int64(1), d.Milliseconds())
+	nowNs := now.UnixNano()
+	prevEma := s.upstreamTTFBEmaMs.Load()
+	if prevEma == 0 {
+		if s.upstreamTTFBEmaMs.CompareAndSwap(0, ms) {
+			s.upstreamTTFBMs.Store(ms)
+			s.upstreamTTFBAtNs.Store(nowNs)
+			return
+		}
+		prevEma = s.upstreamTTFBEmaMs.Load()
+	}
+	ema := max(int64(1), (prevEma*3+ms+2)/4)
+	s.upstreamTTFBEmaMs.Store(ema)
+	lastNs := s.upstreamTTFBAtNs.Load()
+	if nowNs-lastNs >= int64(relayUpstreamTTFBPublishInterval) &&
+		s.upstreamTTFBAtNs.CompareAndSwap(lastNs, nowNs) {
+		s.upstreamTTFBMs.Store(ema)
+	}
+}
+
 func (s *Session) TotalBytes() int64 {
 	if s == nil {
 		return 0
@@ -5889,10 +5937,14 @@ func (r *RelayServer) executeProxyRequest(
 			return nil, errRelayRestrictedTarget
 		}
 		client := sess.client
+		isBlockingReload := false
 		if isSteering {
 			forwardHLSSteeringQuery(upReq.URL, query)
-		} else if !dashScoped && source.ForwardHLSDeliveryDirectives(upReq.URL, query) && sess.blockingClient != nil {
-			client = sess.blockingClient
+		} else if !dashScoped && source.ForwardHLSDeliveryDirectives(upReq.URL, query) {
+			isBlockingReload = true
+			if sess.blockingClient != nil {
+				client = sess.blockingClient
+			}
 		}
 		upReq.Header = headers.header.Clone()
 		if headers.host != "" {
@@ -5938,9 +5990,13 @@ func (r *RelayServer) executeProxyRequest(
 			readTimeout = 10 * time.Second
 		}
 		reqClient.Transport = relayIdleTransport{base: transport, timeout: readTimeout}
+		reqStart := time.Now()
 		resp, err := reqClient.Do(upReq)
 		if err != nil {
 			return nil, err
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			sess.recordUpstreamTTFB(time.Since(reqStart), isBlockingReload)
 		}
 		handedOff := false
 		defer func() {

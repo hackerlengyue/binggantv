@@ -207,3 +207,252 @@ func TestTabsVerticalSquareSeamFollowsARootDirectionFlip(t *testing.T) {
 		t.Errorf("seam at the tab's right %+v, want it gone on the root's flip", got)
 	}
 }
+
+// scrollableTabsTester shows eight tabs in a 200-DIP strip, wider than
+// the room they have, scrolled as Scrollable says.
+func scrollableTabsTester(t *testing.T, sel *ui.Signal[int], state *ui.ScrollState) *ui.Tester {
+	t.Helper()
+	labels := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"}
+	items := make([]TabItem, len(labels))
+	for i, label := range labels {
+		items[i] = TabItem{Label: label}
+	}
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(10), s.Width(220)).Children(func() {
+			Tabs(sel, TabsProps{Items: items, Scrollable: true, ScrollState: state}, func(i int) {
+				ui.Text("Panel " + labels[i])
+			})
+		})
+	}, 240, 200)
+	tt.Frame()
+	return tt
+}
+
+func TestScrollableTabsReachOverflowWithWheelAndDrag(t *testing.T) {
+	sel := ui.NewSignal(0)
+	state := ui.NewScrollState()
+	tt := scrollableTabsTester(t, sel, state)
+	if maxX := state.MaxX(); maxX <= 0 {
+		t.Fatalf("the tabs do not overflow: MaxX %v", maxX)
+	}
+	first := tabBox(t, tt, "Alpha")
+	if last, ok := tt.AccessByRole(ui.RoleTab, "Hotel"); !ok || last.Bounds.W != 0 {
+		t.Fatalf("the last tab %+v, want it out of view", last)
+	}
+	if err := tt.Click("Hotel"); err == nil {
+		t.Fatal("clicked a tab out of view")
+	}
+
+	// The wheel turned up and down scrolls the strip sideways, and
+	// chooses nothing.
+	tt.Wheel(first.Center(), 0, 5000, false, 0)
+	if sel.Peek() != 0 {
+		t.Errorf("the wheel chose tab %d", sel.Peek())
+	}
+	if x, maxX := state.X(), state.MaxX(); x != maxX {
+		t.Errorf("the wheel scrolled to %v, want the end %v", x, maxX)
+	}
+	if last, _ := tt.AccessByRole(ui.RoleTab, "Hotel"); last.Bounds.W <= 0 {
+		t.Errorf("the last tab %+v after the wheel, want it shown", last)
+	}
+	if err := tt.Click("Hotel"); err != nil {
+		t.Fatalf("clicking the last tab reached by the wheel: %v", err)
+	}
+	if sel.Peek() != 7 {
+		t.Errorf("the last tab chosen is %d, want 7", sel.Peek())
+	}
+
+	// A drag pans the strip and chooses nothing, even back over the tab
+	// it started on.
+	tt.Wheel(first.Center(), 0, -5000, false, 0)
+	if x := state.X(); x != 0 {
+		t.Fatalf("the wheel scrolled back to %v, want 0", x)
+	}
+	start := tabBox(t, tt, "Bravo").Center()
+	tt.PressButton(start, 0, 1)
+	tt.MoveTo(ui.Point{X: start.X - 40, Y: start.Y})
+	if x := state.X(); x < 39.5 || x > 40.5 {
+		t.Errorf("a 40-DIP drag left scrolled to %v, want 40", x)
+	}
+	tt.MoveTo(start)
+	tt.ReleaseButton(start, 0)
+	if sel.Peek() != 7 {
+		t.Errorf("the drag chose tab %d, want 7", sel.Peek())
+	}
+	if x := state.X(); x != 0 {
+		t.Errorf("the drag back left the strip at %v, want 0", x)
+	}
+
+	// A long drag reaches the end too.
+	tt.PressButton(ui.Point{X: 150, Y: start.Y}, 0, 1)
+	tt.MoveTo(ui.Point{X: -250, Y: start.Y})
+	if x, maxX := state.X(), state.MaxX(); x != maxX {
+		t.Errorf("a long drag left the strip at %v, want the end %v", x, maxX)
+	}
+	tt.ReleaseButton(ui.Point{X: -250, Y: start.Y}, 0)
+	if sel.Peek() != 7 {
+		t.Errorf("the long drag chose tab %d, want 7", sel.Peek())
+	}
+}
+
+func TestScrollableTabsKeyboardRevealsFocusedTab(t *testing.T) {
+	sel := ui.NewSignal(0)
+	state := ui.NewScrollState()
+	tt := scrollableTabsTester(t, sel, state)
+	if err := tt.Click("Alpha"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for range 7 {
+		tt.Key(0, ui.KeyRight)
+	}
+	tt.Frame()
+	if sel.Peek() != 7 {
+		t.Fatalf("the keyboard chose tab %d, want 7", sel.Peek())
+	}
+	info, ok := tt.AccessByRole(ui.RoleTab, "Hotel")
+	if !ok || !info.Focused {
+		t.Fatalf("the last tab %+v, want it focused", info)
+	}
+	if info.Bounds.W <= 0 {
+		t.Errorf("the focused tab is out of view: %+v, strip at %v", info.Bounds, state.X())
+	}
+	if err := tt.Click("Hotel"); err != nil {
+		t.Errorf("clicking the tab the keyboard revealed: %v", err)
+	}
+}
+
+func TestScrollableTabsDefaultsKeepThePlainStrip(t *testing.T) {
+	sel := ui.NewSignal(0)
+	tt := tabsTester(t, sel, TabsProps{})
+	alpha := tabBox(t, tt, "Chat")
+	files := tabBox(t, tt, "Files")
+	if files.X <= alpha.X {
+		t.Errorf("Chat at %v, Files at %v: want them side by side", alpha.X, files.X)
+	}
+	if err := tt.Click("Files"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sel.Peek() != 1 {
+		t.Errorf("the plain tabs chose %d, want 1", sel.Peek())
+	}
+}
+
+// TestScrollableTabsPressKeepsTheStripWhereItIs presses a tab the strip
+// shows in part without choosing it by moving: a press focuses the tab,
+// and only a keyboard focus may scroll it into view.
+func TestScrollableTabsPressKeepsTheStripWhereItIs(t *testing.T) {
+	sel := ui.NewSignal(7)
+	state := ui.NewScrollState()
+	tt := scrollableTabsTester(t, sel, state)
+	state.ScrollTo(25, 0)
+	tt.Frame()
+	if x := state.X(); x < 24.5 || x > 25.5 {
+		t.Fatalf("the strip is at %v, want 25", x)
+	}
+	alpha := tabBox(t, tt, "Alpha")
+	p := alpha.Center()
+	tt.PressButton(p, 0, 1)
+	if x := state.X(); x < 24.5 || x > 25.5 {
+		t.Errorf("the press moved the strip to %v, want it at 25", x)
+	}
+	// A move too short to drag is a click, and the strip stays put.
+	tt.MoveTo(ui.Point{X: p.X + 3, Y: p.Y})
+	tt.ReleaseButton(ui.Point{X: p.X + 3, Y: p.Y}, 0)
+	if sel.Peek() != 0 {
+		t.Errorf("the press chose tab %d, want Alpha (0)", sel.Peek())
+	}
+	if x := state.X(); x < 24.5 || x > 25.5 {
+		t.Errorf("after the click the strip is at %v, want 25", x)
+	}
+}
+
+// TestScrollableTabsPaddingDragKeepsTheFirstEnter drags from the strip's
+// padding, which clicks nothing, then activates a tab from the keyboard:
+// the drag left no latch to swallow the first Enter.
+func TestScrollableTabsPaddingDragKeepsTheFirstEnter(t *testing.T) {
+	sel := ui.NewSignal(0)
+	state := ui.NewScrollState()
+	tt := scrollableTabsTester(t, sel, state)
+	alpha, bravo := tabBox(t, tt, "Alpha"), tabBox(t, tt, "Bravo")
+	// A point between the two tabs, off their boxes: the press comes to
+	// the strip around them, which pans and clicks nothing.
+	start := ui.Point{X: (alpha.X + alpha.W + bravo.X) / 2, Y: alpha.Y + alpha.H/2}
+	tt.PressButton(start, 0, 1)
+	tt.MoveTo(ui.Point{X: start.X - 40, Y: start.Y})
+	if x := state.X(); x < 39.5 || x > 40.5 {
+		t.Fatalf("a 40-DIP drag from the padding scrolled to %v, want 40", x)
+	}
+	tt.ReleaseButton(ui.Point{X: start.X - 40, Y: start.Y}, 0)
+	if sel.Peek() != 0 {
+		t.Fatalf("the drag from the padding chose tab %d, want Alpha (0)", sel.Peek())
+	}
+	// The keyboard moves to Bravo: its first Enter chooses it.
+	if err := tt.Focus("Bravo"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if sel.Peek() != 1 {
+		t.Errorf("the first Enter after the drag chose tab %d, want Bravo (1)", sel.Peek())
+	}
+}
+
+// onChangeTabsTester builds nav's tabs in a 220-DIP column and counts the
+// OnChange of the List TabsBase gives, as the plain tabs fire it.
+func onChangeTabsTester(t *testing.T, sel *ui.Signal[int], labels []string, scrollable bool, changes *int) *ui.Tester {
+	t.Helper()
+	items := make([]TabItem, len(labels))
+	for i, label := range labels {
+		items[i] = TabItem{Label: label}
+	}
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(10), s.Width(220)).Children(func() {
+			tabs(sel, TabsProps{Items: items, Scrollable: scrollable, ScrollState: ui.NewScrollState()}, nil, func(parts *ui.TabsParts) {
+				parts.List.OnChange(func() { *changes++ })
+			})
+		})
+	}, 240, 200)
+	tt.Frame()
+	return tt
+}
+
+// TestScrollableTabsClickFiresListOnChange clicks a tab in a strip that
+// scrolls: the guarded click chooses it through the list, whose OnChange
+// fires as the plain tabs' click fires it.
+func TestScrollableTabsClickFiresListOnChange(t *testing.T) {
+	sel := ui.NewSignal(0)
+	changes := 0
+	labels := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"}
+	tt := onChangeTabsTester(t, sel, labels, true, &changes)
+	if err := tt.Click("Bravo"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sel.Peek() != 1 {
+		t.Fatalf("the click chose tab %d, want 1", sel.Peek())
+	}
+	if changes != 1 {
+		t.Errorf("the click fired List.OnChange %d times, want 1", changes)
+	}
+}
+
+// TestPlainTabsClickFiresListOnChange is the same click on the plain tabs,
+// which must fire the same one.
+func TestPlainTabsClickFiresListOnChange(t *testing.T) {
+	sel := ui.NewSignal(0)
+	changes := 0
+	tt := onChangeTabsTester(t, sel, []string{"Alpha", "Bravo", "Charlie"}, false, &changes)
+	if err := tt.Click("Bravo"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if sel.Peek() != 1 {
+		t.Fatalf("the click chose tab %d, want 1", sel.Peek())
+	}
+	if changes != 1 {
+		t.Errorf("the click fired List.OnChange %d times, want 1", changes)
+	}
+}

@@ -692,14 +692,28 @@ func keyboardVolumeStep(current, ceiling float64, unityStop bool) (next float64,
 }
 
 func (a *app) setPlayerVideoAdjustOpen(open bool) {
-	a.playerExtra().videoAdjustOpen = open
+	ex := a.playerExtra()
 	if open {
+		// The picture-adjust card is a transient surface like any menu: open
+		// it through the controller so an open volume card or menu closes in
+		// the same action, and leave Save/Cancel editing modes alone.
+		if ex.surfaceCtl.Active().isSaveCancelMode() {
+			return
+		}
+		ex.videoAdjustOpen = true
+		ex.surfaceCtl.Open(playerSurfaceVideoAdjust)
+		a.player.volumePopoverOpen = false
 		a.player.drawerOpen = false
+		return
+	}
+	ex.videoAdjustOpen = false
+	if ex.surfaceCtl.IsOpen(playerSurfaceVideoAdjust) {
+		ex.surfaceCtl.Close()
 	}
 }
 
 func (a *app) renderPlayerVideoAdjustCardReactive(dockInset func() float32, barH float32, tr func(string) string) {
-	c, ex := ui.Current(), a.playerExtra()
+	c := ui.Current()
 	winSize := c.Size().Peek()
 	cardW := func() float32 { return min(292, c.Size().Get().Width-dockInset()-12) }
 	shieldPlayerChrome(ui.Box().Key("pw-video-adjust")).Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockInset), s.Width(cardW)).
@@ -711,14 +725,19 @@ func (a *app) renderPlayerVideoAdjustCardReactive(dockInset func() float32, barH
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 							ui.Text(tr("画面与色彩调节")).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.SingleLine(true))
 							playerPolishGlassIcon("pw-adjust-close", lucide.X(), tr("关闭"), false).OnClick(func() {
-								ex.videoAdjustOpen = false
+								a.setPlayerVideoAdjustOpen(false)
 								a.notePlayerInteraction()
+								a.publishUI(changePlayerChrome)
 							})
 						})
 						transform := player.NormalizeVideoTransform(a.player.videoTransform)
 						zoom, rotSig, flipHSig, flipVSig := ui.NewSignal(transform.Zoom), ui.NewSignal(transform.RotateDeg != 0), ui.NewSignal(transform.FlipH), ui.NewSignal(transform.FlipV)
 						sliderRow := func(key string, sig *ui.Signal[float64], lo, hi float64, label string, readout func() string, onChange func()) {
-							playerGlassSlider(playerGlassSliderConfig{key: key, value: sig, lo: lo, hi: hi, label: label, compact: true, onChange: onChange})
+							_, pressed := playerGlassSlider(playerGlassSliderConfig{key: key, value: sig, lo: lo, hi: hi, label: label, compact: true, onChange: onChange})
+							ui.Watch(func() bool { return pressed.Get() }, func(down, _ bool) {
+								a.playerExtra().surfaceCtl.SetSliderCapture(down)
+							})
+							ui.OnCleanup(func() { a.playerExtra().surfaceCtl.SetSliderCapture(false) })
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 								ui.Text(label).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.NoShrink(true))
 								ui.Text(readout).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.TextAlign(s.End), s.SingleLine(true))

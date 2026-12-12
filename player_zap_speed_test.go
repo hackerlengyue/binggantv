@@ -2363,26 +2363,34 @@ func TestSeekHoverPillEdgeClampAndVolumeHoverReveal(t *testing.T) {
 		t.Fatalf("hover pill clipped past right edge: tipRight=%.2f > barRight=%.2f", rightTip.X+rightTip.W, seekBar.X+seekBar.W)
 	}
 
-	// Hovering the volume mute button must reveal the volume slider and keep it open across the seam & capsule!
+	// Hover shows a tooltip only; a click reveals the click-anchored volume card
+	// with its slider, mute button and readout.
 	muteBtn, ok := tt.Find("静音")
 	if !ok {
 		t.Fatalf("missing volume mute button; texts=%v", tt.Texts())
 	}
-	tt.MoveTo(ui.Point{X: muteBtn.X + muteBtn.W/2, Y: muteBtn.Y + muteBtn.H/2})
+	mutePoint := ui.Point{X: muteBtn.X + muteBtn.W/2, Y: muteBtn.Y + muteBtn.H/2}
+	tt.MoveTo(mutePoint)
 	tt.Frame()
+	tt.Frame()
+	if a.player.volumePopoverOpen {
+		t.Fatal("hovering the volume button opened the volume card")
+	}
+	tt.ClickAt(mutePoint)
 	tt.Frame()
 	if !a.player.volumePopoverOpen {
-		t.Fatal("hovering volume mute button on VOD seekbar chrome did not open volumePopoverOpen")
+		t.Fatal("clicking volume mute button on VOD seekbar chrome did not open volumePopoverOpen")
 	}
 	if _, ok := tt.Find("75%"); !ok {
 		t.Fatalf("expected 75%% volume readout inside revealed volume popover; texts=%v", tt.Texts())
 	}
 
-	// Move pointer upward across the bridge seam and onto the volume readout / slider inside the capsule.
+	// Moving the pointer up and onto the slider keeps the card open: hover
+	// neither opens nor closes a surface.
 	tt.MoveTo(ui.Point{X: muteBtn.X + muteBtn.W/2, Y: 520 - 52})
 	tt.Frame()
 	if !a.player.volumePopoverOpen {
-		t.Fatal("volume popover closed while crossing bridge seam")
+		t.Fatal("volume popover closed from pointer movement")
 	}
 	pctRect, ok := tt.Find("75%")
 	if !ok {
@@ -2407,11 +2415,11 @@ func TestXtreamEPGArchiveCutoffHidesExpiredCatchup(t *testing.T) {
 	a.settings.language = "简体中文"
 
 	ch := model.Channel{
-		model.KeyName:           "Xtream Archive 3d",
-		model.KeyURL:            "https://xtream.example.test/live/u/p/101.ts",
-		model.KeyCatchup:        "append",
-		model.KeyCatchupSource:  "?utc={utc}&lutc={lutc}",
-		source.KeyCatchupDays:   "3",
+		model.KeyName:          "Xtream Archive 3d",
+		model.KeyURL:           "https://xtream.example.test/live/u/p/101.ts",
+		model.KeyCatchup:       "append",
+		model.KeyCatchupSource: "?utc={utc}&lutc={lutc}",
+		source.KeyCatchupDays:  "3",
 	}
 	ch.EnsureKey()
 
@@ -3332,5 +3340,26 @@ func TestPlayerCE21NetEnvVersionAndInvalidateSystemProxyCache(t *testing.T) {
 	}
 	if _, ok := a.lookupCachedNativeSystemProxy(target, v1); ok {
 		t.Fatal("expected sysProxyCache cleared after invalidateSystemProxyCache")
+	}
+}
+
+func TestRecordPlayerConnectLatencyIsOneShotPerLoad(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+
+	a.player.loadStartedAt = time.Now().Add(-350 * time.Millisecond)
+	a.player.connectLatencyMs = 0
+	a.recordPlayerConnectLatency()
+	first := a.player.connectLatencyMs
+	if first < 300 || first > 2000 {
+		t.Fatalf("first connectLatencyMs = %d, want ~350ms", first)
+	}
+
+	// Subsequent playback snapshots while the stream keeps playing MUST NOT keep
+	// overwriting connectLatencyMs with elapsed playback time.
+	a.player.loadStartedAt = time.Now().Add(-8500 * time.Millisecond)
+	a.recordPlayerConnectLatency()
+	if a.player.connectLatencyMs != first {
+		t.Fatalf("connectLatencyMs drifted on subsequent snapshot: got %d, want frozen %d", a.player.connectLatencyMs, first)
 	}
 }
