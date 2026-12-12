@@ -18,6 +18,31 @@ type aboutRelease struct {
 // so a version bump cannot ship without user-facing notes.
 var aboutReleases = []aboutRelease{
 	{
+		Version: "0.1.12",
+		Date:    "2026-12-12",
+		NotesZH: []string{
+			"修复 Windows 播放时右上角 EPG 卡片点击无响应问题：卡片跨遥测与节目单刷新保持稳定挂载，点击直达当天实时节目单",
+			"统一播放器伴随导航窗口：频道信息、节目单、线路、频道与投电视合并为单一停靠在播放器旁的伴随窗口，支持自动跟随移动/缩放/隐藏、无焦点重开、全屏与窄屏回退内置抽屉及拖离后一键重新停靠",
+			"补齐非触控板鼠标滚动与拖拽体验：节目单日期条支持普通滚轮横向滑动与左右箭头，日期条、节目单、频道、线路与投屏列表支持 6 DIP 阈值左键拖拽平移且不误触点击",
+			"重构播放器底部控制栏浮层与交互：收归单一瞬态浮层状态机，取消悬停误弹音量条改为点击弹出带静音键的音量卡，支持菜单一键切换、画质连续调节、Esc 逐层退出与点视频空白处仅收浮层不误停播放",
+			"播放器延迟徽标改用播放中继被动观测上游 TTFB 并限频平滑更新，消除长时间播放的计时漂移，并将列表测速缓存延长至 5 分钟",
+		},
+		NotesZHHant: []string{
+			"修復 Windows 播放時右上角 EPG 卡片點擊無回應問題：卡片跨遙測與節目單重新整理保持穩定掛載，點擊直達當天即時節目單",
+			"統一播放器伴隨導覽視窗：頻道資訊、節目單、線路、頻道與投電視合併為單一停靠在播放器旁的伴隨視窗，支援自動跟隨移動/縮放/隱藏、無焦點重開、全螢幕與窄螢幕回退內建抽屜及拖離後一鍵重新停靠",
+			"補齊非觸控板滑鼠捲動與拖曳體驗：節目單日期列支援普通滾輪橫向滑動與左右箭頭，日期列、節目單、頻道、線路與投屏清單支援 6 DIP 門檻左鍵拖曳平移且不誤觸點擊",
+			"重構播放器底部控制列浮層與互動：收歸單一暫態浮層狀態機，取消懸停誤彈音量列改為點擊彈出帶靜音鍵的音量卡，支援選單一鍵切換、畫質連續調節、Esc 逐層退出與點影片空白處僅收浮層不誤停播放",
+			"播放器延遲徽標改用播放中繼被動觀測上游 TTFB 並限頻平滑更新，消除長時間播放的計時漂移，並將清單測速快取延長至 5 分鐘",
+		},
+		NotesEN: []string{
+			"Fixed Windows top-right HUD EPG card clicks being dropped during telemetry/guide refreshes; the card now stays stably mounted and opens today's live EPG directly",
+			"Unified player navigation (Info, EPG, Routes, Channels, Cast) into a single player-owned companion window docked beside the player with move/resize/hide follow, inactive redocking, fullscreen/narrow drawer fallback, and one-click re-dock after manual detach",
+			"Added non-trackpad mouse horizontal wheel mapping (DY to DX) and 6-DIP axis-dominant click-drag panning across the EPG date strip, programme/channel/route/cast lists, and compact scrollable tabs without accidental click activation",
+			"Overhauled bottom player dock menus and popovers under a single transient-surface controller: click-anchored volume card with explicit mute button, one-click A-to-B menu switching, continuous picture adjustment, layered Escape focus restoration, and video outside-click dismissal without toggling playback",
+			"Switched player HUD latency reporting to passive relay upstream TTFB with throttled EMA smoothing (eliminating stopwatch drift) and extended preview latency cache TTL to 5 minutes",
+		},
+	},
+	{
 		Version: "0.1.11",
 		Date:    "2026-12-09",
 		NotesZH: []string{
